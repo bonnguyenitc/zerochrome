@@ -1,0 +1,36 @@
+#![targets("x86_64-linux")]
+
+//! Premultiplied RGBA32 compositor, W3C blend modes, layer stack, filters,
+//! timeline nodes, transitions, and linear-light motion blur in pure Rattle.
+
+pub mod util2;
+pub mod blend2;
+pub mod premul2;
+pub mod canvas2;
+pub mod layer2;
+pub mod filters2;
+pub mod timeline2;
+pub mod transition2;
+pub mod mblur2;
+
+pub use util2::{Q16_ONE, clamp_q16, clamp_u8_i64, isqrt_u64, min_i64, max_i64};
+pub use blend2::{blend_channel_q16, blend_rgb_q16, BLEND_MODE_COUNT, BLEND_NORMAL, BLEND_MULTIPLY,
+    BLEND_SCREEN, BLEND_OVERLAY, BLEND_DARKEN, BLEND_LIGHTEN, BLEND_COLOR_DODGE, BLEND_COLOR_BURN,
+    BLEND_HARD_LIGHT, BLEND_SOFT_LIGHT, BLEND_DIFFERENCE, BLEND_EXCLUSION, BLEND_HUE,
+    BLEND_SATURATION, BLEND_COLOR, BLEND_LUMINOSITY, BLEND_PLUS_LIGHTER, BLEND_PLUS};
+pub use premul2::{Px, px_from_straight, px_to_straight, px_clamp_premul, px_scale_alpha, px_lerp,
+    source_over};
+pub use canvas2::{ClipStack, push_clip, pop_clip, current_clip, rgba_clear, rgba_fill_rect,
+    rgba_blend_rect, rgba_draw_circle_aa, rgba_blit_nearest, rgba_blit_bilinear, rgba_blit_rgba,
+    rgba_premultiply_in_place};
+pub use layer2::{LayerSlot, LayerStack, layer_stride_checked, layer_offset_ok};
+pub use filters2::{gauss_kernel_build, gauss_blur_rgba32, drop_shadow_rgba32, color_matrix_3x4,
+    filter_identity_matrix, filter_brightness_matrix, filter_contrast_matrix,
+    filter_saturate_matrix, filter_sepia_matrix, filter_hue_rotate_matrix};
+pub use timeline2::{SeqNode, seq_local_frame, loop_local, Freeze, freeze_eval, series_starts,
+    series_total, series_local, transition_offsets, transition_total_duration};
+pub use transition2::{TRANS_NONE, TRANS_FADE, TRANS_SLIDE_LEFT, TRANS_SLIDE_RIGHT, TRANS_SLIDE_UP,
+    TRANS_SLIDE_DOWN, TRANS_WIPE_LEFT, TRANS_WIPE_RIGHT, TRANS_WIPE_UP, TRANS_WIPE_DOWN,
+    TRANS_FLIP, transition_blend_rgba32};
+pub use mblur2::{srgb_to_linear_q16, srgb_lut_build, linear_q16_to_srgb, mblur_sample_accum,
+    mblur_resolve, trail_compose};

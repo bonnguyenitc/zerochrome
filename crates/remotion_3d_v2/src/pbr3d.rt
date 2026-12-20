@@ -1,0 +1,655 @@
+//! Metallic-roughness GGX PBR, classic Blinn-Phong, unlit shading, sRGB encode
+//! LUT, ACES rational tone mapping and alpha-mask cutout for remotion_3d_v2.
+
+use remotion_animate::fixed::{SCALE, clamp_i64};
+use crate::math3d_v2::{
+    Mat4, Vec3, PI_Q16, INV_PI_Q16, q16_mul, vec3, vec3_add,
+    vec3_dot, vec3_len, vec3_normalize,
+};
+use crate::shadow3d::{sample_shadow, SHADOW_Z_FAR};
+
+#[derive(Copy, Clone)]
+pub struct Color4 {
+    pub r: i64,
+    pub g: i64,
+    pub b: i64,
+    pub a: i64,
+}
+
+#[derive(Copy, Clone)]
+pub struct Rgb3 {
+    pub r: i64,
+    pub g: i64,
+    pub b: i64,
+}
+
+#[derive(Copy, Clone)]
+pub struct RgbOut {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+#[derive(Copy, Clone)]
+pub struct MatInfo {
+    pub base_r: i64,
+    pub base_g: i64,
+    pub base_b: i64,
+    pub base_a: i64,
+    pub metallic: i64,
+    pub roughness: i64,
+    pub shininess: i64,
+    pub alpha_mode: i64,
+    pub alpha_cutoff: i64,
+    pub wrap_clamp: i64,
+    pub tex_off: u32,
+    pub tex_w: u32,
+    pub tex_h: u32,
+    pub tex_enabled: u32,
+    pub u_scale: i64,
+    pub v_scale: i64,
+    pub u_off: i64,
+    pub v_off: i64,
+}
+
+#[derive(Copy, Clone)]
+pub struct ShadeCfg {
+    pub model: u32,
+    pub shadow_enabled: u32,
+    pub shadow_light_idx: u32,
+    pub sm_w: u32,
+    pub sm_h: u32,
+    pub shadow_bias: i64,
+    pub cam_x: i64,
+    pub cam_y: i64,
+    pub cam_z: i64,
+    pub amb_r: i64,
+    pub amb_g: i64,
+    pub amb_b: i64,
+    pub shininess_global: i64,
+    pub shadow_vp: Mat4,
+}
+
+#[derive(Copy, Clone)]
+pub struct Frag {
+    pub wx: i64,
+    pub wy: i64,
+    pub wz: i64,
+    pub nx: i64,
+    pub ny: i64,
+    pub nz: i64,
+    pub u: i64,
+    pub v: i64,
+}
+
+#[derive(Copy, Clone)]
+pub struct LightSample {
+    pub lx: i64,
+    pub ly: i64,
+    pub lz: i64,
+    pub r: i64,
+    pub g: i64,
+    pub b: i64,
+}
+
+#[total]
+fn slice_i64(s: &[i64], i: usize) -> i64 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+#[total]
+fn slice_u32(s: &[u32], i: usize) -> u32 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+#[total]
+fn slice_u8(s: &[u8], i: usize) -> i64 {
+    if i < s.len() { s[i] as i64 } else { 0 }
+}
+
+#[total]
+pub fn load_mat_info(
+    mat_rgba: &[u8],
+    mat_params: &[i64],
+    mat_tex_meta: &[u32],
+    mat_uv_xform: &[i64],
+    idx: usize,
+) -> MatInfo {
+    let ro = idx * 4;
+    let po = idx * 8;
+    let to = idx * 4;
+    let uo = idx * 4;
+    let mut metallic = clamp_i64(slice_i64(mat_params, po), 0, SCALE);
+    let mut roughness = clamp_i64(slice_i64(mat_params, po + 1), 2621, SCALE);
+    if roughness < 2621 {
+        roughness = 2621;
+    }
+    if metallic < 0 {
+        metallic = 0;
+    }
+    MatInfo {
+        base_r: slice_u8(mat_rgba, ro),
+        base_g: slice_u8(mat_rgba, ro + 1),
+        base_b: slice_u8(mat_rgba, ro + 2),
+        base_a: slice_u8(mat_rgba, ro + 3),
+        metallic: metallic,
+        roughness: roughness,
+        shininess: slice_i64(mat_params, po + 3),
+        alpha_mode: slice_i64(mat_params, po + 4),
+        alpha_cutoff: slice_i64(mat_params, po + 5),
+        wrap_clamp: slice_i64(mat_params, po + 7),
+        tex_off: slice_u32(mat_tex_meta, to),
+        tex_w: slice_u32(mat_tex_meta, to + 1),
+        tex_h: slice_u32(mat_tex_meta, to + 2),
+        tex_enabled: slice_u32(mat_tex_meta, to + 3),
+        u_scale: slice_i64(mat_uv_xform, uo),
+        v_scale: slice_i64(mat_uv_xform, uo + 1),
+        u_off: slice_i64(mat_uv_xform, uo + 2),
+        v_off: slice_i64(mat_uv_xform, uo + 3),
+    }
+}
+
+// SRGB_LUT: 1024-entry sRGB OETF byte table (input = linear 0..=1 in 1024 bins).
+const SRGB_LUT: [u8; 1024] = [
+    0, 3, 6, 10, 13, 15, 18, 20, 22, 23, 25, 27, 28, 30, 31, 32, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+    49, 50, 51, 52, 53, 53, 54, 55, 56, 56, 57, 58, 58, 59, 60, 61, 61, 62, 62, 63, 64, 64, 65, 66, 66, 67, 67, 68, 68, 69, 70, 70,
+    71, 71, 72, 72, 73, 73, 74, 74, 75, 76, 76, 77, 77, 78, 78, 79, 79, 79, 80, 80, 81, 81, 82, 82, 83, 83, 84, 84, 85, 85, 85, 86,
+    86, 87, 87, 88, 88, 88, 89, 89, 90, 90, 91, 91, 91, 92, 92, 93, 93, 93, 94, 94, 95, 95, 95, 96, 96, 97, 97, 97, 98, 98, 98, 99,
+    99, 99, 100, 100, 101, 101, 101, 102, 102, 102, 103, 103, 103, 104, 104, 104, 105, 105, 106, 106, 106, 107, 107, 107, 108, 108, 108, 109, 109, 109, 110, 110,
+    110, 110, 111, 111, 111, 112, 112, 112, 113, 113, 113, 114, 114, 114, 115, 115, 115, 115, 116, 116, 116, 117, 117, 117, 118, 118, 118, 118, 119, 119, 119, 120,
+    120, 120, 121, 121, 121, 121, 122, 122, 122, 123, 123, 123, 123, 124, 124, 124, 125, 125, 125, 125, 126, 126, 126, 126, 127, 127, 127, 128, 128, 128, 128, 129,
+    129, 129, 129, 130, 130, 130, 130, 131, 131, 131, 131, 132, 132, 132, 133, 133, 133, 133, 134, 134, 134, 134, 135, 135, 135, 135, 136, 136, 136, 136, 137, 137,
+    137, 137, 138, 138, 138, 138, 138, 139, 139, 139, 139, 140, 140, 140, 140, 141, 141, 141, 141, 142, 142, 142, 142, 143, 143, 143, 143, 143, 144, 144, 144, 144,
+    145, 145, 145, 145, 146, 146, 146, 146, 146, 147, 147, 147, 147, 148, 148, 148, 148, 148, 149, 149, 149, 149, 150, 150, 150, 150, 150, 151, 151, 151, 151, 152,
+    152, 152, 152, 152, 153, 153, 153, 153, 153, 154, 154, 154, 154, 155, 155, 155, 155, 155, 156, 156, 156, 156, 156, 157, 157, 157, 157, 157, 158, 158, 158, 158,
+    158, 159, 159, 159, 159, 159, 160, 160, 160, 160, 160, 161, 161, 161, 161, 161, 162, 162, 162, 162, 162, 163, 163, 163, 163, 163, 164, 164, 164, 164, 164, 165,
+    165, 165, 165, 165, 166, 166, 166, 166, 166, 167, 167, 167, 167, 167, 168, 168, 168, 168, 168, 168, 169, 169, 169, 169, 169, 170, 170, 170, 170, 170, 171, 171,
+    171, 171, 171, 171, 172, 172, 172, 172, 172, 173, 173, 173, 173, 173, 173, 174, 174, 174, 174, 174, 175, 175, 175, 175, 175, 175, 176, 176, 176, 176, 176, 177,
+    177, 177, 177, 177, 177, 178, 178, 178, 178, 178, 178, 179, 179, 179, 179, 179, 179, 180, 180, 180, 180, 180, 181, 181, 181, 181, 181, 181, 182, 182, 182, 182,
+    182, 182, 183, 183, 183, 183, 183, 183, 184, 184, 184, 184, 184, 184, 185, 185, 185, 185, 185, 185, 186, 186, 186, 186, 186, 186, 187, 187, 187, 187, 187, 187,
+    188, 188, 188, 188, 188, 188, 189, 189, 189, 189, 189, 189, 190, 190, 190, 190, 190, 190, 191, 191, 191, 191, 191, 191, 191, 192, 192, 192, 192, 192, 192, 193,
+    193, 193, 193, 193, 193, 194, 194, 194, 194, 194, 194, 194, 195, 195, 195, 195, 195, 195, 196, 196, 196, 196, 196, 196, 197, 197, 197, 197, 197, 197, 197, 198,
+    198, 198, 198, 198, 198, 199, 199, 199, 199, 199, 199, 199, 200, 200, 200, 200, 200, 200, 200, 201, 201, 201, 201, 201, 201, 202, 202, 202, 202, 202, 202, 202,
+    203, 203, 203, 203, 203, 203, 203, 204, 204, 204, 204, 204, 204, 204, 205, 205, 205, 205, 205, 205, 206, 206, 206, 206, 206, 206, 206, 207, 207, 207, 207, 207,
+    207, 207, 208, 208, 208, 208, 208, 208, 208, 209, 209, 209, 209, 209, 209, 209, 210, 210, 210, 210, 210, 210, 210, 211, 211, 211, 211, 211, 211, 211, 212, 212,
+    212, 212, 212, 212, 212, 212, 213, 213, 213, 213, 213, 213, 213, 214, 214, 214, 214, 214, 214, 214, 215, 215, 215, 215, 215, 215, 215, 216, 216, 216, 216, 216,
+    216, 216, 216, 217, 217, 217, 217, 217, 217, 217, 218, 218, 218, 218, 218, 218, 218, 219, 219, 219, 219, 219, 219, 219, 219, 220, 220, 220, 220, 220, 220, 220,
+    221, 221, 221, 221, 221, 221, 221, 221, 222, 222, 222, 222, 222, 222, 222, 222, 223, 223, 223, 223, 223, 223, 223, 224, 224, 224, 224, 224, 224, 224, 224, 225,
+    225, 225, 225, 225, 225, 225, 225, 226, 226, 226, 226, 226, 226, 226, 227, 227, 227, 227, 227, 227, 227, 227, 228, 228, 228, 228, 228, 228, 228, 228, 229, 229,
+    229, 229, 229, 229, 229, 229, 230, 230, 230, 230, 230, 230, 230, 230, 231, 231, 231, 231, 231, 231, 231, 231, 232, 232, 232, 232, 232, 232, 232, 232, 233, 233,
+    233, 233, 233, 233, 233, 233, 234, 234, 234, 234, 234, 234, 234, 234, 235, 235, 235, 235, 235, 235, 235, 235, 236, 236, 236, 236, 236, 236, 236, 236, 236, 237,
+    237, 237, 237, 237, 237, 237, 237, 238, 238, 238, 238, 238, 238, 238, 238, 239, 239, 239, 239, 239, 239, 239, 239, 239, 240, 240, 240, 240, 240, 240, 240, 240,
+    241, 241, 241, 241, 241, 241, 241, 241, 241, 242, 242, 242, 242, 242, 242, 242, 242, 243, 243, 243, 243, 243, 243, 243, 243, 243, 244, 244, 244, 244, 244, 244,
+    244, 244, 245, 245, 245, 245, 245, 245, 245, 245, 245, 246, 246, 246, 246, 246, 246, 246, 246, 246, 247, 247, 247, 247, 247, 247, 247, 247, 248, 248, 248, 248,
+    248, 248, 248, 248, 248, 249, 249, 249, 249, 249, 249, 249, 249, 249, 250, 250, 250, 250, 250, 250, 250, 250, 250, 251, 251, 251, 251, 251, 251, 251, 251, 251,
+    252, 252, 252, 252, 252, 252, 252, 252, 252, 253, 253, 253, 253, 253, 253, 253, 253, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 255, 255, 255, 255, 255,
+];
+
+#[total]
+pub fn srgb_encode_byte(linear_q16: i64) -> u8 {
+    let x = clamp_i64(linear_q16, 0, SCALE);
+    let mut idx = (x * 1023 + SCALE / 2) / SCALE;
+    if idx < 0 {
+        idx = 0;
+    }
+    if idx > 1023 {
+        idx = 1023;
+    }
+    SRGB_LUT[idx as usize]
+}
+
+/// Approximate sRGB -> linear (gamma 2.0) on a 0..=255 byte, returning Q16.16.
+#[total]
+fn linearize_u8(u: i64) -> i64 {
+    let x = clamp_i64(u, 0, 255) * SCALE / 255;
+    (x * x) >> 16
+}
+
+#[total]
+fn combine_bytes(src: i64, base: i64) -> i64 {
+    (clamp_i64(src, 0, 255) * clamp_i64(base, 0, 255)) / 255
+}
+
+/// Wrap/clamp a Q16.16 texture coordinate into texel index `[0, size - 1]`.
+#[total]
+fn wrap_coord(c: i64, size: u32, wrap_clamp: i64) -> i64 {
+    let sz = size as i64;
+    if sz <= 0 {
+        return 0;
+    }
+    if wrap_clamp != 0 {
+        if c <= 0 {
+            return 0;
+        }
+        if c >= sz * SCALE {
+            return sz - 1;
+        }
+        return c / SCALE;
+    }
+    let period = sz * SCALE;
+    let mut r = c % period;
+    if r < 0 {
+        r += period;
+    }
+    r / SCALE
+}
+
+/// Nearest-neighbor sample of the material's atlas texture with UV transform + wrap.
+#[total]
+fn sample_texture(m: &MatInfo, u: i64, v: i64, tex_rgba: &[u8]) -> Color4 {
+    let uu = ((u * m.u_scale) >> 16) + m.u_off;
+    let vv = ((v * m.v_scale) >> 16) + m.v_off;
+    let tx = wrap_coord(uu * (m.tex_w as i64), m.tex_w, m.wrap_clamp);
+    let ty = wrap_coord(vv * (m.tex_h as i64), m.tex_h, m.wrap_clamp);
+    let tw = m.tex_w as usize;
+    let th = m.tex_h as usize;
+    if tw == 0 || th == 0 || m.tex_enabled == 0 {
+        return Color4 { r: 255, g: 255, b: 255, a: 255 };
+    }
+    let off = m.tex_off as usize;
+    let idx = off + ((ty as usize * tw) + (tx as usize)) * 4;
+    if idx + 3 >= tex_rgba.len() {
+        return Color4 { r: 255, g: 255, b: 255, a: 255 };
+    }
+    Color4 {
+        r: tex_rgba[idx] as i64,
+        g: tex_rgba[idx + 1] as i64,
+        b: tex_rgba[idx + 2] as i64,
+        a: tex_rgba[idx + 3] as i64,
+    }
+}
+
+#[total]
+fn fetch_src_color(frag: &Frag, m: &MatInfo, tex_rgba: &[u8]) -> Color4 {
+    if m.tex_enabled != 0 {
+        sample_texture(m, frag.u, frag.v, tex_rgba)
+    } else {
+        Color4 { r: 255, g: 255, b: 255, a: 255 }
+    }
+}
+
+#[total]
+fn mix_q16(a: i64, b: i64, t: i64) -> i64 {
+    a + (((b - a) * clamp_i64(t, 0, SCALE)) >> 16)
+}
+
+/// Linearized base color: linear(sRGB texture or 1.0) * linear baseColorFactor.
+#[total]
+fn base_linear(src: &Color4, m: &MatInfo) -> Rgb3 {
+    let fr = clamp_i64(m.base_r, 0, 255) * SCALE / 255;
+    let fg = clamp_i64(m.base_g, 0, 255) * SCALE / 255;
+    let fb = clamp_i64(m.base_b, 0, 255) * SCALE / 255;
+    Rgb3 {
+        r: q16_mul(linearize_u8(src.r), fr),
+        g: q16_mul(linearize_u8(src.g), fg),
+        b: q16_mul(linearize_u8(src.b), fb),
+    }
+}
+
+#[total]
+fn f0_linear(base: Rgb3, metallic: i64) -> Rgb3 {
+    Rgb3 {
+        r: mix_q16(2621, base.r, metallic),
+        g: mix_q16(2621, base.g, metallic),
+        b: mix_q16(2621, base.b, metallic),
+    }
+}
+
+/// GGX / Trowbridge-Reitz normal distribution D, clamped to `[0, 32 * SCALE]`.
+#[total]
+fn d_ggx(ndoth: i64, rough: i64) -> i64 {
+    let nh = clamp_i64(ndoth, 0, SCALE);
+    let a = q16_mul(rough, rough);
+    let a2 = q16_mul(a, a);
+    let n2 = (nh * nh) >> 16;
+    let t = ((n2 * (a2 - SCALE)) >> 16) + SCALE;
+    let mut t2 = t * t;
+    if t2 < 1024 {
+        t2 = 1024;
+    }
+    let num = a2 * SCALE;
+    let q = (num * SCALE) / t2;
+    let d = (q * SCALE) / PI_Q16;
+    clamp_i64(d, 0, 32 * SCALE)
+}
+
+#[total]
+fn g1_smith(x: i64, k: i64) -> i64 {
+    let xc = clamp_i64(x, 0, SCALE);
+    let den = ((xc * (SCALE - k)) >> 16) + k;
+    let ds = if den < 1 { 1 } else { den };
+    clamp_i64((xc * SCALE) / ds, 0, SCALE)
+}
+
+/// Smith-Schlick geometry term G = G1(v) * G1(l).
+#[total]
+fn g_smith(ndotv: i64, ndotl: i64, rough: i64) -> i64 {
+    let r1 = clamp_i64(rough, 0, SCALE) + SCALE;
+    let k = ((r1 * r1) >> 16) / 8;
+    let gv = g1_smith(ndotv, k);
+    let gl = g1_smith(ndotl, k);
+    q16_mul(gv, gl)
+}
+
+/// Schlick Fresnel: F = F0 + (1 - F0) * (1 - VdotH)^5.
+#[total]
+fn schlick_f(f0: i64, vdoth: i64) -> i64 {
+    let f0c = clamp_i64(f0, 0, SCALE);
+    let t = SCALE - clamp_i64(vdoth, 0, SCALE);
+    let t2 = (t * t) >> 16;
+    let t4 = (t2 * t2) >> 16;
+    let t5 = (t4 * t) >> 16;
+    clamp_i64(f0c + (((SCALE - f0c) * t5) >> 16), 0, SCALE)
+}
+
+/// Cook-Torrance channel response per unit incident radiance (includes NdotL).
+#[total]
+fn pbr_channel(
+    base_c: i64,
+    f0_c: i64,
+    metallic: i64,
+    d_val: i64,
+    g_val: i64,
+    ndotl: i64,
+    ndotv: i64,
+    vdoth: i64,
+) -> i64 {
+    let f = schlick_f(f0_c, vdoth);
+    let kd = ((SCALE - f) * (SCALE - metallic)) >> 16;
+    let t1 = q16_mul(kd, base_c);
+    let t2 = q16_mul(t1, INV_PI_Q16);
+    let diff = q16_mul(t2, ndotl);
+    let num = q16_mul(q16_mul(d_val, g_val), f);
+    // D*G*F/(4*NdotV*NdotL) * NdotL cancels to D*G*F/(4*NdotV).
+    let den = 4 * clamp_i64(ndotv, 0, SCALE);
+    let ds = if den < 64 { 64 } else { den };
+    let spec_raw = (num * SCALE) / ds;
+    let spec = clamp_i64(spec_raw, 0, 32 * SCALE);
+    diff + spec
+}
+
+#[total]
+fn light_sample(frag: &Frag, light_pd: &[i64], light_col: &[i64], i: usize) -> Option<LightSample> {
+    let po = i * 4;
+    let co = i * 3;
+    if po + 3 >= light_pd.len() || co + 2 >= light_col.len() {
+        return None;
+    }
+    let px = light_pd[po];
+    let py = light_pd[po + 1];
+    let pz = light_pd[po + 2];
+    let kind = light_pd[po + 3];
+    let cr = clamp_i64(light_col[co], 0, 64 * SCALE);
+    let cg = clamp_i64(light_col[co + 1], 0, 64 * SCALE);
+    let cb = clamp_i64(light_col[co + 2], 0, 64 * SCALE);
+    if kind == 0 {
+        let l = vec3_normalize(vec3(px, py, pz));
+        Some(LightSample { lx: l.x, ly: l.y, lz: l.z, r: cr, g: cg, b: cb })
+    } else {
+        let dx = px - frag.wx;
+        let dy = py - frag.wy;
+        let dz = pz - frag.wz;
+        let d = vec3(dx, dy, dz);
+        let len = vec3_len(d);
+        if len <= 0 {
+            return None;
+        }
+        let l = vec3_normalize(d);
+        let d2 = (len * len) >> 16;
+        let mut att = SCALE;
+        if d2 > SCALE {
+            att = (SCALE * SCALE) / d2;
+        }
+        Some(LightSample {
+            lx: l.x, ly: l.y, lz: l.z,
+            r: q16_mul(cr, att), g: q16_mul(cg, att), b: q16_mul(cb, att),
+        })
+    }
+}
+
+#[total]
+fn shadow_factor(scfg: &ShadeCfg, frag: &Frag, shadow_zbuf: &[i32]) -> i64 {
+    if scfg.shadow_enabled == 0 || scfg.sm_w == 0 || scfg.sm_h == 0 {
+        return SCALE;
+    }
+    sample_shadow(
+        scfg.shadow_vp,
+        frag.wx,
+        frag.wy,
+        frag.wz,
+        scfg.sm_w,
+        scfg.sm_h,
+        scfg.shadow_bias,
+        shadow_zbuf,
+    )
+}
+
+#[total]
+fn pbr_add_light(
+    acc: Rgb3,
+    n: Vec3,
+    v: Vec3,
+    base: Rgb3,
+    f0: Rgb3,
+    m: &MatInfo,
+    ld: &LightSample,
+    sf: i64,
+) -> Rgb3 {
+    let l = vec3(ld.lx, ld.ly, ld.lz);
+    let ndotl = clamp_i64(vec3_dot(n, l), 0, SCALE);
+    if ndotl <= 0 {
+        return acc;
+    }
+    let ndotv = clamp_i64(vec3_dot(n, v), 0, SCALE);
+    let h = vec3_normalize(vec3_add(l, v));
+    let ndoth = clamp_i64(vec3_dot(n, h), 0, SCALE);
+    let vdoth = clamp_i64(vec3_dot(v, h), 0, SCALE);
+    let d = d_ggx(ndoth, m.roughness);
+    let g = g_smith(ndotv, ndotl, m.roughness);
+    let rr = pbr_channel(base.r, f0.r, m.metallic, d, g, ndotl, ndotv, vdoth);
+    let rg = pbr_channel(base.g, f0.g, m.metallic, d, g, ndotl, ndotv, vdoth);
+    let rb = pbr_channel(base.b, f0.b, m.metallic, d, g, ndotl, ndotv, vdoth);
+    Rgb3 {
+        r: acc.r + q16_mul(q16_mul(rr, ld.r), sf),
+        g: acc.g + q16_mul(q16_mul(rg, ld.g), sf),
+        b: acc.b + q16_mul(q16_mul(rb, ld.b), sf),
+    }
+}
+
+#[total]
+fn tm_channel(x: i64) -> i64 {
+    let xc = clamp_i64(x, 0, 64 * SCALE);
+    let x2 = (xc * xc) >> 16;
+    let num = ((164495 * x2) >> 16) + ((1966 * xc) >> 16);
+    let den = ((159252 * x2) >> 16) + ((38666 * xc) >> 16) + 9175;
+    let ds = if den < 1 { 1 } else { den };
+    clamp_i64((num * SCALE) / ds, 0, SCALE)
+}
+
+#[total]
+fn finish_rgb(acc: Rgb3) -> RgbOut {
+    RgbOut {
+        r: srgb_encode_byte(tm_channel(acc.r)),
+        g: srgb_encode_byte(tm_channel(acc.g)),
+        b: srgb_encode_byte(tm_channel(acc.b)),
+    }
+}
+
+#[total]
+fn shade_pbr(
+    scfg: &ShadeCfg,
+    frag: &Frag,
+    m: &MatInfo,
+    src: &Color4,
+    light_pd: &[i64],
+    light_col: &[i64],
+    n_lights: usize,
+    shadow_zbuf: &[i32],
+    mat_emissive: &[i64],
+    mat_idx: usize,
+) -> RgbOut {
+    let base = base_linear(src, m);
+    let f0 = f0_linear(base, m.metallic);
+    let n = vec3_normalize(vec3(frag.nx, frag.ny, frag.nz));
+    let v = vec3_normalize(vec3(
+        scfg.cam_x - frag.wx,
+        scfg.cam_y - frag.wy,
+        scfg.cam_z - frag.wz,
+    ));
+    let emo = mat_idx * 3;
+    let mut acc = Rgb3 {
+        r: q16_mul(scfg.amb_r, base.r) + slice_i64(mat_emissive, emo),
+        g: q16_mul(scfg.amb_g, base.g) + slice_i64(mat_emissive, emo + 1),
+        b: q16_mul(scfg.amb_b, base.b) + slice_i64(mat_emissive, emo + 2),
+    };
+    let sf = shadow_factor(scfg, frag, shadow_zbuf);
+    let mut i: usize = 0;
+    while i < n_lights && i < 64 {
+        match light_sample(frag, light_pd, light_col, i) {
+            Some(ld) => {
+                let use_sf = scfg.shadow_enabled != 0
+                    && (scfg.shadow_light_idx == 4294967295 || scfg.shadow_light_idx == i as u32);
+                let k = if use_sf { sf } else { SCALE };
+                acc = pbr_add_light(acc, n, v, base, f0, m, &ld, k);
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    finish_rgb(acc)
+}
+
+#[total]
+fn pow_q16(base: i64, exp: i64) -> i64 {
+    let mut e = exp;
+    let mut b = clamp_i64(base, 0, SCALE);
+    let mut r: i64 = SCALE;
+    while e > 0 {
+        if (e % 2) == 1 {
+            r = q16_mul(r, b);
+        }
+        b = q16_mul(b, b);
+        e = e / 2;
+    }
+    r
+}
+
+#[total]
+fn blinn_add_light(
+    acc: Rgb3,
+    n: Vec3,
+    v: Vec3,
+    base: Rgb3,
+    shininess_q16: i64,
+    ld: &LightSample,
+    sf: i64,
+) -> Rgb3 {
+    let l = vec3(ld.lx, ld.ly, ld.lz);
+    let ndotl = clamp_i64(vec3_dot(n, l), 0, SCALE);
+    if ndotl <= 0 {
+        return acc;
+    }
+    let h = vec3_normalize(vec3_add(l, v));
+    let ndoth = clamp_i64(vec3_dot(n, h), 0, SCALE);
+    let mut exp = shininess_q16 >> 16;
+    if exp < 1 {
+        exp = 1;
+    }
+    if exp > 128 {
+        exp = 128;
+    }
+    let spec = pow_q16(ndoth, exp);
+    let dr = q16_mul(base.r, ndotl) + spec;
+    let dg = q16_mul(base.g, ndotl) + spec;
+    let db = q16_mul(base.b, ndotl) + spec;
+    Rgb3 {
+        r: acc.r + q16_mul(q16_mul(dr, ld.r), sf),
+        g: acc.g + q16_mul(q16_mul(dg, ld.g), sf),
+        b: acc.b + q16_mul(q16_mul(db, ld.b), sf),
+    }
+}
+
+#[total]
+fn shade_blinn(
+    scfg: &ShadeCfg,
+    frag: &Frag,
+    m: &MatInfo,
+    src: &Color4,
+    light_pd: &[i64],
+    light_col: &[i64],
+    n_lights: usize,
+    shadow_zbuf: &[i32],
+    mat_emissive: &[i64],
+    mat_idx: usize,
+) -> RgbOut {
+    let base = base_linear(src, m);
+    let n = vec3_normalize(vec3(frag.nx, frag.ny, frag.nz));
+    let v = vec3_normalize(vec3(
+        scfg.cam_x - frag.wx,
+        scfg.cam_y - frag.wy,
+        scfg.cam_z - frag.wz,
+    ));
+    let emo = mat_idx * 3;
+    let mut acc = Rgb3 {
+        r: q16_mul(scfg.amb_r, base.r) + slice_i64(mat_emissive, emo),
+        g: q16_mul(scfg.amb_g, base.g) + slice_i64(mat_emissive, emo + 1),
+        b: q16_mul(scfg.amb_b, base.b) + slice_i64(mat_emissive, emo + 2),
+    };
+    let shin = if m.shininess > 0 { m.shininess } else { scfg.shininess_global };
+    let sf = shadow_factor(scfg, frag, shadow_zbuf);
+    let mut i: usize = 0;
+    while i < n_lights && i < 64 {
+        match light_sample(frag, light_pd, light_col, i) {
+            Some(ld) => {
+                let use_sf = scfg.shadow_enabled != 0
+                    && (scfg.shadow_light_idx == 4294967295 || scfg.shadow_light_idx == i as u32);
+                let k = if use_sf { sf } else { SCALE };
+                acc = blinn_add_light(acc, n, v, base, shin, &ld, k);
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    finish_rgb(acc)
+}
+
+#[total]
+pub fn shade_frag(
+    scfg: &ShadeCfg,
+    frag: &Frag,
+    m: &MatInfo,
+    tex_rgba: &[u8],
+    light_pd: &[i64],
+    light_col: &[i64],
+    n_lights: usize,
+    shadow_zbuf: &[i32],
+    mat_emissive: &[i64],
+    mat_idx: usize,
+) -> Option<RgbOut> {
+    let src = fetch_src_color(frag, m, tex_rgba);
+    let eff_r = combine_bytes(src.r, m.base_r);
+    let eff_g = combine_bytes(src.g, m.base_g);
+    let eff_b = combine_bytes(src.b, m.base_b);
+    let eff_a = combine_bytes(src.a, m.base_a);
+    if m.alpha_mode == 1 {
+        let aq = (clamp_i64(eff_a, 0, 255) * SCALE) / 255;
+        if aq < m.alpha_cutoff {
+            return None;
+        }
+    }
+    if scfg.model == 2 {
+        return Some(RgbOut {
+            r: clamp_i64(eff_r, 0, 255) as u8,
+            g: clamp_i64(eff_g, 0, 255) as u8,
+            b: clamp_i64(eff_b, 0, 255) as u8,
+        });
+    }
+    if scfg.model == 1 {
+        return Some(shade_blinn(
+            scfg, frag, m, &src, light_pd, light_col, n_lights, shadow_zbuf, mat_emissive, mat_idx,
+        ));
+    }
+    Some(shade_pbr(
+        scfg, frag, m, &src, light_pd, light_col, n_lights, shadow_zbuf, mat_emissive, mat_idx,
+    ))
+}

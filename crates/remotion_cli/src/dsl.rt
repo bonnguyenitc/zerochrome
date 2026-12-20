@@ -1,0 +1,2007 @@
+//! Runtime Declarative Scene Graph DSL (`.rscene`) v5 parser and renderer.
+//!
+//! Arena-backed (`std::arena::PageArena` over `map_pages`): zero stack framebuffers,
+//! zero static caps on layers, captions, audio tracks, WAV files, strings, or dims.
+//! Structured NDJSON diagnostics on stderr and non-zero exit on malformed input or
+//! asset-root escape; pure pixel kernels operate over caller-owned slices.
+
+use crate::io;
+use remotion_3d::{MeshKind, ProjTri, draw_mesh_3d_scratch};
+use remotion_animate::{Easing, SCALE, SpringConfig, ease, interpolate_clamped, spring};
+use remotion_animate::trig::TURN_Q16;
+use remotion_fx::{
+    LutPreset, apply_lut_and_vignette, draw_hex_radar, draw_light_leak, draw_mesh_bg,
+    draw_noise_field, draw_pinwheel_orb, draw_rain_streaks, draw_sparkle_field,
+    draw_vtext_shadow, draw_waveform_bars, fit_vtext_size, render_cinema_score_frame,
+};
+use remotion_media::{
+    MaskShape, decode_qoi_rgba, draw_bmp_masked_scaled, draw_ppm_bilinear, draw_ppm_masked_scaled,
+    draw_rgba_masked_scaled, draw_rgba_transformed, mix_wav_frame, parse_qoi_header, video_source_frame,
+};
+use remotion_render::{
+    AudioClip, AudioWaveform, BlendMode, Canvas, CaptionCue, Rgba, active_caption_index,
+    blend_u8, box_blur_rect_scratch, draw_caption_bar, draw_circle_aa, draw_progress_bar,
+    draw_ring, draw_rounded_rect_aa, draw_star_scratch, draw_text_centered_smooth, fit_text_scale,
+    render_audio_frame,
+};
+use std::arena::{AllocBuf, PageArena, byte_slice, byte_view, view_mut};
+use std::fs;
+
+pub const DEFAULT_MAX_PIXELS: u64 = 268435456;
+const MAX_DIM: u32 = 2147483647;
+const MAX_FPS: u32 = 1000000;
+const MAX_PIXEL_CAP_CEILING: u64 = 2305843009213693951;
+const AUDIO_SAMPLE_RATE: u32 = 44100;
+const PROJ_BUF_BYTES: usize = 32768;
+const PROJ_BUF_COUNT: usize = 256;
+const MAX_DIAG_EMIT: usize = 32;
+
+const ISSUE_UNKNOWN: u32 = 1;
+const ISSUE_ARGS: u32 = 2;
+const ISSUE_INT: u32 = 3;
+const ISSUE_QUOTE: u32 = 4;
+const ISSUE_CONFIG: u32 = 5;
+const ISSUE_POOL: u32 = 6;
+const ISSUE_CAPACITY: u32 = 7;
+const ISSUE_MAX_PIXELS: u32 = 9;
+
+#[derive(Copy, Clone)]
+pub enum DslOutputMode {
+    Ppm,
+    Raw,
+    Audio,
+}
+
+#[derive(Copy, Clone)]
+pub enum DslKind {
+    Bg,
+    Glow,
+    Rect,
+    Circle,
+    Star,
+    Ring,
+    Bar,
+    Blur,
+    Img,
+    Text,
+    VText,
+    ImgMask,
+    Video,
+    Mesh3D,
+    Noise,
+    Leak,
+    Lut,
+    Sprite,
+    Fade,
+    Grain,
+    MeshBg,
+    PinwheelOrb,
+    HexRadar,
+    Waveform,
+    Rain,
+    Sparkle,
+}
+
+#[derive(Copy, Clone)]
+pub struct DslLayer {
+    pub kind: DslKind,
+    pub ease: u8,
+    pub from: u32,
+    pub dur: u32,
+    pub str_off: u32,
+    pub str_len: u32,
+    pub line_no: u32,
+    pub c: [u8; 6],
+    pub p: [i32; 8],
+}
+
+#[derive(Copy, Clone)]
+pub struct DslCaption {
+    pub start_frame: u32,
+    pub end_frame: u32,
+    pub str_off: u32,
+    pub str_len: u32,
+}
+
+#[derive(Copy, Clone)]
+pub struct DslAudioFile {
+    pub start_frame: u32,
+    pub duration_frames: u32,
+    pub trim_frames: u32,
+    pub volume_pct: u32,
+    pub pan_pct: u32,
+    pub str_off: u32,
+    pub str_len: u32,
+    pub line_no: u32,
+}
+
+#[derive(Copy, Clone)]
+pub struct DslIssue {
+    pub line_no: u32,
+    pub col: u32,
+    pub code: u32,
+}
+
+#[derive(Drop)]
+pub struct DslScene<'a> {
+    pub output_mode: DslOutputMode,
+    pub has_range: bool,
+    pub render_start: u32,
+    pub render_end: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub duration: u32,
+    pub score_enabled: bool,
+    pub score_start: u32,
+    pub score_dur: u32,
+    pub score_bpm: u32,
+    pub score_vol_pct: u32,
+    pub layers: &'a mut [DslLayer],
+    pub layer_count: usize,
+    pub captions: &'a mut [DslCaption],
+    pub caption_count: usize,
+    pub audio: &'a mut [AudioClip],
+    pub audio_count: usize,
+    pub audio_files: &'a mut [DslAudioFile],
+    pub audio_file_count: usize,
+    pub pool: AllocBuf,
+    pub pool_len: usize,
+    pub issues: &'a mut [DslIssue],
+    pub issue_count: usize,
+    pub error_count: usize,
+    pub max_pixels: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct FileCacheSlot {
+    pub key_off: u32,
+    pub key_len: u32,
+    pub tag: u32,
+    pub raw: AllocBuf,
+    pub raw_len: usize,
+    pub rgba: AllocBuf,
+    pub rgba_len: usize,
+    pub qoi_w: u32,
+    pub qoi_h: u32,
+    pub loaded: bool,
+    pub ok: bool,
+    pub qoi_ready: bool,
+}
+
+#[derive(Drop)]
+pub struct RenderEnv<'a> {
+    pub arena: &'a mut PageArena,
+    pub slots: &'a mut [FileCacheSlot],
+    pub root_fd: u32,
+    pub blur: AllocBuf,
+    pub star: AllocBuf,
+    pub proj: AllocBuf,
+}
+
+fn empty_alloc() -> AllocBuf {
+    AllocBuf { ptr_addr: 0, len: 0 }
+}
+
+fn empty_slot() -> FileCacheSlot {
+    FileCacheSlot {
+        key_off: 0,
+        key_len: 0,
+        tag: 0,
+        raw: empty_alloc(),
+        raw_len: 0,
+        rgba: empty_alloc(),
+        rgba_len: 0,
+        qoi_w: 0,
+        qoi_h: 0,
+        loaded: false,
+        ok: false,
+        qoi_ready: false,
+    }
+}
+
+fn empty_layer() -> DslLayer {
+    DslLayer {
+        kind: DslKind::Bg,
+        ease: 0,
+        from: 0,
+        dur: 0,
+        str_off: 0,
+        str_len: 0,
+        line_no: 0,
+        c: [0u8; 6],
+        p: [0i32; 8],
+    }
+}
+
+fn subslice<'a>(data: &'a [u8], start: usize, len: usize) -> &'a [u8] {
+    let s = if start <= data.len() { start } else { data.len() };
+    let tail = data.split_at(s).1;
+    let l = if len <= tail.len() { len } else { tail.len() };
+    tail.split_at(l).0
+}
+
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn clamp_u8_i64(v: i64) -> u8 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v as u8 }
+}
+
+fn to_i32(v: i64) -> i32 {
+    if v < -2147483648 { -2147483648 } else if v > 2147483647 { 2147483647 } else { v as i32 }
+}
+
+fn to_u32_nonneg(v: i64) -> u32 {
+    if v < 0 { 0 } else if v > 4294967295 { 4294967295 } else { v as u32 }
+}
+
+fn to_u32_min1(v: i64) -> u32 {
+    if v < 1 { 1 } else if v > 4294967295 { 4294967295 } else { v as u32 }
+}
+
+fn to_u32_range(v: i64, lo: u32, hi: u32) -> u32 {
+    if v < (lo as i64) {
+        lo
+    } else if v > (hi as i64) {
+        hi
+    } else {
+        v as u32
+    }
+}
+
+fn pack_seed(seed: i32) -> (i32, i32) {
+    let s = if seed < 0 { 0 } else { seed };
+    (s % 32768, (s / 32768) % 32768)
+}
+
+fn unpack_seed(lo: i32, hi: i32) -> u32 {
+    let a = if lo < 0 { 0u32 } else { lo as u32 };
+    let b = if hi < 0 { 0u32 } else { hi as u32 };
+    a + b * 32768
+}
+
+fn skip_hspace(line: &[u8], mut pos: usize) -> usize {
+    while pos < line.len() && (line[pos] == b' ' || line[pos] == b'\t' || line[pos] == b'\r') {
+        pos += 1;
+    }
+    pos
+}
+
+fn next_word(line: &[u8], pos: usize) -> (usize, usize, usize) {
+    let start = skip_hspace(line, pos);
+    let mut end = start;
+    while end < line.len() {
+        let ch = line[end];
+        if ch == b' ' || ch == b'\t' || ch == b'\r' || ch == b'#' || ch == b'"' {
+            break;
+        }
+        end += 1;
+    }
+    (start, end - start, end)
+}
+
+fn next_i64(line: &[u8], pos: usize) -> (i64, usize, bool) {
+    let orig = pos;
+    let mut i = skip_hspace(line, pos);
+    if i >= line.len() {
+        return (0, orig, false);
+    }
+    let mut neg = false;
+    if line[i] == b'-' {
+        neg = true;
+        i += 1;
+    } else if line[i] == b'+' {
+        i += 1;
+    }
+    let mut val: i64 = 0;
+    let mut digits: usize = 0;
+    let mut overflow = false;
+    while i < line.len() && line[i] >= b'0' && line[i] <= b'9' {
+        let d = (line[i] - b'0') as i64;
+        if val > 461168601842738790 {
+            overflow = true;
+        } else {
+            val = val * 10 + d;
+        }
+        digits += 1;
+        i += 1;
+    }
+    if digits == 0 || overflow || !token_end(line, i) {
+        return (0, orig, false);
+    }
+    let signed = if neg { -val } else { val };
+    (signed, i, true)
+}
+
+fn token_end(line: &[u8], i: usize) -> bool {
+    if i >= line.len() {
+        return true;
+    }
+    let c = line[i];
+    c == b' ' || c == b'\t' || c == b'\r' || c == b'#' || c == b'"'
+}
+
+fn parse_ints(line: &[u8], pos: usize, out: &mut [i64]) -> (usize, usize, bool) {
+    let mut count: usize = 0;
+    let mut cur = pos;
+    while count < out.len() {
+        let p = skip_hspace(line, cur);
+        if p >= line.len() || line[p] == b'"' || line[p] == b'#' {
+            return (count, cur, false);
+        }
+        let (v, np, ok) = next_i64(line, cur);
+        if !ok {
+            return (count, cur, true);
+        }
+        out[count] = v;
+        count += 1;
+        cur = np;
+    }
+    (count, cur, false)
+}
+
+fn next_quoted(line: &[u8], pos: usize) -> (usize, usize, bool) {
+    let start = skip_hspace(line, pos);
+    if start >= line.len() || line[start] != b'"' {
+        return (0, 0, false);
+    }
+    let inner = start + 1;
+    let mut i = inner;
+    while i < line.len() && line[i] != b'"' {
+        i += 1;
+    }
+    if i >= line.len() {
+        return (0, 0, false);
+    }
+    (inner, i - inner, true)
+}
+
+fn count_newlines(input: &[u8]) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < input.len() {
+        if input[i] == b'\n' {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+fn issue_str(code: u32) -> (&'static [u8], &'static [u8]) {
+    if code == ISSUE_UNKNOWN {
+        (b"ERR_UNKNOWN_DIRECTIVE", b"unknown .rscene directive")
+    } else if code == ISSUE_ARGS {
+        (b"ERR_PARSE_ARGS", b"wrong number of arguments for directive")
+    } else if code == ISSUE_INT {
+        (b"ERR_PARSE_INT", b"malformed or overflowing integer argument")
+    } else if code == ISSUE_QUOTE {
+        (b"ERR_QUOTE", b"missing or unterminated quoted string")
+    } else if code == ISSUE_CONFIG {
+        (b"ERR_INVALID_CONFIG", b"CONFIG requires positive dimensions/fps/duration within i32/u32 range")
+    } else if code == ISSUE_MAX_PIXELS {
+        (b"ERR_MAX_PIXELS", b"CONFIG pixel count exceeds max-pixels budget")
+    } else if code == ISSUE_POOL {
+        (b"ERR_STRING_POOL", b"string pool capacity overflow")
+    } else {
+        (b"ERR_CAPACITY", b"scene arena capacity invariant violated")
+    }
+}
+
+fn push_issue(scene: &mut DslScene<'_>, line_no: u32, col: u32, code: u32) {
+    scene.error_count += 1;
+    if scene.issue_count < scene.issues.len() {
+        let idx = scene.issue_count;
+        scene.issues[idx] = DslIssue { line_no, col, code };
+        scene.issue_count += 1;
+    }
+}
+
+fn emit_parse_issues(scene: &DslScene<'_>) {
+    let n = if scene.issue_count < MAX_DIAG_EMIT { scene.issue_count } else { MAX_DIAG_EMIT };
+    let mut i: usize = 0;
+    while i < n {
+        let iss = scene.issues[i];
+        let (code_s, msg_s) = issue_str(iss.code);
+        io::write_json_diag(code_s, iss.line_no, iss.col, 0, msg_s);
+        i += 1;
+    }
+}
+
+fn intern_str(scene: &mut DslScene<'_>, text: &[u8]) -> (u32, u32) {
+    let off = scene.pool_len;
+    let cap = scene.pool.len;
+    let dst = unsafe { byte_slice(scene.pool) };
+    let mut i: usize = 0;
+    while i < text.len() && off + i < cap {
+        dst[off + i] = text[i];
+        i += 1;
+    }
+    scene.pool_len = off + i;
+    (off as u32, i as u32)
+}
+
+fn pool_slice<'a>(scene: &'a DslScene<'_>, off: u32, len: u32) -> &'a [u8] {
+    let raw = unsafe { byte_view(scene.pool) };
+    subslice(raw, off as usize, len as usize)
+}
+
+fn push_layer(scene: &mut DslScene<'_>, l: DslLayer, line_no: u32) -> u32 {
+    if scene.layer_count >= scene.layers.len() {
+        return ISSUE_CAPACITY;
+    }
+    let mut item = l;
+    item.line_no = line_no;
+    let idx = scene.layer_count;
+    scene.layers[idx] = item;
+    scene.layer_count += 1;
+    0
+}
+
+fn finish_quoted_str(scene: &mut DslScene<'_>, line: &[u8], p1: usize) -> (u32, u32, u32) {
+    let (qs, ql, ok) = next_quoted(line, p1);
+    if !ok {
+        return (0, 0, ISSUE_QUOTE);
+    }
+    if scene.pool_len >= scene.pool.len || ql > scene.pool.len - scene.pool_len {
+        return (0, 0, ISSUE_POOL);
+    }
+    let (off, len) = intern_str(scene, subslice(line, qs, ql));
+    (off, len, 0)
+}
+
+fn parse_render_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize) -> u32 {
+    let (w0, wl, p1) = next_word(line, pos);
+    let kind = subslice(line, w0, wl);
+    if bytes_eq(kind, b"audio") {
+        scene.output_mode = DslOutputMode::Audio;
+        return 0;
+    }
+    if bytes_eq(kind, b"raw") {
+        scene.output_mode = DslOutputMode::Raw;
+    } else if bytes_eq(kind, b"ppm") {
+        scene.output_mode = DslOutputMode::Ppm;
+    } else {
+        return ISSUE_ARGS;
+    }
+    let mut nums = [0i64; 2];
+    let (n, _, bad) = parse_ints(line, p1, &mut nums);
+    if bad {
+        return ISSUE_INT;
+    }
+    if n < 2 {
+        return ISSUE_ARGS;
+    }
+    scene.has_range = true;
+    scene.render_start = to_u32_nonneg(nums[0]);
+    scene.render_end = to_u32_nonneg(nums[1]);
+    0
+}
+
+fn parse_config_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize) -> u32 {
+    let mut v = [0i64; 4];
+    let (n, _, bad) = parse_ints(line, pos, &mut v);
+    if bad {
+        return ISSUE_INT;
+    }
+    if n < 4 {
+        return ISSUE_ARGS;
+    }
+    if v[0] < 1 || v[1] < 1 || v[2] < 1 || v[3] < 1 {
+        return ISSUE_CONFIG;
+    }
+    if v[0] > (MAX_DIM as i64) || v[1] > (MAX_DIM as i64) || v[2] > (MAX_FPS as i64) || v[3] > 4294967295 {
+        return ISSUE_CONFIG;
+    }
+    let w = v[0] as u64;
+    let h = v[1] as u64;
+    if w * h > scene.max_pixels {
+        return ISSUE_MAX_PIXELS;
+    }
+    scene.width = v[0] as u32;
+    scene.height = v[1] as u32;
+    scene.fps = v[2] as u32;
+    scene.duration = v[3] as u32;
+    0
+}
+
+fn parse_bg_glow(scene: &mut DslScene<'_>, is_bg: bool, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 9];
+    let (n, _, bad) = parse_ints(line, pos, &mut v);
+    if bad {
+        return ISSUE_INT;
+    }
+    let mut l = empty_layer();
+    if is_bg {
+        if n < 8 { return ISSUE_ARGS; }
+        l.kind = DslKind::Bg;
+        l.from = to_u32_nonneg(v[0]);
+        l.dur = to_u32_nonneg(v[1]);
+        l.c = [clamp_u8_i64(v[2]), clamp_u8_i64(v[3]), clamp_u8_i64(v[4]), clamp_u8_i64(v[5]), clamp_u8_i64(v[6]), clamp_u8_i64(v[7])];
+    } else {
+        if n < 9 { return ISSUE_ARGS; }
+        l.kind = DslKind::Glow;
+        l.from = to_u32_nonneg(v[0]);
+        l.dur = to_u32_nonneg(v[1]);
+        l.p[0] = to_i32(v[2]);
+        l.p[1] = to_i32(v[3]);
+        l.p[2] = to_i32(v[4]);
+        l.c = [clamp_u8_i64(v[5]), clamp_u8_i64(v[6]), clamp_u8_i64(v[7]), clamp_u8_i64(v[8]), 0, 0];
+    }
+    push_layer(scene, l, line_no)
+}
+
+fn parse_rect_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 14];
+    let (n, _, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    if n < 14 { return ISSUE_ARGS; }
+    let mut l = empty_layer();
+    l.kind = DslKind::Rect;
+    l.from = to_u32_nonneg(v[0]);
+    l.dur = to_u32_nonneg(v[1]);
+    l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), to_i32(v[6]), to_i32(v[7]), to_i32(v[8]), 0];
+    l.c = [clamp_u8_i64(v[9]), clamp_u8_i64(v[10]), clamp_u8_i64(v[11]), clamp_u8_i64(v[12]), 0, 0];
+    l.ease = clamp_u8_i64(v[13]);
+    push_layer(scene, l, line_no)
+}
+
+fn parse_circle_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 13];
+    let (n, _, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    if n < 13 { return ISSUE_ARGS; }
+    let mut l = empty_layer();
+    l.kind = DslKind::Circle;
+    l.from = to_u32_nonneg(v[0]);
+    l.dur = to_u32_nonneg(v[1]);
+    l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), to_i32(v[6]), to_i32(v[7]), 0, 0];
+    l.c = [clamp_u8_i64(v[8]), clamp_u8_i64(v[9]), clamp_u8_i64(v[10]), clamp_u8_i64(v[11]), 0, 0];
+    l.ease = clamp_u8_i64(v[12]);
+    push_layer(scene, l, line_no)
+}
+
+fn parse_star_ring(scene: &mut DslScene<'_>, is_star: bool, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 12];
+    let (n, _, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    let mut l = empty_layer();
+    if is_star {
+        if n < 12 { return ISSUE_ARGS; }
+        l.kind = DslKind::Star;
+        l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), to_i32(v[6]), to_i32(v[7]), 0, 0];
+        l.c = [clamp_u8_i64(v[8]), clamp_u8_i64(v[9]), clamp_u8_i64(v[10]), clamp_u8_i64(v[11]), 0, 0];
+    } else {
+        if n < 10 { return ISSUE_ARGS; }
+        l.kind = DslKind::Ring;
+        l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), 0, 0, 0, 0];
+        l.c = [clamp_u8_i64(v[6]), clamp_u8_i64(v[7]), clamp_u8_i64(v[8]), clamp_u8_i64(v[9]), 0, 0];
+    }
+    l.from = to_u32_nonneg(v[0]);
+    l.dur = to_u32_nonneg(v[1]);
+    push_layer(scene, l, line_no)
+}
+
+fn parse_bar_blur(scene: &mut DslScene<'_>, is_bar: bool, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 10];
+    let (n, _, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    let mut l = empty_layer();
+    if is_bar {
+        if n < 10 { return ISSUE_ARGS; }
+        l.kind = DslKind::Bar;
+        l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), 0, 0, 0, 0];
+        l.c = [clamp_u8_i64(v[6]), clamp_u8_i64(v[7]), clamp_u8_i64(v[8]), 255, 0, 0];
+        l.ease = clamp_u8_i64(v[9]);
+    } else {
+        if n < 7 { return ISSUE_ARGS; }
+        l.kind = DslKind::Blur;
+        l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), to_i32(v[6]), 0, 0, 0];
+    }
+    l.from = to_u32_nonneg(v[0]);
+    l.dur = to_u32_nonneg(v[1]);
+    push_layer(scene, l, line_no)
+}
+
+fn parse_img_text(scene: &mut DslScene<'_>, kind: DslKind, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 10];
+    let (n, p1, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    if n < 10 { return ISSUE_ARGS; }
+    let (off, len, qe) = finish_quoted_str(scene, line, p1);
+    if qe != 0 { return qe; }
+    let mut l = empty_layer();
+    l.kind = kind;
+    l.from = to_u32_nonneg(v[0]);
+    l.dur = to_u32_nonneg(v[1]);
+    l.str_off = off;
+    l.str_len = len;
+    l.ease = clamp_u8_i64(v[9]);
+    match kind {
+        DslKind::Img => {
+            l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), to_i32(v[6]), to_i32(v[7]), 0, 0];
+            l.c = [255, 255, 255, clamp_u8_i64(v[8]), 0, 0];
+        }
+        _ => {
+            l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), 0, 0, 0, 0];
+            l.c = [clamp_u8_i64(v[6]), clamp_u8_i64(v[7]), clamp_u8_i64(v[8]), 255, 0, 0];
+        }
+    }
+    push_layer(scene, l, line_no)
+}
+
+fn parse_img_mask_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 11];
+    let (n, p1, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    if n < 11 { return ISSUE_ARGS; }
+    let (off, len, qe) = finish_quoted_str(scene, line, p1);
+    if qe != 0 { return qe; }
+    let mut l = empty_layer();
+    l.kind = DslKind::ImgMask;
+    l.from = to_u32_nonneg(v[0]);
+    l.dur = to_u32_nonneg(v[1]);
+    l.str_off = off;
+    l.str_len = len;
+    l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), to_i32(v[6]), to_i32(v[7]), to_i32(v[9]), 0];
+    l.c = [255, 255, 255, clamp_u8_i64(v[8]), 0, 0];
+    l.ease = clamp_u8_i64(v[10]);
+    push_layer(scene, l, line_no)
+}
+
+fn parse_video_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 12];
+    let (n, p1, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    if n < 12 { return ISSUE_ARGS; }
+    let (off, len, qe) = finish_quoted_str(scene, line, p1);
+    if qe != 0 { return qe; }
+    let mut l = empty_layer();
+    l.kind = DslKind::Video;
+    l.from = to_u32_nonneg(v[0]);
+    l.dur = to_u32_nonneg(v[1]);
+    l.str_off = off;
+    l.str_len = len;
+    l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), to_i32(v[7]), to_i32(v[8]), to_i32(v[9]), to_i32(v[10])];
+    l.c = [if v[11] != 0 { 1 } else { 0 }, 0, 0, clamp_u8_i64(v[6]), 0, 0];
+    push_layer(scene, l, line_no)
+}
+
+fn parse_mesh3d_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 14];
+    let (n, _, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    if n < 14 { return ISSUE_ARGS; }
+    let mut l = empty_layer();
+    l.kind = DslKind::Mesh3D;
+    l.from = to_u32_nonneg(v[0]);
+    l.dur = to_u32_nonneg(v[1]);
+    l.ease = clamp_u8_i64(v[2]);
+    l.p = [to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), to_i32(v[6]), to_i32(v[7]), 0, 0, 0];
+    l.c = [clamp_u8_i64(v[8]), clamp_u8_i64(v[9]), clamp_u8_i64(v[10]), clamp_u8_i64(v[11]), clamp_u8_i64(v[12]), clamp_u8_i64(v[13])];
+    push_layer(scene, l, line_no)
+}
+
+fn parse_noise_leak_lut(scene: &mut DslScene<'_>, mode: u8, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 11];
+    let (n, _, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    let mut l = empty_layer();
+    if mode == 0 {
+        if n < 11 { return ISSUE_ARGS; }
+        let (slo, shi) = pack_seed(to_i32(v[2]));
+        l.kind = DslKind::Noise;
+        l.p = [slo, shi, to_i32(v[3]), 0, 0, 0, 0, 0];
+        l.c = [clamp_u8_i64(v[4]), clamp_u8_i64(v[5]), clamp_u8_i64(v[6]), clamp_u8_i64(v[7]), clamp_u8_i64(v[8]), clamp_u8_i64(v[9])];
+        l.ease = clamp_u8_i64(v[10]);
+    } else if mode == 1 {
+        if n < 10 { return ISSUE_ARGS; }
+        let (slo, shi) = pack_seed(to_i32(v[2]));
+        l.kind = DslKind::Leak;
+        l.p = [slo, shi, 0, 0, 0, 0, 0, 0];
+        l.c = [clamp_u8_i64(v[3]), clamp_u8_i64(v[4]), clamp_u8_i64(v[5]), clamp_u8_i64(v[6]), clamp_u8_i64(v[7]), clamp_u8_i64(v[8])];
+        l.ease = clamp_u8_i64(v[9]);
+    } else {
+        if n < 4 { return ISSUE_ARGS; }
+        l.kind = DslKind::Lut;
+        l.ease = clamp_u8_i64(v[2]);
+        l.p[0] = to_i32(v[3]);
+    }
+    l.from = to_u32_nonneg(v[0]);
+    l.dur = to_u32_nonneg(v[1]);
+    push_layer(scene, l, line_no)
+}
+
+fn parse_caption_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 2];
+    let (n, p1, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    if n < 2 { return ISSUE_ARGS; }
+    if scene.caption_count >= scene.captions.len() {
+        return ISSUE_CAPACITY;
+    }
+    let (off, len, qe) = finish_quoted_str(scene, line, p1);
+    if qe != 0 { return qe; }
+    let idx = scene.caption_count;
+    scene.captions[idx] = DslCaption {
+        start_frame: to_u32_nonneg(v[0]),
+        end_frame: to_u32_nonneg(v[1]),
+        str_off: off,
+        str_len: len,
+    };
+    scene.caption_count += 1;
+    0
+}
+
+fn parse_audio_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 7];
+    let (n, _, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    if n < 7 { return ISSUE_ARGS; }
+    if scene.audio_count >= scene.audio.len() {
+        return ISSUE_CAPACITY;
+    }
+    let dur = to_u32_min1(v[1]);
+    let wf = if v[5] == 0 {
+        AudioWaveform::Sine
+    } else if v[5] == 1 {
+        AudioWaveform::Triangle
+    } else if v[5] == 2 {
+        AudioWaveform::Saw
+    } else {
+        AudioWaveform::Noise
+    };
+    let pan = ((to_u32_range(v[6], 0, 100) as i64) * SCALE) / 100;
+    let fi = if dur >= 8 { 2 } else if dur >= 4 { 1 } else { 0 };
+    let fo = if dur >= 9 { 3 } else if dur >= 4 { 1 } else { 0 };
+    let idx = scene.audio_count;
+    scene.audio[idx] = AudioClip {
+        start_frame: to_u32_nonneg(v[0]),
+        duration_frames: dur,
+        freq_start_hz: to_u32_nonneg(v[2]),
+        freq_end_hz: to_u32_nonneg(v[3]),
+        amp: to_i32(v[4]),
+        fade_in_frames: fi,
+        fade_out_frames: fo,
+        waveform: wf,
+        pan_q16: pan,
+    };
+    scene.audio_count += 1;
+    0
+}
+
+fn parse_audio_file_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 5];
+    let (n, p1, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    if n < 5 { return ISSUE_ARGS; }
+    if scene.audio_file_count >= scene.audio_files.len() {
+        return ISSUE_CAPACITY;
+    }
+    let (off, len, qe) = finish_quoted_str(scene, line, p1);
+    if qe != 0 { return qe; }
+    let idx = scene.audio_file_count;
+    scene.audio_files[idx] = DslAudioFile {
+        start_frame: to_u32_nonneg(v[0]),
+        duration_frames: to_u32_nonneg(v[1]),
+        trim_frames: to_u32_nonneg(v[2]),
+        volume_pct: to_u32_range(v[3], 0, 200),
+        pan_pct: to_u32_range(v[4], 0, 100),
+        str_off: off,
+        str_len: len,
+        line_no,
+    };
+    scene.audio_file_count += 1;
+    0
+}
+
+fn parse_sprite_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 14];
+    let (n, p1, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    if n < 13 { return ISSUE_ARGS; }
+    let (off, len, qe) = finish_quoted_str(scene, line, p1);
+    if qe != 0 { return qe; }
+    let rot0 = if n >= 14 { to_i32(v[13]) } else { 0 };
+    let mut l = empty_layer();
+    l.kind = DslKind::Sprite;
+    l.from = to_u32_nonneg(v[0]);
+    l.dur = to_u32_nonneg(v[1]);
+    l.str_off = off;
+    l.str_len = len;
+    l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), to_i32(v[6]), to_i32(v[7]), to_i32(v[8]), rot0];
+    l.c = [clamp_u8_i64(v[9]), clamp_u8_i64(v[10]), clamp_u8_i64(v[11]), 255, 0, 0];
+    l.ease = clamp_u8_i64(v[12]);
+    push_layer(scene, l, line_no)
+}
+
+fn parse_fade_grain_cmd(scene: &mut DslScene<'_>, is_fade: bool, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 8];
+    let (n, _, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    let mut l = empty_layer();
+    if is_fade {
+        if n < 8 { return ISSUE_ARGS; }
+        l.kind = DslKind::Fade;
+        l.c = [clamp_u8_i64(v[2]), clamp_u8_i64(v[3]), clamp_u8_i64(v[4]), clamp_u8_i64(v[5]), clamp_u8_i64(v[6]), 0];
+        l.ease = clamp_u8_i64(v[7]);
+    } else {
+        if n < 3 { return ISSUE_ARGS; }
+        l.kind = DslKind::Grain;
+        l.c[0] = clamp_u8_i64(v[2]);
+    }
+    l.from = to_u32_nonneg(v[0]);
+    l.dur = to_u32_nonneg(v[1]);
+    push_layer(scene, l, line_no)
+}
+
+fn parse_orb_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 15];
+    let (n, _, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    if n < 15 { return ISSUE_ARGS; }
+    let mut l = empty_layer();
+    l.kind = DslKind::PinwheelOrb;
+    l.from = to_u32_nonneg(v[0]);
+    l.dur = to_u32_nonneg(v[1]);
+    l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), to_i32(v[6]), to_i32(v[7]), to_i32(v[8]), to_i32(v[9])];
+    l.c = [clamp_u8_i64(v[10]), clamp_u8_i64(v[11]), clamp_u8_i64(v[12]), clamp_u8_i64(v[13]), 0, 0];
+    l.ease = clamp_u8_i64(v[14]);
+    push_layer(scene, l, line_no)
+}
+
+fn parse_cinema_a(scene: &mut DslScene<'_>, sub: u8, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 7];
+    let (n, _, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    let mut l = empty_layer();
+    if sub == 0 {
+        if n < 7 { return ISSUE_ARGS; }
+        l.kind = DslKind::MeshBg;
+        l.c = [clamp_u8_i64(v[2]), clamp_u8_i64(v[3]), clamp_u8_i64(v[4]), clamp_u8_i64(v[5]), clamp_u8_i64(v[6]), 0];
+    } else if sub == 1 {
+        if n < 5 { return ISSUE_ARGS; }
+        l.kind = DslKind::HexRadar;
+        l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), 0, 0, 0, 0, 0];
+    } else {
+        if n < 7 { return ISSUE_ARGS; }
+        l.kind = DslKind::Waveform;
+        l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), 0, 0, 0, 0];
+        l.c[0] = clamp_u8_i64(v[6]);
+    }
+    l.from = to_u32_nonneg(v[0]);
+    l.dur = to_u32_nonneg(v[1]);
+    push_layer(scene, l, line_no)
+}
+
+fn parse_cinema_b(scene: &mut DslScene<'_>, sub: u8, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 5];
+    let (n, _, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    let mut l = empty_layer();
+    if sub == 0 {
+        if n < 5 { return ISSUE_ARGS; }
+        l.kind = DslKind::Rain;
+        l.p = [to_i32(v[2]), to_i32(v[3]), 0, 0, 0, 0, 0, 0];
+        l.c[0] = clamp_u8_i64(v[4]);
+    } else {
+        if n < 4 { return ISSUE_ARGS; }
+        l.kind = DslKind::Sparkle;
+        l.c = [clamp_u8_i64(v[2]), clamp_u8_i64(v[3]), 0, 0, 0, 0];
+    }
+    l.from = to_u32_nonneg(v[0]);
+    l.dur = to_u32_nonneg(v[1]);
+    push_layer(scene, l, line_no)
+}
+
+fn parse_score_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize) -> u32 {
+    let mut v = [0i64; 4];
+    let (n, _, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    if n < 4 { return ISSUE_ARGS; }
+    scene.score_enabled = true;
+    scene.score_start = to_u32_nonneg(v[0]);
+    scene.score_dur = to_u32_nonneg(v[1]);
+    scene.score_bpm = to_u32_range(v[2], 60, 200);
+    scene.score_vol_pct = to_u32_range(v[3], 0, 150);
+    0
+}
+
+fn parse_line_v5(scene: &mut DslScene<'_>, cmd: &[u8], line: &[u8], p1: usize, line_no: u32) -> u32 {
+    if bytes_eq(cmd, b"MESH_BG") {
+        parse_cinema_a(scene, 0, line, p1, line_no)
+    } else if bytes_eq(cmd, b"ORB") {
+        parse_orb_cmd(scene, line, p1, line_no)
+    } else if bytes_eq(cmd, b"HEX_RADAR") {
+        parse_cinema_a(scene, 1, line, p1, line_no)
+    } else if bytes_eq(cmd, b"WAVEFORM") {
+        parse_cinema_a(scene, 2, line, p1, line_no)
+    } else if bytes_eq(cmd, b"RAIN") {
+        parse_cinema_b(scene, 0, line, p1, line_no)
+    } else if bytes_eq(cmd, b"SPARKLE") {
+        parse_cinema_b(scene, 1, line, p1, line_no)
+    } else if bytes_eq(cmd, b"SCORE") {
+        parse_score_cmd(scene, line, p1)
+    } else {
+        ISSUE_UNKNOWN
+    }
+}
+
+fn parse_line_v4(scene: &mut DslScene<'_>, cmd: &[u8], line: &[u8], p1: usize, line_no: u32) -> u32 {
+    if bytes_eq(cmd, b"VTEXT") {
+        parse_img_text(scene, DslKind::VText, line, p1, line_no)
+    } else if bytes_eq(cmd, b"IMG_MASK") {
+        parse_img_mask_cmd(scene, line, p1, line_no)
+    } else if bytes_eq(cmd, b"VIDEO") {
+        parse_video_cmd(scene, line, p1, line_no)
+    } else if bytes_eq(cmd, b"MESH3D") {
+        parse_mesh3d_cmd(scene, line, p1, line_no)
+    } else if bytes_eq(cmd, b"NOISE") {
+        parse_noise_leak_lut(scene, 0, line, p1, line_no)
+    } else if bytes_eq(cmd, b"LEAK") {
+        parse_noise_leak_lut(scene, 1, line, p1, line_no)
+    } else if bytes_eq(cmd, b"LUT") {
+        parse_noise_leak_lut(scene, 2, line, p1, line_no)
+    } else if bytes_eq(cmd, b"AUDIO_FILE") {
+        parse_audio_file_cmd(scene, line, p1, line_no)
+    } else {
+        parse_line_v45b(scene, cmd, line, p1, line_no)
+    }
+}
+
+fn parse_line_v45b(scene: &mut DslScene<'_>, cmd: &[u8], line: &[u8], p1: usize, line_no: u32) -> u32 {
+    if bytes_eq(cmd, b"SPRITE") {
+        parse_sprite_cmd(scene, line, p1, line_no)
+    } else if bytes_eq(cmd, b"FADE") {
+        parse_fade_grain_cmd(scene, true, line, p1, line_no)
+    } else if bytes_eq(cmd, b"GRAIN") {
+        parse_fade_grain_cmd(scene, false, line, p1, line_no)
+    } else {
+        parse_line_v5(scene, cmd, line, p1, line_no)
+    }
+}
+
+fn parse_line_core(scene: &mut DslScene<'_>, cmd: &[u8], line: &[u8], p1: usize, line_no: u32) -> u32 {
+    if bytes_eq(cmd, b"RSCENE") {
+        0
+    } else if bytes_eq(cmd, b"RENDER") {
+        parse_render_cmd(scene, line, p1)
+    } else if bytes_eq(cmd, b"CONFIG") {
+        parse_config_cmd(scene, line, p1)
+    } else if bytes_eq(cmd, b"BG") {
+        parse_bg_glow(scene, true, line, p1, line_no)
+    } else if bytes_eq(cmd, b"GLOW") {
+        parse_bg_glow(scene, false, line, p1, line_no)
+    } else {
+        parse_line_geom_b(scene, cmd, line, p1, line_no)
+    }
+}
+
+fn parse_line_geom_b(scene: &mut DslScene<'_>, cmd: &[u8], line: &[u8], p1: usize, line_no: u32) -> u32 {
+    if bytes_eq(cmd, b"RECT") {
+        parse_rect_cmd(scene, line, p1, line_no)
+    } else if bytes_eq(cmd, b"CIRCLE") {
+        parse_circle_cmd(scene, line, p1, line_no)
+    } else if bytes_eq(cmd, b"STAR") {
+        parse_star_ring(scene, true, line, p1, line_no)
+    } else if bytes_eq(cmd, b"RING") {
+        parse_star_ring(scene, false, line, p1, line_no)
+    } else if bytes_eq(cmd, b"BAR") {
+        parse_bar_blur(scene, true, line, p1, line_no)
+    } else if bytes_eq(cmd, b"BLUR") {
+        parse_bar_blur(scene, false, line, p1, line_no)
+    } else {
+        parse_line_geom_c(scene, cmd, line, p1, line_no)
+    }
+}
+
+fn parse_line_geom_c(scene: &mut DslScene<'_>, cmd: &[u8], line: &[u8], p1: usize, line_no: u32) -> u32 {
+    if bytes_eq(cmd, b"IMG") {
+        parse_img_text(scene, DslKind::Img, line, p1, line_no)
+    } else if bytes_eq(cmd, b"TEXT") {
+        parse_img_text(scene, DslKind::Text, line, p1, line_no)
+    } else if bytes_eq(cmd, b"CAPTION") {
+        parse_caption_cmd(scene, line, p1, line_no)
+    } else if bytes_eq(cmd, b"AUDIO") {
+        parse_audio_cmd(scene, line, p1, line_no)
+    } else {
+        parse_line_v4(scene, cmd, line, p1, line_no)
+    }
+}
+
+fn parse_line(scene: &mut DslScene<'_>, line: &[u8], line_no: u32) {
+    let p0 = skip_hspace(line, 0);
+    if p0 >= line.len() || line[p0] == b'#' {
+        return;
+    }
+    let (w0, wl, p1) = next_word(line, 0);
+    if wl == 0 {
+        return;
+    }
+    let cmd = subslice(line, w0, wl);
+    let ec = parse_line_core(scene, cmd, line, p1, line_no);
+    if ec != 0 {
+        push_issue(scene, line_no, (p1 + 1) as u32, ec);
+    }
+}
+
+fn alloc_slice<'a, T>(arena: &'a mut PageArena, cap: usize) -> Option<&'a mut [T]> {
+    let p = arena.alloc_typed::<T>(cap);
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { view_mut(p, cap) })
+    }
+}
+
+fn build_scene_skeleton<'a>(
+    arena: &'a mut PageArena,
+    line_cap: usize,
+    pool_bytes: usize,
+    max_pixels: u64,
+) -> Option<DslScene<'a>> {
+    let p_layers = arena.alloc_typed::<DslLayer>(line_cap);
+    let p_captions = arena.alloc_typed::<DslCaption>(line_cap);
+    let p_audio = arena.alloc_typed::<AudioClip>(line_cap);
+    let p_audio_files = arena.alloc_typed::<DslAudioFile>(line_cap);
+    let p_issues = arena.alloc_typed::<DslIssue>(line_cap);
+    let pool = arena.alloc_bytes(pool_bytes);
+    if p_layers.is_null()
+        || p_captions.is_null()
+        || p_audio.is_null()
+        || p_audio_files.is_null()
+        || p_issues.is_null()
+        || pool.ptr_addr == 0
+    {
+        return None;
+    }
+    let layers = unsafe { view_mut(p_layers, line_cap) };
+    let captions = unsafe { view_mut(p_captions, line_cap) };
+    let audio = unsafe { view_mut(p_audio, line_cap) };
+    let audio_files = unsafe { view_mut(p_audio_files, line_cap) };
+    let issues = unsafe { view_mut(p_issues, line_cap) };
+    Some(DslScene {
+        output_mode: DslOutputMode::Ppm, has_range: false, render_start: 0, render_end: 120,
+        width: 640, height: 360, fps: 30, duration: 120,
+        score_enabled: false, score_start: 0, score_dur: 0, score_bpm: 124, score_vol_pct: 100,
+        layers, layer_count: 0, captions, caption_count: 0, audio, audio_count: 0,
+        audio_files, audio_file_count: 0, pool, pool_len: 0,
+        issues, issue_count: 0, error_count: 0, max_pixels,
+    })
+}
+
+/// Parses a `.rscene` script into arena-resident slices. No fixed layer/string caps.
+pub fn parse_dsl<'a>(input: &[u8], arena: &'a mut PageArena, max_pixels: u64) -> Option<DslScene<'a>> {
+    let line_cap = count_newlines(input) + 16;
+    let eff_max = if max_pixels > MAX_PIXEL_CAP_CEILING { MAX_PIXEL_CAP_CEILING } else { max_pixels };
+    let mut scene = match build_scene_skeleton(arena, line_cap, input.len() + 16, eff_max) {
+        Some(s) => s,
+        None => return None,
+    };
+    let mut pos: usize = 0;
+    let mut line_no: u32 = 1;
+    while pos < input.len() {
+        let mut end = pos;
+        while end < input.len() && input[end] != b'\n' {
+            end += 1;
+        }
+        parse_line(&mut scene, subslice(input, pos, end - pos), line_no);
+        pos = if end < input.len() { end + 1 } else { input.len() };
+        line_no += 1;
+    }
+    Some(scene)
+}
+
+fn eval_ease_q16(local: u32, dur: u32, fps: u32, ease_id: u8) -> i64 {
+    if ease_id == 3 {
+        return spring(local, fps, SpringConfig::snappy());
+    }
+    let span = if dur > 1 { (dur - 1) as i64 } else { 1 };
+    let raw = interpolate_clamped(local as i64, 0, span, 0, SCALE);
+    let kind = if ease_id == 1 {
+        Easing::QuadOut
+    } else if ease_id == 2 {
+        Easing::CubicInOut
+    } else if ease_id == 4 {
+        Easing::Smoothstep
+    } else {
+        Easing::Linear
+    };
+    ease(kind, raw)
+}
+
+fn lerp_i32_q16(a: i32, b: i32, t_q16: i64) -> i32 {
+    a + ((((b as i64 - a as i64) * t_q16) / SCALE) as i32)
+}
+
+fn mask_from_i32(m: i32) -> MaskShape {
+    if m == 1 {
+        MaskShape::Circle
+    } else if m > 1 {
+        MaskShape::RoundedRect(m)
+    } else {
+        MaskShape::None
+    }
+}
+
+fn mesh_kind_from_u8(id: u8) -> MeshKind {
+    if id == 1 {
+        MeshKind::Octahedron
+    } else if id == 2 {
+        MeshKind::Pyramid
+    } else if id == 3 {
+        MeshKind::Diamond
+    } else if id == 4 {
+        MeshKind::GridFloor
+    } else {
+        MeshKind::Cube
+    }
+}
+
+fn lut_preset_from_u8(id: u8) -> LutPreset {
+    if id == 1 {
+        LutPreset::CinematicTealOrange
+    } else if id == 2 {
+        LutPreset::LinearDark
+    } else if id == 3 {
+        LutPreset::CyberNeon
+    } else if id == 4 {
+        LutPreset::WarmFilm
+    } else if id == 5 {
+        LutPreset::NoirMono
+    } else {
+        LutPreset::None
+    }
+}
+
+fn blend_mode_from_u8(id: u8) -> BlendMode {
+    if id == 1 {
+        BlendMode::Multiply
+    } else if id == 2 {
+        BlendMode::Screen
+    } else if id == 3 {
+        BlendMode::Add
+    } else if id == 4 {
+        BlendMode::Overlay
+    } else {
+        BlendMode::Normal
+    }
+}
+
+fn ensure_buf_cap(cur: AllocBuf, needed: usize, arena: &mut PageArena) -> AllocBuf {
+    if needed == 0 {
+        return cur;
+    }
+    if cur.ptr_addr != 0 && cur.len >= needed {
+        return cur;
+    }
+    let cap = if needed > 8589934592 {
+        needed
+    } else {
+        needed * 2
+    };
+    arena.alloc_bytes(cap)
+}
+
+fn raw_bytes<'a>(slot: FileCacheSlot) -> &'a [u8] {
+    let all = unsafe { byte_view(slot.raw) };
+    let n = if slot.raw_len <= all.len() { slot.raw_len } else { all.len() };
+    all.split_at(n).0
+}
+
+fn rgba_bytes<'a>(slot: FileCacheSlot) -> &'a [u8] {
+    let all = unsafe { byte_view(slot.rgba) };
+    let n = if slot.rgba_len <= all.len() { slot.rgba_len } else { all.len() };
+    all.split_at(n).0
+}
+
+fn load_path_slot(
+    path: &[u8],
+    key_off: u32,
+    key_len: u32,
+    tag: u32,
+    root_fd: u32,
+    arena: &mut PageArena,
+    slot: &mut FileCacheSlot,
+) -> bool {
+    if slot.loaded && slot.key_off == key_off && slot.key_len == key_len && slot.tag == tag {
+        return slot.ok;
+    }
+    slot.key_off = key_off;
+    slot.key_len = key_len;
+    slot.tag = tag;
+    slot.loaded = true;
+    slot.ok = false;
+    slot.qoi_ready = false;
+    slot.rgba_len = 0;
+    slot.raw_len = 0;
+    let sz = match fs::asset_file_size(root_fd, path) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if sz == 0 || sz > 8589934592 {
+        return false;
+    }
+    let need = sz as usize;
+    let rawb = ensure_buf_cap(slot.raw, need, arena);
+    slot.raw = rawb;
+    if rawb.ptr_addr == 0 || rawb.len < need {
+        return false;
+    }
+    let full = unsafe { byte_slice(rawb) };
+    let dst = full.split_at_mut(need).0;
+    let got = match fs::read_asset_into(root_fd, path, dst) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    slot.raw_len = got;
+    slot.ok = got > 0;
+    slot.ok
+}
+
+fn is_qoi_bytes(data: &[u8]) -> bool {
+    data.len() >= 4 && data[0] == b'q' && data[1] == b'o' && data[2] == b'i' && data[3] == b'f'
+}
+
+fn ensure_qoi_rgba(slot: &mut FileCacheSlot, arena: &mut PageArena) -> bool {
+    if slot.qoi_ready {
+        return true;
+    }
+    if !slot.ok {
+        return false;
+    }
+    let data = raw_bytes(*slot);
+    if !is_qoi_bytes(data) {
+        return false;
+    }
+    let hdr = match parse_qoi_header(data) {
+        Some(h) => h,
+        None => return false,
+    };
+    if hdr.width == 0 || hdr.height == 0 {
+        return false;
+    }
+    let need64 = (hdr.width as u64) * (hdr.height as u64) * 4;
+    if need64 > 8589934592 {
+        return false;
+    }
+    let need = need64 as usize;
+    let rb = ensure_buf_cap(slot.rgba, need, arena);
+    slot.rgba = rb;
+    if rb.ptr_addr == 0 || rb.len < need {
+        return false;
+    }
+    let out_full = unsafe { byte_slice(rb) };
+    let out = out_full.split_at_mut(need).0;
+    match decode_qoi_rgba(data, out) {
+        Some(_) => {
+            slot.qoi_w = hdr.width;
+            slot.qoi_h = hdr.height;
+            slot.rgba_len = need;
+            slot.qoi_ready = true;
+            true
+        }
+        None => false,
+    }
+}
+
+fn draw_auto_img_masked(
+    canvas: &mut Canvas<'_>,
+    data: &[u8],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    alpha: u8,
+    mask: MaskShape,
+    slot: &mut FileCacheSlot,
+    arena: &mut PageArena,
+) {
+    if is_qoi_bytes(data) {
+        if ensure_qoi_rgba(slot, arena) {
+            let rs = rgba_bytes(*slot);
+            let _ = draw_rgba_masked_scaled(canvas, rs, slot.qoi_w, slot.qoi_h, x, y, w, h, alpha, mask, BlendMode::Normal);
+        }
+    } else if data.len() >= 2 && data[0] == b'B' && data[1] == b'M' {
+        let _ = draw_bmp_masked_scaled(canvas, data, x, y, w, h, alpha, mask, BlendMode::Normal);
+    } else if data.len() >= 2 && data[0] == b'P' && data[1] == b'6' {
+        match mask {
+            MaskShape::None => {
+                let _ = draw_ppm_bilinear(canvas, data, x, y, w, h, alpha, BlendMode::Normal);
+            }
+            _ => {
+                let _ = draw_ppm_masked_scaled(canvas, data, x, y, w, h, alpha, mask, BlendMode::Normal);
+            }
+        }
+    }
+}
+
+fn render_img_layer(
+    canvas: &mut Canvas<'_>,
+    scene: &DslScene<'_>,
+    l: &DslLayer,
+    t_q16: i64,
+    masked: bool,
+    env: &mut RenderEnv<'_>,
+    slot_idx: usize,
+) -> bool {
+    let path = pool_slice(scene, l.str_off, l.str_len);
+    let ok = load_path_slot(path, l.str_off, l.str_len, 0, env.root_fd, env.arena, &mut env.slots[slot_idx]);
+    if !ok {
+        return false;
+    }
+    let x = lerp_i32_q16(l.p[0], l.p[2], t_q16);
+    let y = lerp_i32_q16(l.p[1], l.p[3], t_q16);
+    let data = raw_bytes(env.slots[slot_idx]);
+    let mask = if masked { mask_from_i32(l.p[6]) } else { MaskShape::None };
+    draw_auto_img_masked(canvas, data, x, y, l.p[4], l.p[5], l.c[3], mask, &mut env.slots[slot_idx], env.arena);
+    true
+}
+
+fn render_sprite_layer(
+    canvas: &mut Canvas<'_>,
+    scene: &DslScene<'_>,
+    l: &DslLayer,
+    local: u32,
+    t_q16: i64,
+    env: &mut RenderEnv<'_>,
+    slot_idx: usize,
+) -> bool {
+    let path = pool_slice(scene, l.str_off, l.str_len);
+    let ok = load_path_slot(path, l.str_off, l.str_len, 0, env.root_fd, env.arena, &mut env.slots[slot_idx]);
+    if !ok || !ensure_qoi_rgba(&mut env.slots[slot_idx], env.arena) {
+        return false;
+    }
+    let cx = lerp_i32_q16(l.p[0], l.p[2], t_q16);
+    let cy = lerp_i32_q16(l.p[1], l.p[3], t_q16);
+    let s_pct = lerp_i32_q16(l.p[4], l.p[5], t_q16);
+    let scale_q16 = ((s_pct as i64) * SCALE) / 100;
+    let alpha = clamp_u8_i64(lerp_i32_q16(l.c[0] as i32, l.c[1] as i32, t_q16) as i64);
+    let ang_tenths = (l.p[7] as i64) * 10 + (local as i64) * (l.p[6] as i64);
+    let angle_q16 = (ang_tenths * TURN_Q16) / 3600;
+    let mode = blend_mode_from_u8(l.c[2]);
+    let slot = env.slots[slot_idx];
+    let rs = rgba_bytes(slot);
+    let _ = draw_rgba_transformed(canvas, rs, slot.qoi_w, slot.qoi_h, cx, cy, scale_q16, angle_q16, alpha, mode);
+    true
+}
+
+fn render_fade_layer(canvas: &mut Canvas<'_>, l: &DslLayer, t_q16: i64) {
+    let alpha = clamp_u8_i64(lerp_i32_q16(l.c[3] as i32, l.c[4] as i32, t_q16) as i64);
+    if alpha == 0 {
+        return;
+    }
+    let total = (canvas.width as usize) * (canvas.height as usize);
+    let len = canvas.pixels.len();
+    let r = l.c[0];
+    let g = l.c[1];
+    let b = l.c[2];
+    let mut i: usize = 0;
+    let mut idx: usize = 0;
+    while i < total && idx + 2 < len {
+        canvas.pixels[idx] = blend_u8(canvas.pixels[idx], r, alpha);
+        canvas.pixels[idx + 1] = blend_u8(canvas.pixels[idx + 1], g, alpha);
+        canvas.pixels[idx + 2] = blend_u8(canvas.pixels[idx + 2], b, alpha);
+        i += 1;
+        idx += 3;
+    }
+}
+
+fn render_grain_layer(canvas: &mut Canvas<'_>, l: &DslLayer, frame: u32) {
+    let strength = if l.c[0] > 32 { 32i32 } else { l.c[0] as i32 };
+    if strength <= 0 {
+        return;
+    }
+    let total = (canvas.width as usize) * (canvas.height as usize);
+    let len = canvas.pixels.len();
+    let mut st: u32 = frame.wrapping_mul(0x9E37_79B9).wrapping_add(0x632B_E59B);
+    if st == 0 {
+        st = 0x1234_5678;
+    }
+    let mut i: usize = 0;
+    let mut idx: usize = 0;
+    while i < total && idx + 2 < len {
+        st ^= st << 13;
+        st ^= st >> 17;
+        st ^= st << 5;
+        let d = ((((st & 255) as i32) * (strength * 2 + 1)) >> 8) - strength;
+        if d != 0 {
+            let r = (canvas.pixels[idx] as i32) + d;
+            let g = (canvas.pixels[idx + 1] as i32) + d;
+            let b = (canvas.pixels[idx + 2] as i32) + d;
+            canvas.pixels[idx] = if r < 0 { 0 } else if r > 255 { 255 } else { r as u8 };
+            canvas.pixels[idx + 1] = if g < 0 { 0 } else if g > 255 { 255 } else { g as u8 };
+            canvas.pixels[idx + 2] = if b < 0 { 0 } else if b > 255 { 255 } else { b as u8 };
+        }
+        i += 1;
+        idx += 3;
+    }
+}
+
+fn write_u32_min4_dec(out: &mut [u8], pos: usize, val: u32) -> usize {
+    let mut tmp = [0u8; 10];
+    let mut v = val;
+    let mut n: usize = 0;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        while v > 0 && n < 10 {
+            tmp[n] = b'0' + ((v % 10) as u8);
+            v /= 10;
+            n += 1;
+        }
+    }
+    let mut p = pos;
+    let mut z = n;
+    while z < 4 {
+        if p < out.len() { out[p] = b'0'; p += 1; }
+        z += 1;
+    }
+    let ts: &[u8] = &tmp;
+    while n > 0 {
+        n -= 1;
+        if p < out.len() {
+            out[p] = ts[n];
+            p += 1;
+        }
+    }
+    p
+}
+
+fn build_video_path(prefix: &[u8], frame_idx: u32, out: &mut [u8]) -> usize {
+    let mut n: usize = 0;
+    while n < prefix.len() && n + 16 < out.len() {
+        out[n] = prefix[n];
+        n += 1;
+    }
+    let has_ext = n >= 4 && out[n - 4] == b'.';
+    if !has_ext && n + 12 <= out.len() {
+        n = write_u32_min4_dec(out, n, frame_idx);
+        out[n] = b'.';
+        out[n + 1] = b'p';
+        out[n + 2] = b'p';
+        out[n + 3] = b'm';
+        n += 4;
+    }
+    n
+}
+
+fn render_video_layer(
+    canvas: &mut Canvas<'_>,
+    scene: &DslScene<'_>,
+    l: &DslLayer,
+    local: u32,
+    env: &mut RenderEnv<'_>,
+    slot_idx: usize,
+) -> bool {
+    let trim = if l.p[5] < 0 { 0u32 } else { l.p[5] as u32 };
+    let rate_q16 = if l.p[6] <= 0 { SCALE } else { ((l.p[6] as i64) * SCALE) / 100 };
+    let total = if l.p[7] < 0 { 0u32 } else { l.p[7] as u32 };
+    let src_frame = match video_source_frame(local, trim, rate_q16, total, l.c[0] != 0) {
+        Some(f) => f,
+        None => return true,
+    };
+    let mut path_buf = [0u8; 1024];
+    let plen = build_video_path(pool_slice(scene, l.str_off, l.str_len), src_frame, &mut path_buf);
+    let pslice: &[u8] = path_buf.split_at(plen).0;
+    let ok = load_path_slot(pslice, l.str_off, l.str_len, src_frame, env.root_fd, env.arena, &mut env.slots[slot_idx]);
+    if !ok {
+        return false;
+    }
+    let data = raw_bytes(env.slots[slot_idx]);
+    let mask = mask_from_i32(l.p[4]);
+    draw_auto_img_masked(canvas, data, l.p[0], l.p[1], l.p[2], l.p[3], l.c[3], mask, &mut env.slots[slot_idx], env.arena);
+    true
+}
+
+fn render_mesh3d_layer(canvas: &mut Canvas<'_>, l: &DslLayer, local: u32, env: &RenderEnv<'_>) -> bool {
+    let kind = mesh_kind_from_u8(l.ease);
+    let step = TURN_Q16 / 360;
+    let rx = (local as i64) * (l.p[3] as i64) * step;
+    let ry = (local as i64) * (l.p[4] as i64) * step;
+    let base = Rgba::rgb(l.c[0], l.c[1], l.c[2]);
+    let wa = if l.c[3] == 0 && l.c[4] == 0 && l.c[5] == 0 { 0u8 } else { 200u8 };
+    let wire = Rgba::rgba(l.c[3], l.c[4], l.c[5], wa);
+    let pb = unsafe { std::arena::view_mut::<ProjTri>(env.proj.ptr_addr as *mut ProjTri, PROJ_BUF_COUNT) };
+    draw_mesh_3d_scratch(canvas, kind, l.p[0], l.p[1], l.p[2], rx, ry, 0, base, wire, pb)
+}
+
+fn render_fx_layer(canvas: &mut Canvas<'_>, l: &DslLayer, local: u32, dur: u32) {
+    let ca = Rgba::rgb(l.c[0], l.c[1], l.c[2]);
+    let cb = Rgba::rgb(l.c[3], l.c[4], l.c[5]);
+    match l.kind {
+        DslKind::Noise => {
+            let seed = unpack_seed(l.p[0], l.p[1]);
+            let shift = if l.p[2] < 0 { 0u32 } else if l.p[2] > 10 { 10u32 } else { l.p[2] as u32 };
+            let time_q16 = (local as i64) * (SCALE / 12);
+            draw_noise_field(canvas, seed, time_q16, shift, ca, cb, l.ease);
+        }
+        DslKind::Leak => {
+            let seed = unpack_seed(l.p[0], l.p[1]);
+            let span = if dur > 1 { (dur - 1) as i64 } else { 1 };
+            let prog = interpolate_clamped(local as i64, 0, span, 0, SCALE);
+            draw_light_leak(canvas, seed, prog, ca, cb, l.ease);
+        }
+        DslKind::Lut => {
+            let preset = lut_preset_from_u8(l.ease);
+            let vig = if l.p[0] < 0 { 0u32 } else if l.p[0] > 100 { 100u32 } else { l.p[0] as u32 };
+            apply_lut_and_vignette(canvas, preset, vig);
+        }
+        _ => {}
+    }
+}
+
+fn render_text_layer(canvas: &mut Canvas<'_>, scene: &DslScene<'_>, l: &DslLayer, t_q16: i64, vector: bool) {
+    let txt = pool_slice(scene, l.str_off, l.str_len);
+    let y = lerp_i32_q16(l.p[1], l.p[2], t_q16);
+    let max_w = if canvas.width > 32 { (canvas.width as i32) - 32 } else { canvas.width as i32 };
+    let col = Rgba::rgb(l.c[0], l.c[1], l.c[2]);
+    let shadow = Rgba::rgba(4, 6, 18, 200);
+    if vector {
+        let sz = fit_vtext_size(txt.len(), max_w, l.p[3]);
+        draw_vtext_shadow(canvas, txt, l.p[0], y, sz, col, shadow);
+    } else {
+        let sc = fit_text_scale(txt.len(), max_w, l.p[3]);
+        draw_text_centered_smooth(canvas, txt, l.p[0], y, sc, col, shadow);
+    }
+}
+
+fn render_star_layer(canvas: &mut Canvas<'_>, l: &DslLayer, local: u32, col: Rgba, env: &RenderEnv<'_>) -> bool {
+    let pts = if l.p[4] < 3 { 3u32 } else { l.p[4] as u32 };
+    let ang = (local as i64) * (l.p[5] as i64) * (TURN_Q16 / 360);
+    let sbuf = unsafe { std::arena::view_mut::<i32>(env.star.ptr_addr as *mut i32, env.star.len / 4) };
+    draw_star_scratch(canvas, l.p[0], l.p[1], l.p[2], l.p[3], pts, ang, col, sbuf)
+}
+
+fn render_geom_layer(canvas: &mut Canvas<'_>, l: &DslLayer, local: u32, t_q16: i64, env: &RenderEnv<'_>) -> bool {
+    let col = Rgba::rgba(l.c[0], l.c[1], l.c[2], l.c[3]);
+    match l.kind {
+        DslKind::Bg => canvas.fill_linear_gradient_v(
+            Rgba::rgb(l.c[0], l.c[1], l.c[2]),
+            Rgba::rgb(l.c[3], l.c[4], l.c[5]),
+        ),
+        DslKind::Glow => canvas.fill_radial_glow(l.p[0], l.p[1], l.p[2], col),
+        DslKind::Rect => {
+            let x = lerp_i32_q16(l.p[0], l.p[2], t_q16);
+            let y = lerp_i32_q16(l.p[1], l.p[3], t_q16);
+            draw_rounded_rect_aa(canvas, x, y, l.p[4], l.p[5], l.p[6], col);
+        }
+        DslKind::Circle => {
+            let cx = lerp_i32_q16(l.p[0], l.p[2], t_q16);
+            let cy = lerp_i32_q16(l.p[1], l.p[3], t_q16);
+            let r = lerp_i32_q16(l.p[4], l.p[5], t_q16);
+            draw_circle_aa(canvas, cx, cy, r, col);
+        }
+        DslKind::Star => return render_star_layer(canvas, l, local, col, env),
+        DslKind::Ring => draw_ring(canvas, l.p[0], l.p[1], l.p[2], l.p[3], col),
+        DslKind::Bar => draw_progress_bar(
+            canvas, l.p[0], l.p[1], l.p[2], l.p[3],
+            t_q16, Rgba::rgba(24, 34, 54, 195), col,
+        ),
+        DslKind::Blur => {
+            let bs = unsafe { byte_slice(env.blur) };
+            return box_blur_rect_scratch(canvas, l.p[0], l.p[1], l.p[2], l.p[3], l.p[4], bs);
+        }
+        _ => {}
+    }
+    true
+}
+
+fn render_cinema_layer(canvas: &mut Canvas<'_>, l: &DslLayer, local: u32, t_q16: i64) {
+    match l.kind {
+        DslKind::MeshBg => {
+            let tint = Rgba::rgb(l.c[1], l.c[2], l.c[3]);
+            draw_mesh_bg(canvas, l.c[0], local, tint, l.c[4]);
+        }
+        DslKind::PinwheelOrb => {
+            let cx = lerp_i32_q16(l.p[0], l.p[2], t_q16);
+            let cy = lerp_i32_q16(l.p[1], l.p[3], t_q16);
+            let rad = lerp_i32_q16(l.p[4], l.p[5], t_q16);
+            let alpha = clamp_u8_i64(lerp_i32_q16(l.c[1] as i32, l.c[2] as i32, t_q16) as i64);
+            let ang_tenths = (l.p[7] as i64) * 10 + (local as i64) * (l.p[6] as i64);
+            let rot_q16 = (ang_tenths * TURN_Q16) / 3600;
+            draw_pinwheel_orb(canvas, cx, cy, rad, rot_q16, l.c[0], alpha, l.c[3]);
+        }
+        DslKind::HexRadar => draw_hex_radar(canvas, l.p[0], l.p[1], l.p[2], local),
+        DslKind::Waveform => draw_waveform_bars(
+            canvas, l.p[0], l.p[1], l.p[2], l.p[3], local, l.c[0],
+        ),
+        DslKind::Rain => draw_rain_streaks(canvas, local, l.p[0], l.p[1], l.c[0]),
+        DslKind::Sparkle => draw_sparkle_field(canvas, local, l.c[0], l.c[1]),
+        _ => {}
+    }
+}
+
+fn render_layer(
+    canvas: &mut Canvas<'_>,
+    scene: &DslScene<'_>,
+    l: &DslLayer,
+    frame: u32,
+    env: &mut RenderEnv<'_>,
+    slot_idx: usize,
+) -> bool {
+    let from = l.from;
+    let dur = l.dur;
+    if dur == 0 || frame < from || frame - from >= dur {
+        return true;
+    }
+    let local = frame - from;
+    let t_q16 = eval_ease_q16(local, dur, scene.fps, l.ease);
+    match l.kind {
+        DslKind::Img => render_img_layer(canvas, scene, l, t_q16, false, env, slot_idx),
+        DslKind::ImgMask => render_img_layer(canvas, scene, l, t_q16, true, env, slot_idx),
+        DslKind::Sprite => render_sprite_layer(canvas, scene, l, local, t_q16, env, slot_idx),
+        DslKind::Video => render_video_layer(canvas, scene, l, local, env, slot_idx),
+        DslKind::Fade => { render_fade_layer(canvas, l, t_q16); true }
+        DslKind::Grain => { render_grain_layer(canvas, l, frame); true }
+        DslKind::Text => { render_text_layer(canvas, scene, l, t_q16, false); true }
+        DslKind::VText => { render_text_layer(canvas, scene, l, t_q16, true); true }
+        DslKind::Mesh3D => render_mesh3d_layer(canvas, l, local, env),
+        DslKind::Noise | DslKind::Leak | DslKind::Lut => { render_fx_layer(canvas, l, local, dur); true }
+        DslKind::MeshBg | DslKind::PinwheelOrb | DslKind::HexRadar
+        | DslKind::Waveform | DslKind::Rain | DslKind::Sparkle => {
+            render_cinema_layer(canvas, l, local, t_q16);
+            true
+        }
+        _ => render_geom_layer(canvas, l, local, t_q16, env),
+    }
+}
+
+fn render_dsl_captions(canvas: &mut Canvas<'_>, scene: &DslScene<'_>, frame: u32) {
+    let mut i: usize = 0;
+    while i < scene.caption_count {
+        let cap = scene.captions[i];
+        let cue = CaptionCue {
+            start_frame: cap.start_frame,
+            end_frame: cap.end_frame,
+            text: pool_slice(scene, cap.str_off, cap.str_len),
+        };
+        let single = [cue];
+        if let Some(_) = active_caption_index(&single, frame) {
+            let cx = (canvas.width as i32) / 2;
+            let y = if canvas.height > 56 { (canvas.height as i32) - 52 } else { 4 };
+            let max_w = if canvas.width > 40 { (canvas.width as i32) - 40 } else { canvas.width as i32 };
+            draw_caption_bar(
+                canvas, &cue, frame, cx, y, max_w,
+                Rgba::rgba(8, 13, 28, 210), Rgba::rgb(226, 232, 240), Rgba::rgb(56, 189, 248),
+            );
+            return;
+        }
+        i += 1;
+    }
+}
+
+fn has_opaque_bg(scene: &DslScene<'_>, frame: u32) -> bool {
+    let mut i: usize = 0;
+    while i < scene.layer_count {
+        let l = scene.layers[i];
+        let from = l.from;
+        let dur = l.dur;
+        if dur > 0 && frame >= from && frame - from < dur {
+            match l.kind {
+                DslKind::MeshBg | DslKind::Bg => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn render_dsl_frame(
+    scene: &DslScene<'_>,
+    frame: u32,
+    pixels: &mut [u8],
+    env: &mut RenderEnv<'_>,
+) -> bool {
+    let mut canvas = Canvas::new(scene.width, scene.height, pixels);
+    if !has_opaque_bg(scene, frame) {
+        canvas.clear(Rgba::rgb(8, 10, 20));
+    }
+    let mut i: usize = 0;
+    while i < scene.layer_count {
+        if !render_layer(&mut canvas, scene, &scene.layers[i], frame, env, i) {
+            return false;
+        }
+        i += 1;
+    }
+    render_dsl_captions(&mut canvas, scene, frame);
+    true
+}
+
+fn check_asset_regular(root_fd: u32, path: &[u8], line_no: u32) -> u32 {
+    match fs::asset_file_size(root_fd, path) {
+        Ok(_) => 0,
+        Err(e) => {
+            if e.code == fs::PATH_ESCAPE_ERRNO {
+                io::write_json_diag(b"ERR_PATH_ESCAPE", line_no, 1, e.code as u32, b"asset path escapes asset root or violates confinement");
+                4
+            } else {
+                io::write_json_diag(b"ERR_ASSET_OPEN", line_no, 1, e.code as u32, b"asset file missing or unreadable inside asset root");
+                5
+            }
+        }
+    }
+}
+
+fn preflight_static_layers(scene: &DslScene<'_>, root_fd: u32) -> u32 {
+    let mut i: usize = 0;
+    while i < scene.layer_count {
+        let l = scene.layers[i];
+        match l.kind {
+            DslKind::Img | DslKind::ImgMask | DslKind::Sprite => {
+                let rc = check_asset_regular(root_fd, pool_slice(scene, l.str_off, l.str_len), l.line_no);
+                if rc != 0 { return rc; }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    0
+}
+
+fn preflight_video_layers(scene: &DslScene<'_>, root_fd: u32) -> u32 {
+    let mut i: usize = 0;
+    while i < scene.layer_count {
+        let l = scene.layers[i];
+        match l.kind {
+            DslKind::Video => {
+                let p = pool_slice(scene, l.str_off, l.str_len);
+                if !fs::path_beneath_root(root_fd, p) {
+                    io::write_json_diag(b"ERR_PATH_ESCAPE", l.line_no, 1, fs::PATH_ESCAPE_ERRNO as u32, b"video path escapes asset root or violates confinement");
+                    return 4;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    0
+}
+
+fn preflight_audio_files(scene: &DslScene<'_>, root_fd: u32) -> u32 {
+    let mut j: usize = 0;
+    while j < scene.audio_file_count {
+        let af = scene.audio_files[j];
+        let rc = check_asset_regular(root_fd, pool_slice(scene, af.str_off, af.str_len), af.line_no);
+        if rc != 0 { return rc; }
+        j += 1;
+    }
+    0
+}
+
+fn preflight_assets(scene: &DslScene<'_>, root_fd: u32) -> u32 {
+    let r1 = preflight_static_layers(scene, root_fd);
+    if r1 != 0 { return r1; }
+    let r2 = preflight_video_layers(scene, root_fd);
+    if r2 != 0 { return r2; }
+    preflight_audio_files(scene, root_fd)
+}
+
+fn mix_dsl_audio_files(
+    scene: &DslScene<'_>,
+    frame: u32,
+    pcm_frame: &mut [i16],
+    env: &mut RenderEnv<'_>,
+) -> bool {
+    let base = scene.layers.len();
+    let mut j: usize = 0;
+    while j < scene.audio_file_count {
+        let af = scene.audio_files[j];
+        let active = frame >= af.start_frame
+            && (af.duration_frames == 0 || frame - af.start_frame < af.duration_frames);
+        if active {
+            let idx = base + j;
+            let path = pool_slice(scene, af.str_off, af.str_len);
+            let ok = load_path_slot(path, af.str_off, af.str_len, 0, env.root_fd, env.arena, &mut env.slots[idx]);
+            if !ok {
+                io::write_json_diag(b"ERR_ASSET_OPEN", af.line_no, 1, 0, b"audio file decode buffer load failed");
+                return false;
+            }
+            let data = raw_bytes(env.slots[idx]);
+            let _ = mix_wav_frame(
+                data, af.start_frame, af.duration_frames, af.trim_frames,
+                af.volume_pct, af.pan_pct, frame, scene.fps, AUDIO_SAMPLE_RATE, pcm_frame,
+            );
+        }
+        j += 1;
+    }
+    true
+}
+
+fn run_dsl_audio(scene: &DslScene<'_>, env: &mut RenderEnv<'_>) -> u8 {
+    let spf = if scene.fps == 0 { 1470 } else { AUDIO_SAMPLE_RATE / scene.fps };
+    let total_sf = (scene.duration as u64) * (spf as u64);
+    if !io::write_wav_header_u64(AUDIO_SAMPLE_RATE, 2, total_sf) {
+        return 1;
+    }
+    let pcm_items = (spf as usize + 8) * 2;
+    let pcm_ptr = env.arena.alloc_typed::<i16>(pcm_items);
+    if pcm_ptr.is_null() {
+        io::write_json_diag(b"ERR_ARENA_OOM", 0, 0, 0, b"arena alloc failed for audio pcm");
+        return 6;
+    }
+    let mut frame: u32 = 0;
+    while frame < scene.duration {
+        let pcm = unsafe { view_mut(pcm_ptr, pcm_items) };
+        let count = render_audio_frame(frame, scene.fps, AUDIO_SAMPLE_RATE, scene.audio.split_at(scene.audio_count).0, pcm);
+        let max_i16 = (spf as usize + 8) * 2;
+        let clamped = if count <= max_i16 { count } else { max_i16 };
+        if scene.score_enabled
+            && frame >= scene.score_start
+            && (scene.score_dur == 0 || frame - scene.score_start < scene.score_dur)
+        {
+            render_cinema_score_frame(
+                frame - scene.score_start, scene.fps, AUDIO_SAMPLE_RATE,
+                scene.score_bpm, scene.score_vol_pct, pcm.split_at_mut(clamped).0,
+            );
+        }
+        if scene.audio_file_count > 0 && !mix_dsl_audio_files(scene, frame, pcm.split_at_mut(clamped).0, env) {
+            return 5;
+        }
+        if !io::write_pcm_i16(pcm.split_at(clamped).0) {
+            return 1;
+        }
+        frame += 1;
+    }
+    0
+}
+
+fn max_star_points(scene: &DslScene<'_>) -> usize {
+    let mut m: usize = 8;
+    let mut i: usize = 0;
+    while i < scene.layer_count {
+        let l = scene.layers[i];
+        match l.kind {
+            DslKind::Star => {
+                if l.p[4] > (m as i32) && l.p[4] > 0 {
+                    m = l.p[4] as usize;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    m
+}
+
+fn build_render_env<'a>(
+    arena: &'a mut PageArena,
+    scene: &DslScene<'_>,
+    root_fd: u32,
+) -> Option<RenderEnv<'a>> {
+    let max_lines = scene.layers.len();
+    let slot_total = 2 * max_lines + 16;
+    let sp = arena.alloc_typed::<FileCacheSlot>(slot_total);
+    if sp.is_null() {
+        return None;
+    }
+    let slots = unsafe { view_mut(sp, slot_total) };
+    let mut k: usize = 0;
+    while k < slots.len() {
+        slots[k] = empty_slot();
+        k += 1;
+    }
+    let cw = scene.width as usize;
+    let ch = scene.height as usize;
+    let max_dim = if cw > ch { cw } else { ch };
+    let blur = arena.alloc_bytes(max_dim * 4 + 64);
+    let star_pts = max_star_points(scene);
+    let star = arena.alloc_bytes(star_pts * 24 + 256);
+    let proj = arena.alloc_bytes(PROJ_BUF_BYTES);
+    if blur.ptr_addr == 0 || star.ptr_addr == 0 || proj.ptr_addr == 0 {
+        return None;
+    }
+    Some(RenderEnv {
+        arena,
+        slots,
+        root_fd,
+        blur,
+        star,
+        proj,
+    })
+}
+
+fn render_dsl_video(scene: &DslScene<'_>, raw_mode: bool, env: &mut RenderEnv<'_>) -> u8 {
+    let req_start = if scene.has_range { scene.render_start } else { 0 };
+    let req_end = if scene.has_range { scene.render_end } else { scene.duration };
+    let start = if req_start > scene.duration { scene.duration } else { req_start };
+    let end_raw = if req_end > scene.duration { scene.duration } else { req_end };
+    let end = if end_raw < start { start } else { end_raw };
+
+    let frame_bytes = (scene.width as usize) * (scene.height as usize) * 3;
+    let outb = env.arena.alloc_bytes(frame_bytes);
+    if outb.ptr_addr == 0 {
+        io::write_json_diag(b"ERR_ARENA_OOM", 0, 0, 0, b"arena alloc failed for frame buffer");
+        return 6;
+    }
+
+    let mut frame = start;
+    while frame < end {
+        let full = unsafe { byte_slice(outb) };
+        let px = full.split_at_mut(frame_bytes).0;
+        if !render_dsl_frame(scene, frame, px, env) {
+            io::write_json_diag(b"ERR_ASSET_OPEN", frame, 0, 0, b"media layer asset read failed during render");
+            return 5;
+        }
+        let ok = if raw_mode {
+            io::write_all(io::STDOUT_FD, px)
+        } else {
+            io::write_ppm_frame(scene.width, scene.height, px)
+        };
+        if !ok {
+            return 1;
+        }
+        frame += 1;
+    }
+    0
+}
+
+fn close_and_ret(root_fd: u32, arena: &mut PageArena, rc: u8) -> u8 {
+    fs::close_file(root_fd);
+    arena.free();
+    rc
+}
+
+fn close_and_ret_two(root_fd: u32, parse_arena: &mut PageArena, env_arena: &mut PageArena, rc: u8) -> u8 {
+    fs::close_file(root_fd);
+    env_arena.free();
+    parse_arena.free();
+    rc
+}
+
+/// Entry point for `RenderMode::SceneDsl`: validates before any stdout write, then renders.
+pub fn run_dsl(input: &[u8], asset_root: &[u8], max_pixels: u64) -> u8 {
+    let root_fd = match fs::open_asset_root(asset_root) {
+        Ok(fd) => fd,
+        Err(e) => {
+            io::write_json_diag(b"ERR_ASSET_ROOT", 0, 0, e.code as u32, b"asset root directory could not be opened");
+            return 7;
+        }
+    };
+    let mut parse_arena = PageArena::new();
+    let mut env_arena = PageArena::new();
+    let rc = {
+        let scene = match parse_dsl(input, &mut parse_arena, max_pixels) {
+            Some(s) => s,
+            None => {
+                io::write_json_diag(b"ERR_ARENA_OOM", 0, 0, 0, b"page arena allocation failed while parsing scene");
+                return close_and_ret_two(root_fd, &mut parse_arena, &mut env_arena, 6);
+            }
+        };
+        if scene.error_count > 0 {
+            emit_parse_issues(&scene);
+            return close_and_ret_two(root_fd, &mut parse_arena, &mut env_arena, 3);
+        }
+        let pre = preflight_assets(&scene, root_fd);
+        if pre != 0 {
+            return close_and_ret_two(root_fd, &mut parse_arena, &mut env_arena, pre as u8);
+        }
+        let mut env = match build_render_env(&mut env_arena, &scene, root_fd) {
+            Some(e) => e,
+            None => {
+                io::write_json_diag(b"ERR_ARENA_OOM", 0, 0, 0, b"arena alloc failed for render scratch");
+                return close_and_ret_two(root_fd, &mut parse_arena, &mut env_arena, 6);
+            }
+        };
+        match scene.output_mode {
+            DslOutputMode::Audio => run_dsl_audio(&scene, &mut env),
+            DslOutputMode::Raw => render_dsl_video(&scene, true, &mut env),
+            DslOutputMode::Ppm => render_dsl_video(&scene, false, &mut env),
+        }
+    };
+    close_and_ret_two(root_fd, &mut parse_arena, &mut env_arena, rc)
+}

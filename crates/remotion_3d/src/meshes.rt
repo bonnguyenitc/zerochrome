@@ -1,0 +1,277 @@
+//! Procedural 3D primitive meshes (Cube, Octahedron, Pyramid, Diamond) and perspective GridFloor.
+
+use crate::math3d::{Vec3, vec3, project_point};
+use crate::raster3d::{Tri3D, ProjTri, draw_mesh_tris, draw_mesh_tris_scratch};
+use remotion_animate::fixed::{SCALE, clamp_i64};
+use remotion_animate::trig::{TURN_Q16, sin_q16, cos_q16};
+use remotion_render::{Canvas, Rgba, draw_line};
+
+#[derive(Copy, Clone)]
+pub enum MeshKind {
+    Cube,
+    Octahedron,
+    Pyramid,
+    Diamond,
+    GridFloor,
+}
+
+#[total]
+fn tri(a: Vec3, b: Vec3, c: Vec3) -> Tri3D {
+    Tri3D { a, b, c }
+}
+
+#[total]
+fn build_cube() -> [Tri3D; 12] {
+    let s: i64 = 49152;
+    let p000 = vec3(-s, -s, -s);
+    let p100 = vec3(s, -s, -s);
+    let p110 = vec3(s, s, -s);
+    let p010 = vec3(-s, s, -s);
+    let p001 = vec3(-s, -s, s);
+    let p101 = vec3(s, -s, s);
+    let p111 = vec3(s, s, s);
+    let p011 = vec3(-s, s, s);
+    [
+        tri(p001, p101, p111), tri(p001, p111, p011),
+        tri(p100, p000, p010), tri(p100, p010, p110),
+        tri(p101, p100, p110), tri(p101, p110, p111),
+        tri(p000, p001, p011), tri(p000, p011, p010),
+        tri(p011, p111, p110), tri(p011, p110, p010),
+        tri(p000, p100, p101), tri(p000, p101, p001),
+    ]
+}
+
+#[total]
+fn build_octahedron() -> [Tri3D; 8] {
+    let s = SCALE;
+    let top = vec3(0, s, 0);
+    let bot = vec3(0, -s, 0);
+    let xp = vec3(s, 0, 0);
+    let xm = vec3(-s, 0, 0);
+    let zp = vec3(0, 0, s);
+    let zm = vec3(0, 0, -s);
+    [
+        tri(zp, xp, top),
+        tri(xp, zm, top),
+        tri(zm, xm, top),
+        tri(xm, zp, top),
+        tri(xp, zp, bot),
+        tri(zm, xp, bot),
+        tri(xm, zm, bot),
+        tri(zp, xm, bot),
+    ]
+}
+
+#[total]
+fn build_pyramid() -> [Tri3D; 6] {
+    let h: i64 = SCALE;
+    let b: i64 = 45875;
+    let r: i64 = 55705;
+    let apex = vec3(0, h, 0);
+    let fl = vec3(-r, -b, r);
+    let fr = vec3(r, -b, r);
+    let br = vec3(r, -b, -r);
+    let bl = vec3(-r, -b, -r);
+    [
+        tri(fl, fr, apex),
+        tri(fr, br, apex),
+        tri(br, bl, apex),
+        tri(bl, fl, apex),
+        tri(bl, br, fr),
+        tri(bl, fr, fl),
+    ]
+}
+
+#[total]
+fn build_diamond() -> [Tri3D; 16] {
+    let r: i64 = 55705;
+    let h: i64 = 72089;
+    let top = vec3(0, h, 0);
+    let bot = vec3(0, -h, 0);
+    let mut ring: [Vec3; 8] = [vec3(0, 0, 0); 8];
+    let mut k: usize = 0;
+    while k < 8 {
+        let ang = ((k as i64) * TURN_Q16) / 8;
+        ring[k] = vec3((r * sin_q16(ang)) / SCALE, 0, (r * cos_q16(ang)) / SCALE);
+        k += 1;
+    }
+    let zero_t = tri(top, top, top);
+    let mut out: [Tri3D; 16] = [zero_t; 16];
+    let mut i: usize = 0;
+    while i < 8 {
+        let next = if i + 1 < 8 { i + 1 } else { 0 };
+        out[i] = tri(ring[i], ring[next], top);
+        out[i + 8] = tri(ring[next], ring[i], bot);
+        i += 1;
+    }
+    out
+}
+
+#[total]
+fn grid_fade_alpha(base_a: u8, num: i64, den: i64) -> u8 {
+    if den <= 0 || base_a == 0 {
+        return 0;
+    }
+    let scaled = ((base_a as i64) * num) / den;
+    clamp_i64(scaled, 18, base_a as i64) as u8
+}
+
+#[total]
+fn draw_grid_horiz(
+    canvas: &mut Canvas<'_>,
+    cx: i32,
+    cy: i32,
+    focal: i64,
+    scroll_q16: i64,
+    color: Rgba,
+) {
+    let floor_y: i64 = -78643;
+    let half_w: i64 = 9 * SCALE;
+    let z_far: i64 = 14 * SCALE;
+    let frac = ((scroll_q16 % SCALE) + SCALE) % SCALE;
+    let mut i: i64 = 0;
+    while i < 13 {
+        let z = (i + 1) * SCALE - frac + 16384;
+        let a = grid_fade_alpha(color.a, z_far - z, z_far);
+        let p0 = project_point(vec3(-half_w, floor_y, z), cx, cy, focal, 0);
+        let p1 = project_point(vec3(half_w, floor_y, z), cx, cy, focal, 0);
+        match p0 {
+            Some((x0, y0)) => match p1 {
+                Some((x1, y1)) => draw_line(canvas, x0, y0, x1, y1, 1, color.with_alpha(a)),
+                None => {}
+            },
+            None => {}
+        }
+        i += 1;
+    }
+}
+
+#[total]
+fn draw_grid_radials(
+    canvas: &mut Canvas<'_>,
+    cx: i32,
+    cy: i32,
+    focal: i64,
+    color: Rgba,
+) {
+    let floor_y: i64 = -78643;
+    let z_near: i64 = SCALE;
+    let z_far: i64 = 14 * SCALE;
+    let mut ix: i64 = -9;
+    while ix <= 9 {
+        let x = ix * SCALE;
+        let dist = if ix < 0 { -ix } else { ix };
+        let a = grid_fade_alpha(color.a, 12 - dist, 12);
+        let p0 = project_point(vec3(x, floor_y, z_near), cx, cy, focal, 0);
+        let p1 = project_point(vec3(x, floor_y, z_far), cx, cy, focal, 0);
+        match p0 {
+            Some((x0, y0)) => match p1 {
+                Some((x1, y1)) => draw_line(canvas, x0, y0, x1, y1, 1, color.with_alpha(a)),
+                None => {}
+            },
+            None => {}
+        }
+        ix += 1;
+    }
+}
+
+#[total]
+pub fn draw_grid_floor_3d(
+    canvas: &mut Canvas<'_>,
+    cx: i32,
+    cy: i32,
+    scroll_q16: i64,
+    color: Rgba,
+) {
+    if color.a == 0 || canvas.width == 0 || canvas.height == 0 {
+        return;
+    }
+    let raw_focal = ((canvas.width as i64) * 3) / 8;
+    let focal = if raw_focal < 180 { 180 } else { raw_focal };
+    let horizon_a = grid_fade_alpha(color.a, 1, 2);
+    draw_line(canvas, 0, cy, (canvas.width as i32) - 1, cy, 1, color.with_alpha(horizon_a));
+    draw_grid_radials(canvas, cx, cy, focal, color);
+    draw_grid_horiz(canvas, cx, cy, focal, scroll_q16, color);
+}
+
+#[total]
+pub fn draw_mesh_3d_scratch(
+    canvas: &mut Canvas<'_>,
+    kind: MeshKind,
+    cx: i32,
+    cy: i32,
+    scale_px: i32,
+    rx: i64,
+    ry: i64,
+    rz: i64,
+    base_color: Rgba,
+    wire_color: Rgba,
+    proj_buf: &mut [ProjTri],
+) -> bool {
+    if scale_px <= 0 {
+        return true;
+    }
+    let scale_q16 = (scale_px as i64) * SCALE;
+    match kind {
+        MeshKind::Cube => {
+            let tris = build_cube();
+            draw_mesh_tris_scratch(canvas, &tris, cx, cy, scale_q16, rx, ry, rz, base_color, wire_color, proj_buf)
+        }
+        MeshKind::Octahedron => {
+            let tris = build_octahedron();
+            draw_mesh_tris_scratch(canvas, &tris, cx, cy, scale_q16, rx, ry, rz, base_color, wire_color, proj_buf)
+        }
+        MeshKind::Pyramid => {
+            let tris = build_pyramid();
+            draw_mesh_tris_scratch(canvas, &tris, cx, cy, scale_q16, rx, ry, rz, base_color, wire_color, proj_buf)
+        }
+        MeshKind::Diamond => {
+            let tris = build_diamond();
+            draw_mesh_tris_scratch(canvas, &tris, cx, cy, scale_q16, rx, ry, rz, base_color, wire_color, proj_buf)
+        }
+        MeshKind::GridFloor => {
+            draw_grid_floor_3d(canvas, cx, cy, rx + ry + rz, base_color);
+            true
+        }
+    }
+}
+
+#[total]
+pub fn draw_mesh_3d(
+    canvas: &mut Canvas<'_>,
+    kind: MeshKind,
+    cx: i32,
+    cy: i32,
+    scale_px: i32,
+    rx: i64,
+    ry: i64,
+    rz: i64,
+    base_color: Rgba,
+    wire_color: Rgba,
+) {
+    if scale_px <= 0 {
+        return;
+    }
+    let scale_q16 = (scale_px as i64) * SCALE;
+    match kind {
+        MeshKind::Cube => {
+            let tris = build_cube();
+            draw_mesh_tris(canvas, &tris, cx, cy, scale_q16, rx, ry, rz, base_color, wire_color);
+        }
+        MeshKind::Octahedron => {
+            let tris = build_octahedron();
+            draw_mesh_tris(canvas, &tris, cx, cy, scale_q16, rx, ry, rz, base_color, wire_color);
+        }
+        MeshKind::Pyramid => {
+            let tris = build_pyramid();
+            draw_mesh_tris(canvas, &tris, cx, cy, scale_q16, rx, ry, rz, base_color, wire_color);
+        }
+        MeshKind::Diamond => {
+            let tris = build_diamond();
+            draw_mesh_tris(canvas, &tris, cx, cy, scale_q16, rx, ry, rz, base_color, wire_color);
+        }
+        MeshKind::GridFloor => {
+            draw_grid_floor_3d(canvas, cx, cy, rx + ry + rz, base_color);
+        }
+    }
+}

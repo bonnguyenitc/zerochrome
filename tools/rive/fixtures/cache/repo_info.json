@@ -1,0 +1,9 @@
+{
+ "repository": "rive-app/rive-runtime",
+ "default_branch": "main",
+ "tree_sha": "f7ad15ade1d30a4c1e40e9f7e55bb1351d38d1a7",
+ "tree_url": "https://api.github.com/repos/rive-app/rive-runtime/git/trees/main?recursive=1",
+ "raw_base_url": "https://raw.githubusercontent.com/rive-app/rive-runtime/main/",
+ "fetched_utc": "2026-12-20",
+ "notes": "rive-app/rive-cpp and rive-app/rive redirect here; 370 generated *_base.hpp headers and src/core_registry.hpp were parsed to build definitions.json"
+}

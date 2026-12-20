@@ -1,0 +1,138 @@
+-- Formally verified specifications and machine-checked proofs for Remotion core timeline primitives.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.Nat use mod-lt, mul-pos
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use refl, ◌≡◌
+
+-- ============================================================================
+-- 1. VideoConfig
+-- ============================================================================
+
+pub record VideoConfig : Type 0 where
+  pub width : ℕ
+  pub height : ℕ
+  pub fps : ℕ
+  pub duration_in_frames : ℕ
+
+abbrev pub valid_config : VideoConfig → Type 0
+valid_config c = (0 < c.width) × (0 < c.height) × (0 < c.fps) × (0 < c.duration_in_frames)
+
+abbrev pub pixel_count : VideoConfig → ℕ
+pixel_count c = c.width * c.height
+
+abbrev pub frame_bytes : VideoConfig → ℕ
+frame_bytes c = c.width * c.height * 3
+
+pub pixel_count_positive : (c : VideoConfig) → valid_config c → 0 < pixel_count c
+pixel_count_positive c (hw, hh, _, _) = mul-pos hw hh
+
+pub frame_bytes_positive : (c : VideoConfig) → valid_config c → 0 < frame_bytes c
+frame_bytes_positive c (hw, hh, _, _) = mul-pos (mul-pos hw hh) omega
+
+-- ============================================================================
+-- 2. Sequence
+-- ============================================================================
+
+pub record Sequence : Type 0 where
+  pub from : ℕ
+  pub duration : ℕ
+
+abbrev pub local_frame : Sequence → ℕ → Option ℕ
+local_frame s f =
+    cond (ltb f s.from) None (cond (ltb (f - s.from) s.duration) (Some (f - s.from)) None)
+
+pub local_frame_lt_duration : (s : Sequence) (f lf : ℕ) → local_frame s f ≡ Some lf → lf < s.duration
+local_frame_lt_duration s f lf h = grind
+
+pub local_frame_reconstruct : (s : Sequence) (f lf : ℕ) → local_frame s f ≡ Some lf → s.from + lf ≡ f
+local_frame_reconstruct s f lf h = grind
+
+pub local_frame_before_from_none : (s : Sequence) (f : ℕ) → f < s.from → local_frame s f ≡ None
+local_frame_before_from_none s f h = grind
+
+pub local_frame_after_end_none :
+    (s : Sequence) (f : ℕ) → s.from + s.duration ≤ f → local_frame s f ≡ None
+local_frame_after_end_none s f h = grind
+
+pub local_frame_in_bounds :
+    (s : Sequence) (f : ℕ) → s.from ≤ f → f < s.from + s.duration → local_frame s f ≡ Some (f - s.from)
+local_frame_in_bounds s f h1 h2 = grind
+
+-- ============================================================================
+-- 3. Loop
+-- ============================================================================
+
+pub record Loop : Type 0 where
+  pub duration : ℕ
+  pub times : ℕ
+
+abbrev pub loop_frame : ℕ → ℕ → ℕ → Option ℕ
+loop_frame dur times f =
+    cond (eqb dur 0) None (cond (ltb 0 times && leb times (f / dur)) None (Some (f % dur)))
+
+abbrev pub loop_frame_of : Loop → ℕ → Option ℕ
+loop_frame_of lp f = loop_frame lp.duration lp.times f
+
+pub loop_frame_zero_none : (times f : ℕ) → loop_frame 0 times f ≡ None
+loop_frame_zero_none times f = refl
+
+pub loop_frame_in_bounds :
+    (dur times f lf : ℕ) → loop_frame dur times f ≡ Some lf → lf < dur
+loop_frame_in_bounds zero times f lf h = grind
+loop_frame_in_bounds (suc d) times f lf h = grind (mod-lt f {m = suc d} omega)
+
+-- ============================================================================
+-- 4. Freeze
+-- ============================================================================
+
+pub record Freeze : Type 0 where
+  pub frame : ℕ
+
+abbrev pub frozen_frame : Freeze → ℕ → ℕ
+frozen_frame fr _ = fr.frame
+
+pub freeze_constant : (fr : Freeze) (f1 f2 : ℕ) → frozen_frame fr f1 ≡ frozen_frame fr f2
+freeze_constant fr f1 f2 = refl
+
+pub freeze_idempotent : (fr : Freeze) (f : ℕ) → frozen_frame fr (frozen_frame fr f) ≡ frozen_frame fr f
+freeze_idempotent fr f = refl
+
+-- ============================================================================
+-- 5. Series on List ℕ
+-- ============================================================================
+
+abbrev pub series_total : List ℕ → ℕ
+series_total [] = 0
+series_total (d ∷ ds) = d + series_total ds
+
+abbrev pub series_start_at : List ℕ → ℕ → ℕ
+series_start_at [] _ = 0
+series_start_at (_ ∷ _) zero = 0
+series_start_at (d ∷ ds) (suc i) = d + series_start_at ds i
+
+abbrev pub series_end_at : List ℕ → ℕ → ℕ
+series_end_at [] _ = 0
+series_end_at (d ∷ _) zero = d
+series_end_at (d ∷ ds) (suc i) = d + series_end_at ds i
+
+pub series_end_ge_start : (ds : List ℕ) (i : ℕ) → series_start_at ds i ≤ series_end_at ds i
+series_end_ge_start [] _ = omega
+series_end_ge_start (_ ∷ _) zero = omega
+series_end_ge_start (d ∷ ds) (suc i) = omega (series_end_ge_start ds i)
+
+pub series_end_le_total : (ds : List ℕ) (i : ℕ) → series_end_at ds i ≤ series_total ds
+series_end_le_total [] _ = omega
+series_end_le_total (_ ∷ _) zero = omega
+series_end_le_total (d ∷ ds) (suc i) = omega (series_end_le_total ds i)
+
+pub series_total_append :
+    (xs ys : List ℕ) → series_total (xs ++ ys) ≡ series_total xs + series_total ys
+series_total_append [] ys = omega
+series_total_append (x ∷ xs) ys = omega (series_total_append xs ys)
+
+pub series_total_monotonic : (xs ys : List ℕ) → series_total xs ≤ series_total (xs ++ ys)
+series_total_monotonic xs ys = omega (series_total_append xs ys)

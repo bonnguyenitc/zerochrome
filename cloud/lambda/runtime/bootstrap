@@ -1,0 +1,18 @@
+#!/bin/sh
+# AWS Lambda provided.al2023 custom runtime bootstrap for @remotion-rattle/lambda.
+# AWS executes this file as the Lambda entrypoint (Handler: "bootstrap").
+# It locates runtime.mjs in either the deployment zip layout
+# (/var/task/cloud/lambda/runtime/runtime.mjs) or a repo checkout, then execs
+# the Node.js Runtime API loop.
+set -eu
+
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+if [ -f "$HERE/cloud/lambda/runtime/runtime.mjs" ]; then
+  RUNTIME="$HERE/cloud/lambda/runtime/runtime.mjs"
+elif [ -f "$HERE/runtime.mjs" ]; then
+  RUNTIME="$HERE/runtime.mjs"
+else
+  echo "remotion-rattle bootstrap: cannot locate runtime.mjs near $HERE" >&2
+  exit 1
+fi
+exec node "$RUNTIME"

@@ -1,0 +1,372 @@
+//! Deterministic 2D/3D/4D simplex noise in Q24.24 internals with Q16.16 outputs
+//! and string-seeded Fisher-Yates permutation tables.
+
+use crate::m4math::{ONE_Q24, SCALE_Q16, clamp_i64, mul_q24, q24_to_q16, floor_q24};
+use crate::random4::{hash_seed_bytes, RAND_ADD};
+
+const HALF_Q24: i64 = 8388608;
+const F2_Q24: i64 = 6140887;
+const G2_Q24: i64 = 3545443;
+const F3_Q24: i64 = 5592405;
+const G3_Q24: i64 = 2796203;
+const F4_Q24: i64 = 5184445;
+const G4_Q24: i64 = 2318554;
+const C06_Q24: i64 = 10066330;
+
+#[total]
+fn mix_mul(state: u32) -> u32 {
+    let t = state;
+    let a = (t ^ (t >> 15)).wrapping_mul(t | 1u32);
+    let b = a ^ a.wrapping_add((a ^ (a >> 7)).wrapping_mul(a | 61u32));
+    b ^ (b >> 14)
+}
+
+#[total]
+pub fn perm_table_from_seed(seed: &[u8], out: &mut [u8]) {
+    if out.len() < 512 {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < 256 {
+        out[i] = i as u8;
+        i += 1;
+    }
+    let mut state = hash_seed_bytes(seed);
+    let mut k: usize = 255;
+    while k > 0 {
+        state = state.wrapping_add(RAND_ADD);
+        let r = mix_mul(state);
+        let j = (r as usize) % (k + 1);
+        let tmp = out[k];
+        out[k] = out[j];
+        out[j] = tmp;
+        k -= 1;
+    }
+    let mut c: usize = 0;
+    while c < 256 {
+        out[256 + c] = out[c];
+        c += 1;
+    }
+}
+
+#[total]
+pub fn perm_table_from_u32(seed: u32, out: &mut [u8]) {
+    if out.len() < 512 {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < 256 {
+        out[i] = i as u8;
+        i += 1;
+    }
+    let mut state = seed;
+    let mut k: usize = 255;
+    while k > 0 {
+        state = state.wrapping_add(RAND_ADD);
+        let r = mix_mul(state);
+        let j = (r as usize) % (k + 1);
+        let tmp = out[k];
+        out[k] = out[j];
+        out[j] = tmp;
+        k -= 1;
+    }
+    let mut c: usize = 0;
+    while c < 256 {
+        out[256 + c] = out[c];
+        c += 1;
+    }
+}
+
+#[total]
+fn idx8(v: i64) -> usize {
+    let r = v % 256;
+    let p = if r < 0 { r + 256 } else { r };
+    p as usize
+}
+
+#[total]
+fn shift_if(rank: i64, level: i64) -> i64 {
+    if rank < level {
+        1
+    } else {
+        0
+    }
+}
+
+#[total]
+fn coord_corner(c0: i64, rank: i64, level: i64, g: i64) -> i64 {
+    c0 - shift_if(rank, level) * ONE_Q24 + level * g
+}
+
+#[total]
+fn grad3(h_in: i64) -> (i64, i64, i64) {
+    let h = ((h_in % 12) + 12) % 12;
+    match h {
+        0 => (1, 1, 0),
+        1 => (-1, 1, 0),
+        2 => (1, -1, 0),
+        3 => (-1, -1, 0),
+        4 => (1, 0, 1),
+        5 => (-1, 0, 1),
+        6 => (1, 0, -1),
+        7 => (-1, 0, -1),
+        8 => (0, 1, 1),
+        9 => (0, -1, 1),
+        10 => (0, 1, -1),
+        _ => (0, -1, -1),
+    }
+}
+
+#[total]
+fn bit_pow2(bit: i64) -> i64 {
+    if bit <= 0 {
+        1
+    } else if bit == 1 {
+        2
+    } else {
+        4
+    }
+}
+
+#[total]
+fn grad4(h_in: i64) -> (i64, i64, i64, i64) {
+    let h = ((h_in % 32) + 32) % 32;
+    let zero = h / 8;
+    let bits = h % 8;
+    let mut g = [0i64, 0, 0, 0];
+    let mut rank: i64 = 0;
+    let mut idx: i64 = 0;
+    while idx < 4 {
+        if idx == zero {
+            g[idx as usize] = 0;
+        } else {
+            let bitpos = 2 - rank;
+            let bitv = (bits / bit_pow2(bitpos)) % 2;
+            g[idx as usize] = if bitv == 0 { 1 } else { -1 };
+            rank += 1;
+        }
+        idx += 1;
+    }
+    (g[0], g[1], g[2], g[3])
+}
+
+#[total]
+fn hash2_at(i: i64, j: i64, di: i64, dj: i64, perm: &[u8]) -> i64 {
+    let a = idx8(i + di);
+    let b = idx8(j + dj);
+    let h = perm[a + perm[b] as usize];
+    (h % 12) as i64
+}
+
+#[total]
+fn hash3_at(i: i64, j: i64, k: i64, di: i64, dj: i64, dk: i64, perm: &[u8]) -> i64 {
+    let a = idx8(i + di);
+    let b = idx8(j + dj);
+    let c = idx8(k + dk);
+    let inner = perm[b + perm[c] as usize] as usize;
+    let h = perm[a + inner];
+    (h % 12) as i64
+}
+
+#[total]
+fn hash4_at(i: i64, j: i64, k: i64, l: i64, d: [i64; 4], perm: &[u8]) -> i64 {
+    let a = idx8(i + d[0]);
+    let b = idx8(j + d[1]);
+    let c = idx8(k + d[2]);
+    let e = idx8(l + d[3]);
+    let t1 = perm[b + perm[c + perm[e] as usize] as usize] as usize;
+    let h = perm[a + t1];
+    (h % 32) as i64
+}
+
+#[total]
+fn corner2(t: i64, x: i64, y: i64, gx: i64, gy: i64) -> i64 {
+    if t <= 0 {
+        return 0;
+    }
+    let t2 = mul_q24(t, t);
+    mul_q24(mul_q24(t2, t2), gx * x + gy * y)
+}
+
+#[total]
+fn corner3(t: i64, x: i64, y: i64, z: i64, gx: i64, gy: i64, gz: i64) -> i64 {
+    if t <= 0 {
+        return 0;
+    }
+    let t2 = mul_q24(t, t);
+    mul_q24(mul_q24(t2, t2), gx * x + gy * y + gz * z)
+}
+
+#[total]
+fn corner4(t: i64, x: i64, y: i64, z: i64, w: i64, gx: i64, gy: i64, gz: i64, gw: i64) -> i64 {
+    if t <= 0 {
+        return 0;
+    }
+    let t2 = mul_q24(t, t);
+    mul_q24(mul_q24(t2, t2), gx * x + gy * y + gz * z + gw * w)
+}
+
+#[total]
+fn rank_of2(x: i64, y: i64) -> (i64, i64) {
+    let rx = if y > x { 1 } else { 0 };
+    let ry = if x >= y { 1 } else { 0 };
+    (rx, ry)
+}
+
+#[total]
+fn rank_of3(x: i64, y: i64, z: i64) -> (i64, i64, i64) {
+    let rx = (if y > x { 1 } else { 0 }) + (if z > x { 1 } else { 0 });
+    let ry = (if x >= y { 1 } else { 0 }) + (if z > y { 1 } else { 0 });
+    let rz = (if x >= z { 1 } else { 0 }) + (if y >= z { 1 } else { 0 });
+    (rx, ry, rz)
+}
+
+#[total]
+fn rank_of4(x: i64, y: i64, z: i64, w: i64) -> (i64, i64, i64, i64) {
+    let rx = (if y > x { 1 } else { 0 }) + (if z > x { 1 } else { 0 }) + (if w > x { 1 } else { 0 });
+    let ry = (if x >= y { 1 } else { 0 }) + (if z > y { 1 } else { 0 }) + (if w > y { 1 } else { 0 });
+    let rz = (if x >= z { 1 } else { 0 }) + (if y >= z { 1 } else { 0 }) + (if w > z { 1 } else { 0 });
+    let rw = (if x >= w { 1 } else { 0 }) + (if y >= w { 1 } else { 0 }) + (if z >= w { 1 } else { 0 });
+    (rx, ry, rz, rw)
+}
+
+#[total]
+fn grad3_pair(h: i64) -> (i64, i64) {
+    let (gx, gy, gz) = grad3(h);
+    let _u = gz;
+    (gx, gy)
+}
+
+#[total]
+pub fn simplex2_q24(x: i64, y: i64, perm: &[u8]) -> i64 {
+    if perm.len() < 512 {
+        return 0;
+    }
+    let s = mul_q24(x + y, F2_Q24);
+    let i = floor_q24(x + s);
+    let j = floor_q24(y + s);
+    let tt = (i + j) * G2_Q24;
+    let x0 = x - (i * ONE_Q24 - tt);
+    let y0 = y - (j * ONE_Q24 - tt);
+    let (rx, ry) = rank_of2(x0, y0);
+    let (gx0, gy0) = grad3_pair(hash2_at(i, j, 0, 0, perm));
+    let (gx1, gy1) = grad3_pair(hash2_at(i, j, shift_if(rx, 1), shift_if(ry, 1), perm));
+    let (gx2, gy2) = grad3_pair(hash2_at(i, j, 1, 1, perm));
+    let h2 = G2_Q24;
+    let n0 = corner2(HALF_Q24 - mul_q24(x0, x0) - mul_q24(y0, y0), x0, y0, gx0, gy0);
+    let n1 = corner2(HALF_Q24 - mul_q24(coord_corner(x0, rx, 1, h2), coord_corner(x0, rx, 1, h2))
+        - mul_q24(coord_corner(y0, ry, 1, h2), coord_corner(y0, ry, 1, h2)),
+        coord_corner(x0, rx, 1, h2), coord_corner(y0, ry, 1, h2), gx1, gy1);
+    let x2 = coord_corner(x0, rx, 2, h2);
+    let y2 = coord_corner(y0, ry, 2, h2);
+    let n2 = corner2(HALF_Q24 - mul_q24(x2, x2) - mul_q24(y2, y2), x2, y2, gx2, gy2);
+    70 * (n0 + n1 + n2)
+}
+
+#[total]
+fn simplex3_single(i: i64, j: i64, k: i64, x0: i64, y0: i64, z0: i64, perm: &[u8]) -> i64 {
+    let (rx, ry, rz) = rank_of3(x0, y0, z0);
+    let mut total: i64 = 0;
+    let mut level: i64 = 0;
+    while level < 4 {
+        let di = shift_if(rx, level);
+        let dj = shift_if(ry, level);
+        let dk = shift_if(rz, level);
+        let xc = coord_corner(x0, rx, level, G3_Q24);
+        let yc = coord_corner(y0, ry, level, G3_Q24);
+        let zc = coord_corner(z0, rz, level, G3_Q24);
+        let t = C06_Q24 - mul_q24(xc, xc) - mul_q24(yc, yc) - mul_q24(zc, zc);
+        let (gx, gy, gz) = grad3(hash3_at(i, j, k, di, dj, dk, perm));
+        total += corner3(t, xc, yc, zc, gx, gy, gz);
+        level += 1;
+    }
+    total
+}
+
+#[total]
+pub fn simplex3_q24(x: i64, y: i64, z: i64, perm: &[u8]) -> i64 {
+    if perm.len() < 512 {
+        return 0;
+    }
+    let s = mul_q24(x + y + z, F3_Q24);
+    let i = floor_q24(x + s);
+    let j = floor_q24(y + s);
+    let k = floor_q24(z + s);
+    let tt = (i + j + k) * G3_Q24;
+    let x0 = x - (i * ONE_Q24 - tt);
+    let y0 = y - (j * ONE_Q24 - tt);
+    let z0 = z - (k * ONE_Q24 - tt);
+    let sum = simplex3_single(i, j, k, x0, y0, z0, perm);
+    32 * sum
+}
+
+#[total]
+fn simplex4_single(i: i64, j: i64, k: i64, l: i64, x0: i64, y0: i64, z0: i64, w0: i64, perm: &[u8]) -> i64 {
+    let (rx, ry, rz, rw) = rank_of4(x0, y0, z0, w0);
+    let mut total: i64 = 0;
+    let mut level: i64 = 0;
+    while level < 5 {
+        let di = shift_if(rx, level);
+        let dj = shift_if(ry, level);
+        let dk = shift_if(rz, level);
+        let dl = shift_if(rw, level);
+        let xc = coord_corner(x0, rx, level, G4_Q24);
+        let yc = coord_corner(y0, ry, level, G4_Q24);
+        let zc = coord_corner(z0, rz, level, G4_Q24);
+        let wc = coord_corner(w0, rw, level, G4_Q24);
+        let t = C06_Q24 - mul_q24(xc, xc) - mul_q24(yc, yc) - mul_q24(zc, zc) - mul_q24(wc, wc);
+        let d = [di, dj, dk, dl];
+        let (gx, gy, gz, gw) = grad4(hash4_at(i, j, k, l, d, perm));
+        total += corner4(t, xc, yc, zc, wc, gx, gy, gz, gw);
+        level += 1;
+    }
+    total
+}
+
+#[total]
+pub fn simplex4_q24(x: i64, y: i64, z: i64, w: i64, perm: &[u8]) -> i64 {
+    if perm.len() < 512 {
+        return 0;
+    }
+    let s = mul_q24(x + y + z + w, F4_Q24);
+    let i = floor_q24(x + s);
+    let j = floor_q24(y + s);
+    let k = floor_q24(z + s);
+    let l = floor_q24(w + s);
+    let tt = (i + j + k + l) * G4_Q24;
+    let x0 = x - (i * ONE_Q24 - tt);
+    let y0 = y - (j * ONE_Q24 - tt);
+    let z0 = z - (k * ONE_Q24 - tt);
+    let w0 = w - (l * ONE_Q24 - tt);
+    let sum = simplex4_single(i, j, k, l, x0, y0, z0, w0, perm);
+    27 * sum
+}
+
+#[total]
+fn wrap_q16(v: i64) -> i64 {
+    clamp_i64(q24_to_q16(v), -SCALE_Q16, SCALE_Q16)
+}
+
+#[total]
+pub fn simplex2_q16(x_q16: i64, y_q16: i64, perm: &[u8]) -> i64 {
+    if perm.len() < 512 {
+        return 0;
+    }
+    wrap_q16(simplex2_q24(x_q16 * 256, y_q16 * 256, perm))
+}
+
+#[total]
+pub fn simplex3_q16(x_q16: i64, y_q16: i64, z_q16: i64, perm: &[u8]) -> i64 {
+    if perm.len() < 512 {
+        return 0;
+    }
+    wrap_q16(simplex3_q24(x_q16 * 256, y_q16 * 256, z_q16 * 256, perm))
+}
+
+#[total]
+pub fn simplex4_q16(x_q16: i64, y_q16: i64, z_q16: i64, w_q16: i64, perm: &[u8]) -> i64 {
+    if perm.len() < 512 {
+        return 0;
+    }
+    wrap_q16(simplex4_q24(x_q16 * 256, y_q16 * 256, z_q16 * 256, w_q16 * 256, perm))
+}

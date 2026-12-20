@@ -1,0 +1,156 @@
+{
+  "generated_at_utc": "2026-12-20T12:32:44Z",
+  "host": "Intel(R) Xeon(R) CPU @ 2.00GHz (4 vCPUs)",
+  "binaries": {
+    "stage0_bytes": 2494464,
+    "o3_bytes": 344856,
+    "p1_o3_bytes": 67856,
+    "wasm_bytes": 15765
+  },
+  "throughput": {
+    "o3_pure_4c_s": 3.584,
+    "o3_pure_4c_fps": 150.65,
+    "o3_e2e_mp4_s": 24.164,
+    "o3_e2e_mp4_fps": 22.35,
+    "o3_e2e_mp4_bytes": 10515295,
+    "gpu_llvmpipe_e2e_s": 46.59,
+    "gpu_llvmpipe_e2e_fps": 11.59,
+    "stage0_pure_4c_fps": 5.07,
+    "stage0_e2e_4c_fps": 3.33,
+    "stage0_e2e_1c_fps": 1.51,
+    "official_remotion_4_0_550_fps": 4.92
+  },
+  "resolutions": [
+    {
+      "title": "720p HD",
+      "dims": "1280\u00d7720",
+      "pixels": 921600,
+      "stage0_ms": 360.02,
+      "o3_ms": 19.47,
+      "speedup": 18.49,
+      "bit_exact": true,
+      "sha256_prefix": "5043b293b2963ed4"
+    },
+    {
+      "title": "1080p Full HD",
+      "dims": "1920\u00d71080",
+      "pixels": 2073600,
+      "stage0_ms": 814.96,
+      "o3_ms": 47.83,
+      "speedup": 17.04,
+      "bit_exact": true,
+      "sha256_prefix": "88cb34893161256d"
+    },
+    {
+      "title": "4K UHD",
+      "dims": "3840\u00d72160",
+      "pixels": 8294400,
+      "stage0_ms": 3268.07,
+      "o3_ms": 191.12,
+      "speedup": 17.1,
+      "bit_exact": true,
+      "sha256_prefix": "85bc8beba33a341d"
+    }
+  ],
+  "per_scene": [
+    {
+      "frame": 15,
+      "label": "Hook Typography (f15)",
+      "stage0_ms": 453.44,
+      "o3_ms": 25.04,
+      "speedup": 18.11,
+      "bit_exact": true,
+      "sha256_prefix": "01414720d50ef96c"
+    },
+    {
+      "frame": 120,
+      "label": "V3 Crimson-Cyan Mesh (f120)",
+      "stage0_ms": 747.99,
+      "o3_ms": 32.74,
+      "speedup": 22.85,
+      "bit_exact": true,
+      "sha256_prefix": "97826579219bc595"
+    },
+    {
+      "frame": 150,
+      "label": "Frosted Glass BLUR Card (f150)",
+      "stage0_ms": 1012.61,
+      "o3_ms": 40.19,
+      "speedup": 25.2,
+      "bit_exact": true,
+      "sha256_prefix": "5fbf9e1dffb71982"
+    },
+    {
+      "frame": 215,
+      "label": "HarfBuzz 70 Langs RTL/CJK (f215)",
+      "stage0_ms": 786.22,
+      "o3_ms": 32.02,
+      "speedup": 24.56,
+      "bit_exact": true,
+      "sha256_prefix": "eda97954fe94a226"
+    },
+    {
+      "frame": 285,
+      "label": "3x Pleated Pearl Orbs (f285)",
+      "stage0_ms": 906.16,
+      "o3_ms": 43.44,
+      "speedup": 20.86,
+      "bit_exact": true,
+      "sha256_prefix": "3457fc70554c896b"
+    },
+    {
+      "frame": 345,
+      "label": "3D Perspective Hex Radar (f345)",
+      "stage0_ms": 445.52,
+      "o3_ms": 25.05,
+      "speedup": 17.79,
+      "bit_exact": true,
+      "sha256_prefix": "6c28c2e108cd9b53"
+    },
+    {
+      "frame": 488,
+      "label": "Rain + Audio Waveform (f488)",
+      "stage0_ms": 531.44,
+      "o3_ms": 24.35,
+      "speedup": 21.83,
+      "bit_exact": true,
+      "sha256_prefix": "0c302ec42cab1d10"
+    },
+    {
+      "frame": 520,
+      "label": "Feathered Pearl Outro (f520)",
+      "stage0_ms": 1225.3,
+      "o3_ms": 47.92,
+      "speedup": 25.57,
+      "bit_exact": true,
+      "sha256_prefix": "fdd4995cd2dee9ed"
+    }
+  ],
+  "tsx_and_footprint": {
+    "tsx_90f_o3_s": 7.91,
+    "tsx_90f_gpu_llvmpipe_s": 41.68,
+    "tsx_90f_stage0_s": 178.0,
+    "tsx_mp4_bytes": 515884,
+    "sizes_kb": {
+      "wasm_player": 15.4,
+      "p1_9crate_o3": 66.3,
+      "engine_o3": 336.8,
+      "engine_stage0": 2436.0,
+      "official_remotion_chrome": 1045504.0
+    },
+    "peak_rss_mib": {
+      "engine_o3": 9.25,
+      "engine_stage0": 17.72
+    }
+  },
+  "subsystems": {
+    "wasm_720p_ms": 3.26,
+    "wasm_720p_fps": 306.4,
+    "av_sync_18s_wav_ms": 24.24,
+    "av_sync_bpm": 123.8,
+    "avx2_motion_blur_4x_720p_ms": 9.48,
+    "avx2_motion_blur_4x_720p_fps": 105.5,
+    "p1_9crate_o3_ms": 0.47,
+    "studio_v6_gpu_preview_ms": 35.52
+  }
+}

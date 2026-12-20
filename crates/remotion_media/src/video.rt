@@ -1,0 +1,629 @@
+use remotion_animate::fixed::SCALE;
+use remotion_animate::trig::{cos_q16, sin_q16};
+use remotion_render::{BlendMode, Canvas, Rgba, parse_ppm};
+
+#[derive(Copy, Clone)]
+pub enum MaskShape {
+    None,
+    Circle,
+    RoundedRect(i32),
+}
+
+#[total]
+fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+#[total]
+fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+#[total]
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+#[total]
+pub fn combine_alpha(a: u8, m: u8) -> u8 {
+    (((a as u32) * (m as u32)) / 255) as u8
+}
+
+#[total]
+fn isqrt_i64(n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        if x <= 0 {
+            return 0;
+        }
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+#[total]
+fn circle_edge_alpha(dx2: i64, dy2: i64, r2_val: i64) -> u8 {
+    if r2_val <= 0 {
+        return 0;
+    }
+    let d2 = dx2 * dx2 + dy2 * dy2;
+    let inner = if r2_val > 1 { r2_val - 1 } else { 0 };
+    if d2 <= inner * inner {
+        return 255;
+    }
+    let outer = r2_val + 1;
+    if d2 >= outer * outer {
+        return 0;
+    }
+    let dist_256 = isqrt_i64(d2 * 16384);
+    let cov = r2_val * 128 + 128 - dist_256;
+    if cov <= 0 {
+        0
+    } else if cov >= 255 {
+        255
+    } else {
+        cov as u8
+    }
+}
+
+#[total]
+fn rounded_rect_alpha(dx: i32, dy: i32, w: i32, h: i32, radius: i32) -> u8 {
+    let r = min_i32(radius, min_i32(w / 2, h / 2));
+    if r <= 0 {
+        return 255;
+    }
+    let r2 = (r as i64) * 2;
+    let dx2: i64 = if dx < r {
+        r2 - ((dx as i64) * 2 + 1)
+    } else if dx >= w - r {
+        ((dx as i64) * 2 + 1) - ((w - r) as i64) * 2
+    } else {
+        return 255;
+    };
+    let dy2: i64 = if dy < r {
+        r2 - ((dy as i64) * 2 + 1)
+    } else if dy >= h - r {
+        ((dy as i64) * 2 + 1) - ((h - r) as i64) * 2
+    } else {
+        return 255;
+    };
+    circle_edge_alpha(dx2, dy2, r2)
+}
+
+#[total]
+pub fn mask_alpha(dx: i32, dy: i32, w: i32, h: i32, mask: MaskShape) -> u8 {
+    if w <= 0 || h <= 0 || dx < 0 || dy < 0 || dx >= w || dy >= h {
+        return 0;
+    }
+    match mask {
+        MaskShape::None => 255,
+        MaskShape::Circle => {
+            let rx = (dx as i64) * 2 + 1 - (w as i64);
+            let ry = (dy as i64) * 2 + 1 - (h as i64);
+            let r2_val = min_i32(w, h) as i64;
+            circle_edge_alpha(rx, ry, r2_val)
+        }
+        MaskShape::RoundedRect(radius) => rounded_rect_alpha(dx, dy, w, h, radius),
+    }
+}
+
+#[derive(Copy, Clone)]
+struct BlitRowCfg {
+    src_w: i64,
+    dst_x: i64,
+    dst_w: i32,
+    dst_h: i32,
+    dy: i32,
+    py: i32,
+    x_start: i64,
+    x_end: i64,
+    alpha: u8,
+    mask: MaskShape,
+    mode: BlendMode,
+}
+
+#[total]
+fn draw_rgba_row(canvas: &mut Canvas<'_>, rgba: &[u8], row_off: usize, cfg: BlitRowCfg) {
+    let dw = cfg.dst_w as i64;
+    if dw <= 0 {
+        return;
+    }
+    let mut dx = cfg.x_start;
+    while dx < cfg.x_end {
+        let m = mask_alpha(dx as i32, cfg.dy, cfg.dst_w, cfg.dst_h, cfg.mask);
+        if m > 0 {
+            let sx = (dx * cfg.src_w) / dw;
+            if sx >= 0 && sx < cfg.src_w {
+                let idx = row_off + (sx as usize) * 4;
+                if idx + 3 < rgba.len() {
+                    let a1 = combine_alpha(rgba[idx + 3], cfg.alpha);
+                    let eff_a = combine_alpha(a1, m);
+                    if eff_a > 0 {
+                        let c = Rgba::rgba(rgba[idx], rgba[idx + 1], rgba[idx + 2], eff_a);
+                        canvas.blend_pixel_mode((cfg.dst_x + dx) as i32, cfg.py, c, cfg.mode);
+                    }
+                }
+            }
+        }
+        dx += 1;
+    }
+}
+
+#[total]
+fn clip_span(dst: i32, len: i32, limit: u32) -> (i64, i64) {
+    let lo = max_i64(0, -(dst as i64));
+    let hi = min_i64(len as i64, (limit as i64) - (dst as i64));
+    (lo, hi)
+}
+
+#[total]
+pub fn draw_rgba_masked_scaled(
+    canvas: &mut Canvas<'_>,
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    alpha: u8,
+    mask: MaskShape,
+    mode: BlendMode,
+) -> bool {
+    if src_w == 0 || src_h == 0 || dst_w <= 0 || dst_h <= 0 {
+        return false;
+    }
+    if (rgba.len() as u64) < (src_w as u64) * (src_h as u64) * 4 {
+        return false;
+    }
+    if alpha == 0 || canvas.width == 0 || canvas.height == 0 {
+        return true;
+    }
+    let dh = dst_h as i64;
+    let (x_start, x_end) = clip_span(dst_x, dst_w, canvas.width);
+    let (y_start, y_end) = clip_span(dst_y, dst_h, canvas.height);
+    let mut dy = y_start;
+    while dy < y_end {
+        let sy = (dy * (src_h as i64)) / dh;
+        if sy >= 0 && (sy as u32) < src_h {
+            let row_off = (sy as usize) * (src_w as usize) * 4;
+            let cfg = BlitRowCfg {
+                src_w: src_w as i64, dst_x: dst_x as i64, dst_w, dst_h,
+                dy: dy as i32, py: ((dst_y as i64) + dy) as i32,
+                x_start, x_end, alpha, mask, mode,
+            };
+            draw_rgba_row(canvas, rgba, row_off, cfg);
+        }
+        dy += 1;
+    }
+    true
+}
+
+#[total]
+fn draw_ppm_masked_row(canvas: &mut Canvas<'_>, ppm: &[u8], row_off: usize, cfg: BlitRowCfg) {
+    let dw = cfg.dst_w as i64;
+    if dw <= 0 {
+        return;
+    }
+    let mut dx = cfg.x_start;
+    while dx < cfg.x_end {
+        let m = mask_alpha(dx as i32, cfg.dy, cfg.dst_w, cfg.dst_h, cfg.mask);
+        let eff_a = combine_alpha(cfg.alpha, m);
+        if eff_a > 0 {
+            let sx = (dx * cfg.src_w) / dw;
+            if sx >= 0 && sx < cfg.src_w {
+                let idx = row_off + (sx as usize) * 3;
+                if idx + 2 < ppm.len() {
+                    let c = Rgba::rgba(ppm[idx], ppm[idx + 1], ppm[idx + 2], eff_a);
+                    canvas.blend_pixel_mode((cfg.dst_x + dx) as i32, cfg.py, c, cfg.mode);
+                }
+            }
+        }
+        dx += 1;
+    }
+}
+
+#[total]
+pub fn draw_ppm_masked_scaled(
+    canvas: &mut Canvas<'_>,
+    ppm_bytes: &[u8],
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    alpha: u8,
+    mask: MaskShape,
+    mode: BlendMode,
+) -> bool {
+    let info = match parse_ppm(ppm_bytes) {
+        Some(v) => v,
+        None => return false,
+    };
+    if dst_w <= 0 || dst_h <= 0 {
+        return false;
+    }
+    if alpha == 0 || canvas.width == 0 || canvas.height == 0 {
+        return true;
+    }
+    let dh = dst_h as i64;
+    let (x_start, x_end) = clip_span(dst_x, dst_w, canvas.width);
+    let (y_start, y_end) = clip_span(dst_y, dst_h, canvas.height);
+    let mut dy = y_start;
+    while dy < y_end {
+        let sy = (dy * (info.height as i64)) / dh;
+        if sy >= 0 && (sy as u32) < info.height {
+            let row_off = info.data_offset + (sy as usize) * (info.width as usize) * 3;
+            let cfg = BlitRowCfg {
+                src_w: info.width as i64, dst_x: dst_x as i64, dst_w, dst_h,
+                dy: dy as i32, py: ((dst_y as i64) + dy) as i32,
+                x_start, x_end, alpha, mask, mode,
+            };
+            draw_ppm_masked_row(canvas, ppm_bytes, row_off, cfg);
+        }
+        dy += 1;
+    }
+    true
+}
+
+#[total]
+pub fn video_source_frame(
+    local_frame: u32,
+    trim_before: u32,
+    rate_q16: i64,
+    total_source_frames: u32,
+    loop_video: bool,
+) -> Option<u32> {
+    if total_source_frames == 0 {
+        return None;
+    }
+    let rate = if rate_q16 < 0 { 0 } else { rate_q16 };
+    let scaled = ((local_frame as i64) * rate) / SCALE;
+    let raw = (trim_before as i64) + scaled;
+    let total = total_source_frames as i64;
+    if loop_video {
+        Some((raw % total) as u32)
+    } else if raw >= total {
+        Some(total_source_frames - 1)
+    } else {
+        Some(raw as u32)
+    }
+}
+
+#[total]
+pub fn bilerp_u8(c00: u8, c10: u8, c01: u8, c11: u8, fx: u32, fy: u32) -> u8 {
+    let fxc = if fx > 256 { 256u32 } else { fx };
+    let fyc = if fy > 256 { 256u32 } else { fy };
+    let ix = 256 - fxc;
+    let iy = 256 - fyc;
+    let top = (c00 as u32) * ix + (c10 as u32) * fxc;
+    let bot = (c01 as u32) * ix + (c11 as u32) * fxc;
+    let val = (top * iy + bot * fyc + 32768) / 65536;
+    if val > 255 { 255 } else { val as u8 }
+}
+
+#[total]
+fn clamp_q8_coord(v: i64, max_q8: i64) -> i64 {
+    if v < 0 { 0 } else if v > max_q8 { max_q8 } else { v }
+}
+
+#[derive(Copy, Clone)]
+struct PpmBilerpRow {
+    data_off: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_x: i64,
+    dst_w: i64,
+    py: i32,
+    y0: usize,
+    y1: usize,
+    fy: u32,
+    x_start: i64,
+    x_end: i64,
+    alpha: u8,
+    mode: BlendMode,
+}
+
+#[total]
+fn draw_ppm_bilerp_row(canvas: &mut Canvas<'_>, ppm: &[u8], r: PpmBilerpRow) {
+    if r.dst_w <= 0 || r.src_w == 0 || r.src_h == 0 {
+        return;
+    }
+    let max_x = ((r.src_w - 1) as i64) * 256;
+    let row0 = r.data_off + r.y0 * r.src_w * 3;
+    let row1 = r.data_off + r.y1 * r.src_w * 3;
+    let mut dx = r.x_start;
+    while dx < r.x_end {
+        let sx_q8 = clamp_q8_coord(((dx * 2 + 1) * (r.src_w as i64) * 128) / r.dst_w - 128, max_x);
+        let x0 = (sx_q8 / 256) as usize;
+        let fx = (sx_q8 % 256) as u32;
+        let x1 = if x0 + 1 < r.src_w { x0 + 1 } else { x0 };
+        let i00 = row0 + x0 * 3;
+        let i10 = row0 + x1 * 3;
+        let i01 = row1 + x0 * 3;
+        let i11 = row1 + x1 * 3;
+        if i11 + 2 < ppm.len() && i10 + 2 < ppm.len() && i01 + 2 < ppm.len() {
+            let cr = bilerp_u8(ppm[i00], ppm[i10], ppm[i01], ppm[i11], fx, r.fy);
+            let cg = bilerp_u8(ppm[i00 + 1], ppm[i10 + 1], ppm[i01 + 1], ppm[i11 + 1], fx, r.fy);
+            let cb = bilerp_u8(ppm[i00 + 2], ppm[i10 + 2], ppm[i01 + 2], ppm[i11 + 2], fx, r.fy);
+            let px = (r.dst_x + dx) as i32;
+            let col = Rgba::rgba(cr, cg, cb, r.alpha);
+            canvas.blend_pixel_mode(px, r.py, col, r.mode);
+        }
+        dx += 1;
+    }
+}
+
+#[total]
+pub fn draw_ppm_bilinear(
+    canvas: &mut Canvas<'_>,
+    ppm_bytes: &[u8],
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    alpha: u8,
+    mode: BlendMode,
+) -> bool {
+    let info = match parse_ppm(ppm_bytes) {
+        Some(v) => v,
+        None => return false,
+    };
+    if dst_w <= 0 || dst_h <= 0 || info.width == 0 || info.height == 0 {
+        return false;
+    }
+    if alpha == 0 || canvas.width == 0 || canvas.height == 0 {
+        return true;
+    }
+    let dh = dst_h as i64;
+    let sh = info.height as usize;
+    let max_y = ((sh - 1) as i64) * 256;
+    let (x_start, x_end) = clip_span(dst_x, dst_w, canvas.width);
+    let (y_start, y_end) = clip_span(dst_y, dst_h, canvas.height);
+    let mut dy = y_start;
+    while dy < y_end {
+        let sy_q8 = clamp_q8_coord(((dy * 2 + 1) * (sh as i64) * 128) / dh - 128, max_y);
+        let y0 = (sy_q8 / 256) as usize;
+        let fy = (sy_q8 % 256) as u32;
+        let y1 = if y0 + 1 < sh { y0 + 1 } else { y0 };
+        let r = PpmBilerpRow {
+            data_off: info.data_offset, src_w: info.width as usize, src_h: sh,
+            dst_x: dst_x as i64, dst_w: dst_w as i64, py: ((dst_y as i64) + dy) as i32,
+            y0, y1, fy, x_start, x_end, alpha, mode,
+        };
+        draw_ppm_bilerp_row(canvas, ppm_bytes, r);
+        dy += 1;
+    }
+    true
+}
+
+#[derive(Copy, Clone)]
+struct SpriteAffine {
+    src_w: usize,
+    src_h: usize,
+    max_u: i64,
+    max_v: i64,
+    du_dx: i64,
+    dv_dx: i64,
+    x0: i32,
+    x1: i32,
+    alpha: u8,
+    mode: BlendMode,
+}
+
+#[total]
+fn sample_rgba_bilerp(
+    rgba: &[u8],
+    src_w: usize,
+    src_h: usize,
+    u: i64,
+    v: i64,
+) -> Rgba {
+    let x0 = (u / 256) as usize;
+    let y0 = (v / 256) as usize;
+    let fx = (u % 256) as u32;
+    let fy = (v % 256) as u32;
+    let x1 = if x0 + 1 < src_w { x0 + 1 } else { x0 };
+    let y1 = if y0 + 1 < src_h { y0 + 1 } else { y0 };
+    let i00 = (y0 * src_w + x0) * 4;
+    let i10 = (y0 * src_w + x1) * 4;
+    let i01 = (y1 * src_w + x0) * 4;
+    let i11 = (y1 * src_w + x1) * 4;
+    if i11 + 3 >= rgba.len() || i10 + 3 >= rgba.len() || i01 + 3 >= rgba.len() {
+        return Rgba::rgba(0, 0, 0, 0);
+    }
+    let a00 = rgba[i00 + 3];
+    let a10 = rgba[i10 + 3];
+    let a01 = rgba[i01 + 3];
+    let a11 = rgba[i11 + 3];
+    if a00 == 0 && a10 == 0 && a01 == 0 && a11 == 0 {
+        return Rgba::rgba(0, 0, 0, 0);
+    }
+    let r = bilerp_u8(rgba[i00], rgba[i10], rgba[i01], rgba[i11], fx, fy);
+    let g = bilerp_u8(rgba[i00 + 1], rgba[i10 + 1], rgba[i01 + 1], rgba[i11 + 1], fx, fy);
+    let b = bilerp_u8(rgba[i00 + 2], rgba[i10 + 2], rgba[i01 + 2], rgba[i11 + 2], fx, fy);
+    let a = bilerp_u8(a00, a10, a01, a11, fx, fy);
+    Rgba::rgba(r, g, b, a)
+}
+
+#[total]
+fn blend_bilerp_px(rgba: &[u8], i00: usize, i10: usize, i01: usize, i11: usize, fx: u32, fy: u32, sa_eff: u32, pixels: &mut [u8], pidx: usize) {
+    let ix = 256 - fx;
+    let iy = 256 - fy;
+    let w00 = ix * iy;
+    let w10 = fx * iy;
+    let w01 = ix * fy;
+    let w11 = fx * fy;
+    let sr = ((rgba[i00] as u32) * w00 + (rgba[i10] as u32) * w10 + (rgba[i01] as u32) * w01 + (rgba[i11] as u32) * w11 + 32768) >> 16;
+    let sg = ((rgba[i00 + 1] as u32) * w00 + (rgba[i10 + 1] as u32) * w10 + (rgba[i01 + 1] as u32) * w01 + (rgba[i11 + 1] as u32) * w11 + 32768) >> 16;
+    let sb = ((rgba[i00 + 2] as u32) * w00 + (rgba[i10 + 2] as u32) * w10 + (rgba[i01 + 2] as u32) * w01 + (rgba[i11 + 2] as u32) * w11 + 32768) >> 16;
+    if sa_eff >= 255 {
+        pixels[pidx] = sr as u8;
+        pixels[pidx + 1] = sg as u8;
+        pixels[pidx + 2] = sb as u8;
+    } else {
+        let inv = 255 - sa_eff;
+        pixels[pidx] = (((pixels[pidx] as u32) * inv + sr * sa_eff + 127) >> 8) as u8;
+        pixels[pidx + 1] = (((pixels[pidx + 1] as u32) * inv + sg * sa_eff + 127) >> 8) as u8;
+        pixels[pidx + 2] = (((pixels[pidx + 2] as u32) * inv + sb * sa_eff + 127) >> 8) as u8;
+    }
+}
+
+#[total]
+fn draw_sprite_row_normal(
+    canvas: &mut Canvas<'_>,
+    rgba: &[u8],
+    py: i32,
+    mut u: i64,
+    mut v: i64,
+    aff: SpriteAffine,
+) {
+    if py < 0 || (py as u32) >= canvas.height {
+        return;
+    }
+    let rlen = rgba.len();
+    let plen = canvas.pixels.len();
+    let sw = aff.src_w;
+    let sh = aff.src_h;
+    let mut pidx = ((py as usize) * (canvas.width as usize) + (aff.x0 as usize)) * 3;
+    let a_scale = aff.alpha as u32;
+    let mut px = aff.x0;
+    while px < aff.x1 && pidx + 2 < plen {
+        if u >= 0 && v >= 0 && u <= aff.max_u && v <= aff.max_v {
+            let x0 = (u >> 8) as usize;
+            let y0 = (v >> 8) as usize;
+            let x1 = if x0 + 1 < sw { x0 + 1 } else { x0 };
+            let y1 = if y0 + 1 < sh { y0 + 1 } else { y0 };
+            let row0 = y0 * sw;
+            let row1 = y1 * sw;
+            let i00 = (row0 + x0) << 2;
+            let i10 = (row0 + x1) << 2;
+            let i01 = (row1 + x0) << 2;
+            let i11 = (row1 + x1) << 2;
+            if i11 + 3 < rlen {
+                let a00 = rgba[i00 + 3] as u32;
+                let a10 = rgba[i10 + 3] as u32;
+                let a01 = rgba[i01 + 3] as u32;
+                let a11 = rgba[i11 + 3] as u32;
+                if (a00 | a10 | a01 | a11) != 0 {
+                    let fx = (u & 255) as u32;
+                    let fy = (v & 255) as u32;
+                    let ix = 256 - fx;
+                    let iy = 256 - fy;
+                    let sa = ((a00 * ix + a10 * fx) * iy + (a01 * ix + a11 * fx) * fy + 32768) >> 16;
+                    let eff = if a_scale >= 255 { sa } else { (sa * a_scale + 127) / 255 };
+                    if eff > 0 {
+                        blend_bilerp_px(rgba, i00, i10, i01, i11, fx, fy, eff, canvas.pixels, pidx);
+                    }
+                }
+            }
+        }
+        u += aff.du_dx;
+        v += aff.dv_dx;
+        pidx += 3;
+        px += 1;
+    }
+}
+
+#[total]
+fn draw_sprite_row(
+    canvas: &mut Canvas<'_>,
+    rgba: &[u8],
+    py: i32,
+    mut u: i64,
+    mut v: i64,
+    aff: SpriteAffine,
+) {
+    match aff.mode {
+        BlendMode::Normal => {
+            draw_sprite_row_normal(canvas, rgba, py, u, v, aff);
+            return;
+        }
+        _ => {}
+    }
+    let mut px = aff.x0;
+    while px < aff.x1 {
+        if u >= 0 && v >= 0 && u <= aff.max_u && v <= aff.max_v {
+            let s = sample_rgba_bilerp(rgba, aff.src_w, aff.src_h, u, v);
+            let eff_a = combine_alpha(s.a, aff.alpha);
+            if eff_a > 0 {
+                let col = Rgba::rgba(s.r, s.g, s.b, eff_a);
+                canvas.blend_pixel_mode(px, py, col, aff.mode);
+            }
+        }
+        u += aff.du_dx;
+        v += aff.dv_dx;
+        px += 1;
+    }
+}
+
+#[total]
+fn abs_i64(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+#[total]
+fn sprite_half_extents(src_w: u32, src_h: u32, ca: i64, sa: i64, scale_q16: i64) -> (i64, i64) {
+    let hw = (src_w as i64) / 2 + 1;
+    let hh = (src_h as i64) / 2 + 1;
+    let ac = abs_i64(ca);
+    let a_s = abs_i64(sa);
+    let bw = (((hw * ac + hh * a_s) / SCALE) * scale_q16) / SCALE + 2;
+    let bh = (((hw * a_s + hh * ac) / SCALE) * scale_q16) / SCALE + 2;
+    (bw, bh)
+}
+
+#[total]
+pub fn draw_rgba_transformed(
+    canvas: &mut Canvas<'_>,
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    cx: i32,
+    cy: i32,
+    scale_q16: i64,
+    angle_turns_q16: i64,
+    alpha: u8,
+    mode: BlendMode,
+) -> bool {
+    if src_w == 0 || src_h == 0 || scale_q16 <= 16 {
+        return false;
+    }
+    if (rgba.len() as u64) < (src_w as u64) * (src_h as u64) * 4 {
+        return false;
+    }
+    if alpha == 0 || canvas.width == 0 || canvas.height == 0 {
+        return true;
+    }
+    let inv_s = (SCALE * SCALE) / scale_q16;
+    let ca = cos_q16(angle_turns_q16);
+    let sa = sin_q16(angle_turns_q16);
+    let du_dx = (ca * inv_s) / 16777216;
+    let du_dy = (sa * inv_s) / 16777216;
+    let (bw, bh) = sprite_half_extents(src_w, src_h, ca, sa, scale_q16);
+    let x0 = max_i64(0, (cx as i64) - bw) as i32;
+    let x1 = min_i64(canvas.width as i64, (cx as i64) + bw + 1) as i32;
+    let y0 = max_i64(0, (cy as i64) - bh) as i32;
+    let y1 = min_i64(canvas.height as i64, (cy as i64) + bh + 1) as i32;
+    let half_u = ((src_w as i64) - 1) * 128;
+    let half_v = ((src_h as i64) - 1) * 128;
+    let aff = SpriteAffine {
+        src_w: src_w as usize, src_h: src_h as usize,
+        max_u: ((src_w - 1) as i64) * 256, max_v: ((src_h - 1) as i64) * 256,
+        du_dx, dv_dx: -du_dy, x0, x1, alpha, mode,
+    };
+    let dx0 = (x0 as i64) - (cx as i64);
+    let mut py = y0;
+    while py < y1 {
+        let dy = (py as i64) - (cy as i64);
+        let u0 = dx0 * du_dx + dy * du_dy + half_u;
+        let v0 = dx0 * (-du_dy) + dy * du_dx + half_v;
+        draw_sprite_row(canvas, rgba, py, u0, v0, aff);
+        py += 1;
+    }
+    true
+}

@@ -1,0 +1,39 @@
+//! Temporal motion-blur frame accumulation and resolution buffer helpers.
+
+#[total]
+pub fn mblur_clear(accum: &mut [u32]) {
+    let mut i: usize = 0;
+    while i < accum.len() {
+        accum[i] = 0;
+        i += 1;
+    }
+}
+
+#[total]
+pub fn mblur_accumulate(accum: &mut [u32], frame_rgb: &[u8]) {
+    let n = if accum.len() < frame_rgb.len() { accum.len() } else { frame_rgb.len() };
+    let mut i: usize = 0;
+    while i < n {
+        accum[i] = accum[i].saturating_add(frame_rgb[i] as u32);
+        i += 1;
+    }
+}
+
+#[total]
+pub fn mblur_resolve(accum: &[u32], samples: u32, out_rgb: &mut [u8]) {
+    let n = if accum.len() < out_rgb.len() { accum.len() } else { out_rgb.len() };
+    if samples == 0 {
+        let mut i: usize = 0;
+        while i < n {
+            out_rgb[i] = 0;
+            i += 1;
+        }
+        return;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        let v = accum[i] / samples;
+        out_rgb[i] = if v > 255 { 255 } else { v as u8 };
+        i += 1;
+    }
+}

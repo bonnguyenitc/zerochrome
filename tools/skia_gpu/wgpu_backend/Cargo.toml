@@ -1,0 +1,21 @@
+[package]
+name = "rr_wgpu"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "rr_wgpu"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "rr_wgpu_cli"
+path = "src/main.rs"
+
+[dependencies]
+wgpu = "24"
+pollster = "0.3"
+bytemuck = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+debug = false

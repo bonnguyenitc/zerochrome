@@ -1,0 +1,27 @@
+#![targets("x86_64-linux")]
+
+//! Procedural noise, filmic light leaks, LUT color grading, anti-aliased vector typography,
+//! filled SVG paths, and temporal motion blur for Remotion in Rattle.
+
+pub mod noise;
+pub mod leaks;
+pub mod luts;
+pub mod vfont;
+pub mod path_fill;
+pub mod motion_blur;
+pub mod cinema;
+pub mod cinema_fx;
+pub mod cinema_audio;
+
+pub use noise::{noise_2d_q16, noise_3d_q16, fbm_2d_q16, draw_noise_field};
+pub use leaks::draw_light_leak;
+pub use luts::{LutPreset, grade_pixel, apply_lut_and_vignette};
+pub use vfont::{
+    draw_vchar, draw_vtext, draw_vtext_centered, draw_vtext_shadow,
+    measure_vtext_width, fit_vtext_size,
+};
+pub use path_fill::draw_path_fill;
+pub use motion_blur::{mblur_clear, mblur_accumulate, mblur_resolve};
+pub use cinema::{isqrt_u64, smoothstep_256, atan2_q16, draw_mesh_bg, draw_pinwheel_orb};
+pub use cinema_fx::{draw_hex_radar, draw_waveform_bars, draw_rain_streaks, draw_sparkle_field};
+pub use cinema_audio::{soft_clip_i16, render_cinema_score_frame};

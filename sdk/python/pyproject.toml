@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "remotion-rattle"
+version = "0.1.0"
+description = "Python SDK for the native remotion-rattle video engine (C-ABI bridge)"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+
+[tool.setuptools]
+packages = ["remotion_rattle"]

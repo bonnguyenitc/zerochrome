@@ -1,0 +1,251 @@
+//! Low-level Linux x86-64 stdin/stdout I/O, binary PPM (P6), and RIFF/WAVE PCM streaming.
+//!
+//! Operates directly on Linux `read`/`write` system calls with zero `std`/`alloc`
+//! dependencies so the entire binary compiles through Rattle's stage0 backend.
+
+pub const STDIN_FD: u32 = 0;
+pub const STDOUT_FD: u32 = 1;
+pub const STDERR_FD: u32 = 2;
+
+const EINTR_CODE: i32 = 4;
+
+/// Writes the full byte slice to `fd`, retrying on short writes and EINTR.
+/// Returns `true` iff every byte was written successfully.
+pub fn write_all(fd: u32, data: &[u8]) -> bool {
+    let mut rest = data;
+    while rest.len() > 0 {
+        match std::io::write(fd, rest) {
+            Ok(count) => {
+                if count == 0 || count > rest.len() {
+                    return false;
+                }
+                rest = rest.split_at(count).1;
+            }
+            Err(err) => {
+                if err.code == EINTR_CODE {
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Reads up to `buf.len()` bytes from stdin until EOF or buffer full, retrying on EINTR.
+pub fn read_stdin(buf: &mut [u8]) -> usize {
+    let mut total: usize = 0;
+    let mut rest = buf;
+    while rest.len() > 0 {
+        match std::io::read(STDIN_FD, rest) {
+            Ok(count) => {
+                if count == 0 || count > rest.len() {
+                    return total;
+                }
+                total += count;
+                rest = rest.split_at_mut(count).1;
+            }
+            Err(err) => {
+                if err.code == EINTR_CODE {
+                    continue;
+                }
+                return total;
+            }
+        }
+    }
+    total
+}
+
+/// Encodes `val` as base-10 ASCII digits into `buf` starting at `pos`.
+/// Returns the new cursor offset after the last written digit.
+fn push_u32_ascii(buf: &mut [u8], pos: usize, mut val: u32) -> usize {
+    let mut digits = [0u8; 10];
+    let mut count: usize = 0;
+    if val == 0 {
+        digits[0] = b'0';
+        count = 1;
+    } else {
+        while val > 0 && count < 10 {
+            digits[count] = b'0' + (val % 10) as u8;
+            val /= 10;
+            count += 1;
+        }
+    }
+    let mut cursor = pos;
+    let mut i = count;
+    while i > 0 && cursor < buf.len() {
+        i -= 1;
+        buf[cursor] = digits[i];
+        cursor += 1;
+    }
+    cursor
+}
+
+/// Streams a single RGB24 frame to stdout in binary PPM (`P6`) format:
+/// `P6\n<width> <height>\n255\n` followed by `width * height * 3` raw RGB bytes.
+pub fn write_ppm_frame(width: u32, height: u32, pixels: &[u8]) -> bool {
+    let expected = (width as usize) * (height as usize) * 3;
+    if pixels.len() < expected {
+        return false;
+    }
+    let mut hdr = [0u8; 32];
+    hdr[0] = b'P';
+    hdr[1] = b'6';
+    hdr[2] = b'\n';
+    let mut pos = push_u32_ascii(&mut hdr, 3, width);
+    hdr[pos] = b' ';
+    pos += 1;
+    pos = push_u32_ascii(&mut hdr, pos, height);
+    hdr[pos] = b'\n';
+    hdr[pos + 1] = b'2';
+    hdr[pos + 2] = b'5';
+    hdr[pos + 3] = b'5';
+    hdr[pos + 4] = b'\n';
+    pos += 5;
+
+    let hdr_slice: &[u8] = &hdr;
+    if !write_all(STDOUT_FD, hdr_slice.split_at(pos).0) {
+        return false;
+    }
+    write_all(STDOUT_FD, pixels.split_at(expected).0)
+}
+
+/// Writes a little-endian `u16` at `buf[pos..pos + 2]` when in bounds.
+pub fn write_u16_le(buf: &mut [u8], pos: usize, v: u16) {
+    if pos + 1 < buf.len() {
+        buf[pos] = (v & 0xFF) as u8;
+        buf[pos + 1] = ((v >> 8) & 0xFF) as u8;
+    }
+}
+
+/// Writes a little-endian `u32` at `buf[pos..pos + 4]` when in bounds.
+pub fn write_u32_le(buf: &mut [u8], pos: usize, v: u32) {
+    if pos + 3 < buf.len() {
+        buf[pos] = (v & 0xFF) as u8;
+        buf[pos + 1] = ((v >> 8) & 0xFF) as u8;
+        buf[pos + 2] = ((v >> 16) & 0xFF) as u8;
+        buf[pos + 3] = ((v >> 24) & 0xFF) as u8;
+    }
+}
+
+/// Streams a 44-byte RIFF/WAVE 16-bit PCM header; uses `0xFFFFFFFF` sentinel for >4 GiB streams.
+pub fn write_wav_header_u64(sample_rate: u32, channels: u16, total_sample_frames: u64) -> bool {
+    let block_align: u16 = channels * 2;
+    let byte_rate: u64 = (sample_rate as u64) * (block_align as u64);
+    let data_bytes64: u64 = total_sample_frames * (block_align as u64);
+    let data_bytes: u32 = if data_bytes64 > 4294967295 { 4294967295 } else { data_bytes64 as u32 };
+    let riff_size: u32 = if data_bytes == 4294967295 { 4294967295 } else { 36 + data_bytes };
+    let byte_rate_u32: u32 = if byte_rate > 4294967295 { 0 } else { byte_rate as u32 };
+
+    let mut hdr = [0u8; 44];
+    hdr[0] = b'R';
+    hdr[1] = b'I';
+    hdr[2] = b'F';
+    hdr[3] = b'F';
+    write_u32_le(&mut hdr, 4, riff_size);
+    hdr[8] = b'W';
+    hdr[9] = b'A';
+    hdr[10] = b'V';
+    hdr[11] = b'E';
+    hdr[12] = b'f';
+    hdr[13] = b'm';
+    hdr[14] = b't';
+    hdr[15] = b' ';
+    write_u32_le(&mut hdr, 16, 16);
+    write_u16_le(&mut hdr, 20, 1);
+    write_u16_le(&mut hdr, 22, channels);
+    write_u32_le(&mut hdr, 24, sample_rate);
+    write_u32_le(&mut hdr, 28, byte_rate_u32);
+    write_u16_le(&mut hdr, 32, block_align);
+    write_u16_le(&mut hdr, 34, 16);
+    hdr[36] = b'd';
+    hdr[37] = b'a';
+    hdr[38] = b't';
+    hdr[39] = b'a';
+    write_u32_le(&mut hdr, 40, data_bytes);
+
+    let hdr_slice: &[u8] = &hdr;
+    write_all(STDOUT_FD, hdr_slice)
+}
+
+pub fn write_wav_header(sample_rate: u32, channels: u16, total_sample_frames: u32) -> bool {
+    write_wav_header_u64(sample_rate, channels, total_sample_frames as u64)
+}
+
+fn put_bytes(buf: &mut [u8], pos: usize, s: &[u8]) -> usize {
+    let mut p = pos;
+    let mut i: usize = 0;
+    while i < s.len() {
+        if p < buf.len() {
+            buf[p] = s[i];
+            p += 1;
+        }
+        i += 1;
+    }
+    p
+}
+
+fn put_u64_dec(buf: &mut [u8], pos: usize, mut val: u64) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut n: usize = 0;
+    if val == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        while val > 0 && n < 20 {
+            tmp[n] = b'0' + ((val % 10) as u8);
+            val /= 10;
+            n += 1;
+        }
+    }
+    let ts: &[u8] = &tmp;
+    let mut p = pos;
+    while n > 0 {
+        n -= 1;
+        p = put_bytes(buf, p, ts.split_at(n).1.split_at(1).0);
+    }
+    p
+}
+
+/// Emits one structured NDJSON diagnostic line on stderr (line numbers 1-based; 0 = file-level).
+pub fn write_json_diag(code: &[u8], line: u32, col: u32, err_num: u32, msg: &[u8]) {
+    let mut buf = [0u8; 768];
+    let mut p: usize = 0;
+    p = put_bytes(&mut buf, p, b"{\"level\":\"error\",\"code\":\"");
+    p = put_bytes(&mut buf, p, code);
+    p = put_bytes(&mut buf, p, b"\",\"line\":");
+    p = put_u64_dec(&mut buf, p, line as u64);
+    p = put_bytes(&mut buf, p, b",\"col\":");
+    p = put_u64_dec(&mut buf, p, col as u64);
+    p = put_bytes(&mut buf, p, b",\"errno\":");
+    p = put_u64_dec(&mut buf, p, err_num as u64);
+    p = put_bytes(&mut buf, p, b",\"message\":\"");
+    p = put_bytes(&mut buf, p, msg);
+    p = put_bytes(&mut buf, p, b"\"}\n");
+    let s: &[u8] = &buf;
+    let _ = write_all(STDERR_FD, s.split_at(p).0);
+}
+
+/// Streams signed 16-bit little-endian PCM samples to stdout in 512-sample chunks.
+pub fn write_pcm_i16(samples: &[i16]) -> bool {
+    let mut buf = [0u8; 1024];
+    let mut offset: usize = 0;
+    while offset < samples.len() {
+        let rem = samples.len() - offset;
+        let count = if rem < 512 { rem } else { 512 };
+        let mut i: usize = 0;
+        while i < count {
+            let s = samples[offset + i] as i32;
+            let u = if s < 0 { (65536 + s) as u32 } else { s as u32 };
+            buf[i * 2] = (u & 0xFF) as u8;
+            buf[i * 2 + 1] = ((u >> 8) & 0xFF) as u8;
+            i += 1;
+        }
+        let slice: &[u8] = &buf;
+        if !write_all(STDOUT_FD, slice.split_at(count * 2).0) {
+            return false;
+        }
+        offset += count;
+    }
+    true
+}

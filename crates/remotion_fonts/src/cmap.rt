@@ -1,0 +1,184 @@
+//! Pure-Rattle `cmap` subtable selection plus format 4 (BMP) and format 12
+//! (full Unicode, including supplementary planes such as Emoji) lookups.
+
+use crate::sfnt::{read_be_u16, read_be_u32};
+
+#[derive(Copy, Clone)]
+pub struct CmapSub {
+    pub offset: u32,
+    pub format: u32,
+    pub platform: u32,
+    pub encoding: u32,
+    pub found: bool,
+}
+
+/// Selection priority: format 12 (platform 3 enc 10) > format 12 (platform 0)
+/// > format 4 (platform 3 enc 1) > format 4 (platform 0) > format 4 (p3/p0
+/// any) > other format 4 records. Only formats 4 and 12 are implemented.
+#[total]
+fn cmap_score(platform: u32, encoding: u32, format: u32) -> u32 {
+    if format == 12 {
+        if platform == 3 && encoding == 10 {
+            return 100;
+        }
+        if platform == 0 {
+            return 90;
+        }
+        70
+    } else if format == 4 {
+        if platform == 3 && encoding == 1 {
+            return 80;
+        }
+        if platform == 0 {
+            return 60;
+        }
+        if platform == 3 {
+            return 55;
+        }
+        50
+    } else {
+        0
+    }
+}
+
+#[total]
+pub fn select_cmap_subtable(bytes: &[u8], cmap_off: u32) -> CmapSub {
+    let base = cmap_off as usize;
+    let mut best = CmapSub { offset: 0, format: 0, platform: 0, encoding: 0, found: false };
+    if base >= bytes.len() || bytes.len() - base < 4 {
+        return best;
+    }
+    let n = read_be_u16(bytes, base + 2);
+    let mut best_score: u32 = 0;
+    let mut i: u32 = 0;
+    while i < n && i < 512 {
+        let rec = base + 4 + (i as usize) * 8;
+        if rec >= bytes.len() || bytes.len() - rec < 8 {
+            break;
+        }
+        let platform = read_be_u16(bytes, rec);
+        let encoding = read_be_u16(bytes, rec + 2);
+        let rel = read_be_u32(bytes, rec + 4);
+        let off = (cmap_off as u64) + (rel as u64);
+        if off <= bytes.len() as u64 {
+            let o = off as usize;
+            let format = read_be_u16(bytes, o);
+            let score = cmap_score(platform, encoding, format);
+            if score > best_score {
+                best_score = score;
+                best = CmapSub {
+                    offset: off as u32,
+                    format,
+                    platform,
+                    encoding,
+                    found: true,
+                };
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+/// Format 4 lookup. `idRangeOffset` is a byte offset relative to its own word
+/// inside the idRangeOffset array (classic TrueType offset arithmetic).
+#[total]
+fn lookup_format4(bytes: &[u8], sub: usize, cp: u32) -> u32 {
+    if cp > 65535 {
+        return 0;
+    }
+    let seg_x2 = read_be_u16(bytes, sub + 6);
+    if seg_x2 < 2 || (seg_x2 & 1) != 0 {
+        return 0;
+    }
+    let seg = (seg_x2 / 2) as usize;
+    if seg > 32768 {
+        return 0;
+    }
+    let end_off = sub + 14;
+    let start_off = end_off + seg * 2 + 2;
+    let delta_off = start_off + seg * 2;
+    let range_off = delta_off + seg * 2;
+    if range_off + seg * 2 > bytes.len() {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < seg {
+        let end = read_be_u16(bytes, end_off + i * 2);
+        if cp <= end {
+            let start = read_be_u16(bytes, start_off + i * 2);
+            if cp < start {
+                return 0;
+            }
+            let delta = read_be_u16(bytes, delta_off + i * 2);
+            let ro = read_be_u16(bytes, range_off + i * 2) as usize;
+            if ro == 0 {
+                return (cp + delta) & 65535;
+            }
+            let addr = range_off + i * 2 + ro + ((cp - start) as usize) * 2;
+            let raw = read_be_u16(bytes, addr);
+            if raw == 0 {
+                return 0;
+            }
+            return (raw + delta) & 65535;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Format 12 lookup: binary search over sorted `numGroups` 12-byte groups.
+#[total]
+fn lookup_format12(bytes: &[u8], sub: usize, cp: u32) -> u32 {
+    if sub >= bytes.len() || bytes.len() - sub < 16 {
+        return 0;
+    }
+    let n = read_be_u32(bytes, sub + 12);
+    if n == 0 || n > 1048576 {
+        return 0;
+    }
+    let groups = sub + 16;
+    let mut lo: u32 = 0;
+    let mut hi: u32 = n;
+    let mut guard: u32 = 0;
+    while lo < hi && guard < 64 {
+        let mid = lo + (hi - lo) / 2;
+        let p = groups + (mid as usize) * 12;
+        if p >= bytes.len() || bytes.len() - p < 12 {
+            return 0;
+        }
+        let start_cp = read_be_u32(bytes, p);
+        let end_cp = read_be_u32(bytes, p + 4);
+        if cp < start_cp {
+            hi = mid;
+        } else if cp > end_cp {
+            lo = mid + 1;
+        } else {
+            let start_gid = read_be_u32(bytes, p + 8);
+            let delta = cp - start_cp;
+            if start_gid > 4294967295 - delta {
+                return 0;
+            }
+            return start_gid + delta;
+        }
+        guard += 1;
+    }
+    0
+}
+
+/// Maps a Unicode scalar value to a glyph ID (`0` = `.notdef` / unmapped).
+#[total]
+pub fn unicode_to_gid(bytes: &[u8], sub_offset: u32, codepoint: u32) -> u32 {
+    let sub = sub_offset as usize;
+    if sub >= bytes.len() || bytes.len() - sub < 4 {
+        return 0;
+    }
+    let format = read_be_u16(bytes, sub);
+    if format == 12 {
+        return lookup_format12(bytes, sub, codepoint);
+    }
+    if format == 4 {
+        return lookup_format4(bytes, sub, codepoint);
+    }
+    0
+}

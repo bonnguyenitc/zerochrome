@@ -1,0 +1,172 @@
+use crate::color::blend_u8;
+use remotion_animate::fixed::{SCALE, clamp_i64, mul_q16};
+
+#[derive(Copy, Clone)]
+pub enum TransitionKind {
+    Fade,
+    SlideLeft,
+    SlideRight,
+    WipeLeft,
+    WipeUp,
+    IrisWipe,
+}
+
+#[total]
+fn copy_px(dst: &mut [u8], d_idx: usize, src: &[u8], s_idx: usize) {
+    if d_idx + 2 < dst.len() && s_idx + 2 < src.len() {
+        dst[d_idx] = src[s_idx];
+        dst[d_idx + 1] = src[s_idx + 1];
+        dst[d_idx + 2] = src[s_idx + 2];
+    }
+}
+
+#[total]
+fn px_offset(width: u32, x: u32, y: u32) -> usize {
+    ((y as usize) * (width as usize) + (x as usize)) * 3
+}
+
+#[total]
+fn composite_fade(dst: &mut [u8], frame_a: &[u8], frame_b: &[u8], width: u32, height: u32, p: i64) {
+    let alpha = ((p * 255 + (SCALE / 2)) / SCALE) as u8;
+    let total = (width as usize) * (height as usize);
+    let mut i: usize = 0;
+    let mut idx: usize = 0;
+    while i < total {
+        if idx + 2 < dst.len() && idx + 2 < frame_a.len() && idx + 2 < frame_b.len() {
+            dst[idx] = blend_u8(frame_a[idx], frame_b[idx], alpha);
+            dst[idx + 1] = blend_u8(frame_a[idx + 1], frame_b[idx + 1], alpha);
+            dst[idx + 2] = blend_u8(frame_a[idx + 2], frame_b[idx + 2], alpha);
+        }
+        i += 1;
+        idx += 3;
+    }
+}
+
+#[total]
+fn composite_slide_left(dst: &mut [u8], frame_a: &[u8], frame_b: &[u8], width: u32, height: u32, p: i64) {
+    let shift = (((width as i64) * p) / SCALE) as u32;
+    let split = width - shift;
+    let mut y: u32 = 0;
+    while y < height {
+        let mut x: u32 = 0;
+        while x < width {
+            let d = px_offset(width, x, y);
+            if x < split {
+                copy_px(dst, d, frame_a, px_offset(width, x + shift, y));
+            } else {
+                copy_px(dst, d, frame_b, px_offset(width, x - split, y));
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[total]
+fn composite_slide_right(dst: &mut [u8], frame_a: &[u8], frame_b: &[u8], width: u32, height: u32, p: i64) {
+    let shift = (((width as i64) * p) / SCALE) as u32;
+    let mut y: u32 = 0;
+    while y < height {
+        let mut x: u32 = 0;
+        while x < width {
+            let d = px_offset(width, x, y);
+            if x < shift {
+                copy_px(dst, d, frame_b, px_offset(width, width - shift + x, y));
+            } else {
+                copy_px(dst, d, frame_a, px_offset(width, x - shift, y));
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[total]
+fn composite_wipe_left(dst: &mut [u8], frame_a: &[u8], frame_b: &[u8], width: u32, height: u32, p: i64) {
+    let shift = (((width as i64) * p) / SCALE) as u32;
+    let threshold = width - shift;
+    let mut y: u32 = 0;
+    while y < height {
+        let mut x: u32 = 0;
+        while x < width {
+            let idx = px_offset(width, x, y);
+            if x < threshold {
+                copy_px(dst, idx, frame_a, idx);
+            } else {
+                copy_px(dst, idx, frame_b, idx);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[total]
+fn composite_wipe_up(dst: &mut [u8], frame_a: &[u8], frame_b: &[u8], width: u32, height: u32, p: i64) {
+    let shift = (((height as i64) * p) / SCALE) as u32;
+    let threshold = height - shift;
+    let mut y: u32 = 0;
+    while y < height {
+        let mut x: u32 = 0;
+        while x < width {
+            let idx = px_offset(width, x, y);
+            if y < threshold {
+                copy_px(dst, idx, frame_a, idx);
+            } else {
+                copy_px(dst, idx, frame_b, idx);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[total]
+fn composite_iris_wipe(dst: &mut [u8], frame_a: &[u8], frame_b: &[u8], width: u32, height: u32, p: i64) {
+    let cx = (width / 2) as i64;
+    let cy = (height / 2) as i64;
+    let max_r2 = (cx + 1) * (cx + 1) + (cy + 1) * (cy + 1) + 2;
+    let p2 = mul_q16(p, p);
+    let r2 = (max_r2 * p2) / SCALE;
+    let mut y: u32 = 0;
+    while y < height {
+        let dy = (y as i64) - cy;
+        let dy2 = dy * dy;
+        let mut x: u32 = 0;
+        while x < width {
+            let dx = (x as i64) - cx;
+            let idx = px_offset(width, x, y);
+            if dx * dx + dy2 < r2 {
+                copy_px(dst, idx, frame_b, idx);
+            } else {
+                copy_px(dst, idx, frame_a, idx);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[total]
+pub fn composite_transition(
+    dst: &mut [u8],
+    frame_a: &[u8],
+    frame_b: &[u8],
+    width: u32,
+    height: u32,
+    progress_q16: i64,
+    kind: TransitionKind,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let p = clamp_i64(progress_q16, 0, SCALE);
+    match kind {
+        TransitionKind::Fade => composite_fade(dst, frame_a, frame_b, width, height, p),
+        TransitionKind::SlideLeft => composite_slide_left(dst, frame_a, frame_b, width, height, p),
+        TransitionKind::SlideRight => composite_slide_right(dst, frame_a, frame_b, width, height, p),
+        TransitionKind::WipeLeft => composite_wipe_left(dst, frame_a, frame_b, width, height, p),
+        TransitionKind::WipeUp => composite_wipe_up(dst, frame_a, frame_b, width, height, p),
+        TransitionKind::IrisWipe => composite_iris_wipe(dst, frame_a, frame_b, width, height, p),
+    }
+}

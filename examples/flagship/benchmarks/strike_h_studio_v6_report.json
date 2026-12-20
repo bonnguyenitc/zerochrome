@@ -1,0 +1,79 @@
+{
+  "suite": "Studio v6 (Strike H)",
+  "timestamp": "2026-12-20T03:23:14Z",
+  "health": {
+    "http_ms": 8.36,
+    "status_ms": 301.68,
+    "gpu_available": true
+  },
+  "preview_backend": {
+    "gpu_cold_http_ms": 130.89,
+    "gpu_warm_http_ms": 93.99,
+    "gpu_kernel_ms": 37.61,
+    "gpu_frame_route_ms": 82.5,
+    "cpu_http_ms": 482.54,
+    "fallback_verified": true,
+    "gpu_png_bytes": 210032
+  },
+  "audio_sync": {
+    "bpm": 123.803,
+    "bpm_confidence": 0.5593,
+    "integrated_lufs": -24.441,
+    "simd": "AVX2+FMA",
+    "num_frames": 541,
+    "num_beats": 37,
+    "num_kicks": 30,
+    "native_avx2_ms": 7.666,
+    "cold_http_ms": 28.65,
+    "warm_http_median_ms": 11.11,
+    "telemetry_get_ms": 9.99
+  },
+  "director_flagship": {
+    "check_layout_http_ms": 43.01,
+    "layout_score": 70.0,
+    "audit_http_ms": 2569.22,
+    "quality_score": 94.0,
+    "grade": "A",
+    "pillar_scores": {
+      "luminance": 100.0,
+      "contrast": 100.0,
+      "layout": 70.0,
+      "temporal": 100.0,
+      "audio": 100.0
+    },
+    "frames_sampled": 18
+  },
+  "director_self_heal": {
+    "http_ms": 54329.59,
+    "score_before": 60.0,
+    "grade_before": "D",
+    "score_after": 99.7,
+    "grade_after": "A+",
+    "score_delta": 39.7,
+    "iterations": 2,
+    "patches_applied": 8
+  },
+  "security": {
+    "total_security_assertions": 46,
+    "all_rejected": true
+  },
+  "browser_ui_e2e": {
+    "screenshot": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_h_demo/studio_v6_screenshot.png",
+    "screenshot_bytes": 425589,
+    "v6_state": {
+      "backend": "gpu",
+      "lastBackend": "gpu",
+      "lastRenderMs": 60.94,
+      "beatOverlayEnabled": true,
+      "safeOverlayEnabled": true,
+      "drawerOpen": true,
+      "hasAudioTelemetry": true,
+      "bpm": 123.803,
+      "auditScore": null,
+      "auditGrade": null,
+      "layoutScore": 70
+    },
+    "beat_ticks_rendered": 37,
+    "page_errors": 0
+  }
+}

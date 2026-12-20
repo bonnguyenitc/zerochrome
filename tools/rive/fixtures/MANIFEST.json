@@ -1,0 +1,92 @@
+{
+  "fetched_utc": "2026-12-20",
+  "repository": "rive-app/rive-runtime",
+  "branch": "main",
+  "tree_sha": "f7ad15ade1d30a4c1e40e9f7e55bb1351d38d1a7",
+  "files": [
+    {
+      "file": "artboard_opacity_and_transform_test.riv",
+      "source_path": "tests/unit_tests/assets/artboard_opacity_and_transform_test.riv",
+      "source_url": "https://raw.githubusercontent.com/rive-app/rive-runtime/main/tests/unit_tests/assets/artboard_opacity_and_transform_test.riv",
+      "size_bytes": 945,
+      "sha256": "100dbf5c04159ea7e8e6f12ce16daf1ee6f15a74c2d3dc074e2dbde4e877af80"
+    },
+    {
+      "file": "coin.riv",
+      "source_path": "tests/unit_tests/assets/coin.riv",
+      "source_url": "https://raw.githubusercontent.com/rive-app/rive-runtime/main/tests/unit_tests/assets/coin.riv",
+      "size_bytes": 1674,
+      "sha256": "12b416819d8a1118ecb30392f0d062f641035c187e4c2d199c9a417f7abdee3d"
+    },
+    {
+      "file": "color_passthrough_test.riv",
+      "source_path": "tests/unit_tests/assets/color_passthrough_test.riv",
+      "source_url": "https://raw.githubusercontent.com/rive-app/rive-runtime/main/tests/unit_tests/assets/color_passthrough_test.riv",
+      "size_bytes": 730,
+      "sha256": "83abb360ef1ee85e6c135b1f9975583e44c324b6e24537d12b1dc9ccb0b8aa5f"
+    },
+    {
+      "file": "fix_rectangle.riv",
+      "source_path": "tests/unit_tests/assets/fix_rectangle.riv",
+      "source_url": "https://raw.githubusercontent.com/rive-app/rive-runtime/main/tests/unit_tests/assets/fix_rectangle.riv",
+      "size_bytes": 727,
+      "sha256": "7914a6b7233e48f1b51e69d94f642aed56da216bbb8b77f28c57de0a7715ef1a"
+    },
+    {
+      "file": "juice.riv",
+      "source_path": "tests/unit_tests/assets/juice.riv",
+      "source_url": "https://raw.githubusercontent.com/rive-app/rive-runtime/main/tests/unit_tests/assets/juice.riv",
+      "size_bytes": 9394,
+      "sha256": "daaf46c69342acc1483577055fb474a4801c6b9bc5f62a919d9c08454b4f894d"
+    },
+    {
+      "file": "lock_icon_demo.riv",
+      "source_path": "tests/unit_tests/assets/lock_icon_demo.riv",
+      "source_url": "https://raw.githubusercontent.com/rive-app/rive-runtime/main/tests/unit_tests/assets/lock_icon_demo.riv",
+      "size_bytes": 1400,
+      "sha256": "853209cef8484a9f7c9e29fbc6eb3636877f548a0b18480741ce026d955192ee"
+    },
+    {
+      "file": "off_road_car.riv",
+      "source_path": "tests/unit_tests/assets/off_road_car.riv",
+      "source_url": "https://raw.githubusercontent.com/rive-app/rive-runtime/main/tests/unit_tests/assets/off_road_car.riv",
+      "size_bytes": 35535,
+      "sha256": "d9291f427a337cc127f36f9c85c9c74f27060565edd48ddd17acaa3046b736f4"
+    },
+    {
+      "file": "popsicle_loader.riv",
+      "source_path": "tests/unit_tests/assets/parity/popsicle_loader.riv",
+      "source_url": "https://raw.githubusercontent.com/rive-app/rive-runtime/main/tests/unit_tests/assets/parity/popsicle_loader.riv",
+      "size_bytes": 4598,
+      "sha256": "b97e2b06df39286470179205e4112bd72617a596fa1dbe21abeeed173631e7b5"
+    },
+    {
+      "file": "rocket.riv",
+      "source_path": "tests/unit_tests/assets/rocket.riv",
+      "source_url": "https://raw.githubusercontent.com/rive-app/rive-runtime/main/tests/unit_tests/assets/rocket.riv",
+      "size_bytes": 4598,
+      "sha256": "bda563e691213632a98c4cf11ac9833b11841af2c51240cb9a2403928821ce0e"
+    },
+    {
+      "file": "shapetest.riv",
+      "source_path": "tests/unit_tests/assets/shapetest.riv",
+      "source_url": "https://raw.githubusercontent.com/rive-app/rive-runtime/main/tests/unit_tests/assets/shapetest.riv",
+      "size_bytes": 291,
+      "sha256": "0e7904bb815f989120161712458d6725814804e1a21d0eb107a0968a1066d311"
+    },
+    {
+      "file": "solar-system.riv",
+      "source_path": "tests/unit_tests/assets/solar-system.riv",
+      "source_url": "https://raw.githubusercontent.com/rive-app/rive-runtime/main/tests/unit_tests/assets/solar-system.riv",
+      "size_bytes": 1858,
+      "sha256": "b94bebeca3f384014ed995a5b7d0d8d113a44d3e20575348163c93f5721f53f4"
+    },
+    {
+      "file": "two_artboards.riv",
+      "source_path": "tests/unit_tests/assets/two_artboards.riv",
+      "source_url": "https://raw.githubusercontent.com/rive-app/rive-runtime/main/tests/unit_tests/assets/two_artboards.riv",
+      "size_bytes": 400,
+      "sha256": "480472d9942711492ce37cdba9aea6266f254633f5a2ac4a9e30f9d0eca70e8c"
+    }
+  ]
+}

@@ -1,0 +1,963 @@
+//! Pure Rattle GIF87a/GIF89a decoder with LZW, local/global palettes, transparency,
+//! interlace, and disposal methods 0/1/2/3.
+//!
+//! Caller-provided scratch buffers (`prefix`, `suffix`, `first_ch`, `stack` each
+//! at least 4096 entries; `lzw_scratch` at least `src.len()` bytes; `indices` at
+//! least `screen_w * screen_h` bytes; `all_rgba` `max_frames * w * h * 4` bytes)
+//! keep every big table out of the stack. All loops are guarded so malformed
+//! inputs fail cleanly with `ok = false` instead of hanging or trapping.
+
+const INTERLACE_START: [u32; 4] = [0, 4, 2, 1];
+const INTERLACE_STEP: [u32; 4] = [8, 8, 4, 2];
+
+/// Parsed GIF logical screen descriptor and global color table metadata.
+#[derive(Copy, Clone)]
+pub struct GifInfo {
+    pub width: u32,
+    pub height: u32,
+    pub global_color_table: bool,
+    pub color_table_entries: u32,
+    pub background_index: u8,
+    pub version89: bool,
+    pub valid: bool,
+}
+
+/// Per-frame metadata emitted by `decode_gif_frames`.
+#[derive(Copy, Clone)]
+pub struct GifFrameMeta {
+    pub delay_cs: i32,
+    pub disposal: u8,
+    pub transparent_index: i32,
+    pub left: u32,
+    pub top: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Aggregate result of `decode_gif_frames`.
+#[derive(Copy, Clone)]
+pub struct GifDecodeResult {
+    pub frames: usize,
+    pub width: u32,
+    pub height: u32,
+    pub total_delay_cs: i64,
+    pub ok: bool,
+}
+
+/// Result of LZW decompression of one image block.
+#[derive(Copy, Clone)]
+pub struct LzwResult {
+    pub written: usize,
+    pub ok: bool,
+}
+
+#[derive(Copy, Clone)]
+struct NextPos {
+    pos: usize,
+    ok: bool,
+}
+
+#[derive(Copy, Clone)]
+struct SubBlocks {
+    pos: usize,
+    len: usize,
+    ok: bool,
+}
+
+#[derive(Copy, Clone)]
+struct ImgDesc {
+    left: u32,
+    top: u32,
+    w: u32,
+    h: u32,
+    packed: u8,
+    pos: usize,
+    ok: bool,
+}
+
+#[derive(Copy, Clone)]
+struct GceState {
+    pos: usize,
+    delay: i32,
+    disposal: u8,
+    transparent: i32,
+    ok: bool,
+}
+
+#[derive(Copy, Clone)]
+struct FramePrep {
+    pos: usize,
+    entries: usize,
+    ok: bool,
+}
+
+#[derive(Copy, Clone)]
+struct ExtResult {
+    pos: usize,
+    is_gce: bool,
+    delay: i32,
+    disposal: u8,
+    transparent: i32,
+    ok: bool,
+}
+
+#[derive(Copy, Clone)]
+struct GifRunOut {
+    frames: usize,
+    total_delay: i64,
+    ok: bool,
+}
+
+#[derive(Copy, Clone)]
+struct LzwState {
+    min_code: u8,
+    clear: i32,
+    end: i32,
+    next_code: i32,
+    code_width: u32,
+    prev_code: i32,
+    bitpos: usize,
+    written: usize,
+    done: bool,
+    err: bool,
+}
+
+#[total]
+fn read_u16_le(bytes: &[u8], off: usize) -> u16 {
+    if off + 1 >= bytes.len() {
+        return 0;
+    }
+    (bytes[off] as u16) | ((bytes[off + 1] as u16) << 8)
+}
+
+#[total]
+fn gif_skip_subblocks(src: &[u8], pos: usize) -> NextPos {
+    let mut p = pos;
+    let mut guard: usize = 0;
+    while p < src.len() && guard <= src.len() {
+        let sz = src[p] as usize;
+        p += 1;
+        if sz == 0 {
+            return NextPos { pos: p, ok: true };
+        }
+        if sz > src.len() - p {
+            return NextPos { pos: src.len(), ok: false };
+        }
+        p += sz;
+        guard += 1;
+    }
+    NextPos { pos: p, ok: false }
+}
+
+#[total]
+fn gif_collect_subblocks(src: &[u8], pos: usize, dst: &mut [u8]) -> SubBlocks {
+    let mut p = pos;
+    let mut len: usize = 0;
+    let mut guard: usize = 0;
+    while p < src.len() && guard <= src.len() {
+        let sz = src[p] as usize;
+        p += 1;
+        if sz == 0 {
+            return SubBlocks { pos: p, len: len, ok: true };
+        }
+        if sz > src.len() - p || sz > dst.len() - len {
+            return SubBlocks { pos: src.len(), len: len, ok: false };
+        }
+        let mut i: usize = 0;
+        while i < sz {
+            dst[len + i] = src[p + i];
+            i += 1;
+        }
+        len += sz;
+        p += sz;
+        guard += 1;
+    }
+    SubBlocks { pos: p, len: len, ok: false }
+}
+
+/// Parse the GIF header and logical screen descriptor.
+#[total]
+pub fn get_gif_info(src: &[u8]) -> GifInfo {
+    let fail = GifInfo { width: 0, height: 0, global_color_table: false, color_table_entries: 0, background_index: 0, version89: false, valid: false };
+    if src.len() < 13 {
+        return fail;
+    }
+    if src[0] != b'G' || src[1] != b'I' || src[2] != b'F' || src[3] != b'8' || src[5] != b'a' {
+        return fail;
+    }
+    if src[4] != b'7' && src[4] != b'9' {
+        return fail;
+    }
+    let width = read_u16_le(src, 6) as u32;
+    let height = read_u16_le(src, 8) as u32;
+    if width == 0 || height == 0 || (width as u64) * (height as u64) > 67108864 {
+        return fail;
+    }
+    let packed = src[10];
+    let gct = (packed & 0x80) != 0;
+    let entries = 1u32 << (((packed & 7) as u32) + 1);
+    if gct && (13 + (entries as usize) * 3) > src.len() {
+        return fail;
+    }
+    GifInfo { width: width, height: height, global_color_table: gct, color_table_entries: entries, background_index: src[11], version89: src[4] == b'9', valid: true }
+}
+
+#[total]
+fn gif_skip_gct(src: &[u8]) -> NextPos {
+    if src.len() < 13 {
+        return NextPos { pos: 0, ok: false };
+    }
+    let packed = src[10];
+    let mut pos: usize = 13;
+    if (packed & 0x80) != 0 {
+        let entries = 1u32 << (((packed & 7) as u32) + 1);
+        let sz = (entries as usize) * 3;
+        if sz > src.len() - pos {
+            return NextPos { pos: 0, ok: false };
+        }
+        pos += sz;
+    }
+    NextPos { pos: pos, ok: true }
+}
+
+#[total]
+fn gif_count_image(src: &[u8], pos: usize) -> NextPos {
+    if pos + 10 > src.len() {
+        return NextPos { pos: pos, ok: false };
+    }
+    let ipacked = src[pos + 9];
+    let mut p = pos + 10;
+    if (ipacked & 0x80) != 0 {
+        let entries = 1u32 << (((ipacked & 7) as u32) + 1);
+        let sz = (entries as usize) * 3;
+        if sz > src.len() - p {
+            return NextPos { pos: pos, ok: false };
+        }
+        p += sz;
+    }
+    if p >= src.len() {
+        return NextPos { pos: p, ok: false };
+    }
+    p += 1;
+    let sk = gif_skip_subblocks(src, p);
+    NextPos { pos: sk.pos, ok: sk.ok }
+}
+
+/// Count image descriptors (frames) without decompressing pixels.
+#[total]
+pub fn gif_count_frames(src: &[u8]) -> u32 {
+    let g0 = gif_skip_gct(src);
+    if !g0.ok {
+        return 0;
+    }
+    let mut pos = g0.pos;
+    let mut count: u32 = 0;
+    let mut guard: usize = 0;
+    while pos < src.len() && guard <= src.len() {
+        let b = src[pos];
+        if b == 0x3B {
+            break;
+        } else if b == 0x21 {
+            if pos + 1 >= src.len() {
+                break;
+            }
+            let sk = gif_skip_subblocks(src, pos + 2);
+            pos = sk.pos;
+        } else if b == 0x2C {
+            let ni = gif_count_image(src, pos);
+            if !ni.ok {
+                break;
+            }
+            count += 1;
+            pos = ni.pos;
+        } else {
+            pos += 1;
+        }
+        guard += 1;
+    }
+    count
+}
+
+#[total]
+fn lzw_init_tables(clear: i32, prefix: &mut [u16], suffix: &mut [u8], first_ch: &mut [u8]) -> bool {
+    if clear <= 0 || clear > 256 || prefix.len() < 4096 || suffix.len() < 4096 || first_ch.len() < 4096 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 4096 {
+        prefix[i] = 0xFFFF;
+        suffix[i] = 0;
+        first_ch[i] = 0;
+        i += 1;
+    }
+    let mut c: usize = 0;
+    while c < (clear as usize) {
+        suffix[c] = c as u8;
+        first_ch[c] = c as u8;
+        c += 1;
+    }
+    true
+}
+
+#[total]
+fn lzw_peek_bits(data: &[u8], dlen: usize, bitpos: usize, width: u32) -> u32 {
+    let mut val: u32 = 0;
+    let mut i: u32 = 0;
+    while i < width {
+        let bp = bitpos + (i as usize);
+        if bp / 8 < dlen {
+            let byte = data[bp / 8] as u32;
+            let bit = (byte >> ((bp % 8) as u32)) & 1;
+            val = val | (bit << i);
+        }
+        i += 1;
+    }
+    val
+}
+
+#[total]
+fn lzw_reset(st: &mut LzwState) {
+    st.clear = ((1u32 << (st.min_code as u32)) as i32);
+    st.end = st.clear + 1;
+    st.next_code = st.end + 1;
+    st.code_width = (st.min_code as u32) + 1;
+    st.prev_code = -1;
+}
+
+#[total]
+fn lzw_expand(code: i32, st: LzwState, prefix: &[u16], suffix: &[u8], first_ch: &[u8], stack: &mut [u8]) -> i32 {
+    let mut stack_len: usize = 0;
+    let mut cur: i32 = code;
+    if code == st.next_code {
+        if st.prev_code < 0 || st.next_code >= 4096 {
+            return -1;
+        }
+        let pidx = st.prev_code as usize;
+        if pidx >= first_ch.len() || stack_len >= stack.len() {
+            return -1;
+        }
+        stack[stack_len] = first_ch[pidx];
+        stack_len += 1;
+        cur = st.prev_code;
+    }
+    let mut steps: u32 = 0;
+    while cur >= 0 && steps < 4096 {
+        let idx = cur as usize;
+        if idx >= prefix.len() || idx >= suffix.len() || stack_len >= stack.len() {
+            return -1;
+        }
+        stack[stack_len] = suffix[idx];
+        stack_len += 1;
+        let p = prefix[idx];
+        if p == 0xFFFF {
+            cur = -1;
+        } else {
+            cur = p as i32;
+        }
+        steps += 1;
+    }
+    if cur >= 0 {
+        return -1;
+    }
+    stack_len as i32
+}
+
+#[total]
+fn lzw_emit(stack: &[u8], stack_len: i32, st: &mut LzwState, indices_out: &mut [u8], expected: usize) -> bool {
+    if stack_len <= 0 {
+        return false;
+    }
+    let sl = stack_len as usize;
+    if st.written > expected || sl > expected - st.written {
+        return false;
+    }
+    if st.written + sl > indices_out.len() || sl > stack.len() {
+        return false;
+    }
+    let mut k = sl;
+    while k > 0 {
+        k -= 1;
+        indices_out[st.written] = stack[k];
+        st.written += 1;
+    }
+    true
+}
+
+#[total]
+fn lzw_add_entry(st: &mut LzwState, first_char: u8, prefix: &mut [u16], suffix: &mut [u8], first_ch: &mut [u8]) {
+    if st.prev_code < 0 || st.next_code < 0 || st.next_code >= 4096 {
+        return;
+    }
+    let slot = st.next_code as usize;
+    let pidx = st.prev_code as usize;
+    if slot >= prefix.len() || slot >= suffix.len() || slot >= first_ch.len() || pidx >= first_ch.len() {
+        st.err = true;
+        return;
+    }
+    prefix[slot] = st.prev_code as u16;
+    suffix[slot] = first_char;
+    first_ch[slot] = first_ch[pidx];
+    st.next_code += 1;
+    if st.code_width < 12 && (st.next_code as u32) == (1u32 << st.code_width) {
+        st.code_width += 1;
+    }
+}
+
+#[total]
+fn lzw_process_code(st: &mut LzwState, code: i32, indices_out: &mut [u8], expected: usize, prefix: &mut [u16], suffix: &mut [u8], first_ch: &mut [u8], stack: &mut [u8]) {
+    if code == st.clear {
+        lzw_reset(st);
+        return;
+    }
+    if code == st.end {
+        st.done = true;
+        return;
+    }
+    if st.prev_code < 0 {
+        if code < 0 || code >= st.clear || st.written >= expected || st.written >= indices_out.len() {
+            st.err = true;
+        } else {
+            indices_out[st.written] = code as u8;
+            st.written += 1;
+            st.prev_code = code;
+        }
+        return;
+    }
+    if code < 0 || code > st.next_code {
+        st.err = true;
+        return;
+    }
+    let stack_len = lzw_expand(code, *st, prefix, suffix, first_ch, stack);
+    if stack_len <= 0 {
+        st.err = true;
+        return;
+    }
+    let cur_first = stack[(stack_len as usize) - 1];
+    if !lzw_emit(stack, stack_len, st, indices_out, expected) {
+        st.err = true;
+        return;
+    }
+    lzw_add_entry(st, cur_first, prefix, suffix, first_ch);
+    st.prev_code = code;
+}
+
+/// Decode a GIF LZW index stream (`data[0 .. dlen]`) into exactly `expected`
+/// palette indices. Returns `ok = true` iff no error occurred and exactly
+/// `expected` indices were produced.
+#[total]
+pub fn lzw_decode(min_code_size: u8, data: &[u8], dlen: usize, expected: usize, indices_out: &mut [u8], prefix: &mut [u16], suffix: &mut [u8], first_ch: &mut [u8], stack: &mut [u8]) -> LzwResult {
+    let fail = LzwResult { written: 0, ok: false };
+    if min_code_size < 1 || min_code_size > 8 || expected > indices_out.len() {
+        return fail;
+    }
+    if prefix.len() < 4096 || suffix.len() < 4096 || first_ch.len() < 4096 || stack.len() < 4096 {
+        return fail;
+    }
+    let d = if dlen < data.len() { dlen } else { data.len() };
+    let clear = ((1u32 << (min_code_size as u32)) as i32);
+    if !lzw_init_tables(clear, prefix, suffix, first_ch) {
+        return fail;
+    }
+    let mut st = LzwState { min_code: min_code_size, clear: clear, end: clear + 1, next_code: clear + 2, code_width: (min_code_size as u32) + 1, prev_code: -1, bitpos: 0, written: 0, done: false, err: false };
+    let total_bits = d * 8;
+    while !st.done && !st.err && st.bitpos + (st.code_width as usize) <= total_bits {
+        let code = lzw_peek_bits(data, d, st.bitpos, st.code_width) as i32;
+        st.bitpos += st.code_width as usize;
+        lzw_process_code(&mut st, code, indices_out, expected, prefix, suffix, first_ch, stack);
+    }
+    LzwResult { written: st.written, ok: !st.err && st.written == expected }
+}
+
+#[total]
+fn gif_interlace_row(r_in: usize, fh: usize) -> usize {
+    let mut rem = r_in;
+    let mut p: usize = 0;
+    while p < 4 {
+        let start = INTERLACE_START[p] as usize;
+        let step = INTERLACE_STEP[p] as usize;
+        let cnt = if fh <= start { 0 } else { (fh - start + step - 1) / step };
+        if rem < cnt {
+            return start + rem * step;
+        }
+        rem -= cnt;
+        p += 1;
+    }
+    0
+}
+
+#[total]
+fn gif_copy_same(dst: &mut [u8], src: &[u8]) -> bool {
+    if dst.len() != src.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < src.len() {
+        dst[i] = src[i];
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn gif_init_canvas_palette(src: &[u8], info: GifInfo, cbytes: usize, canvas: &mut [u8], global_pal: &mut [u8], active_pal: &mut [u8]) -> NextPos {
+    if cbytes > canvas.len() || global_pal.len() < 768 || active_pal.len() < 768 {
+        return NextPos { pos: 0, ok: false };
+    }
+    let mut i: usize = 0;
+    while i < cbytes {
+        canvas[i] = 0;
+        i += 1;
+    }
+    let mut pos: usize = 13;
+    if info.global_color_table {
+        let bytes = (info.color_table_entries as usize) * 3;
+        if bytes > src.len() - pos || bytes > 768 {
+            return NextPos { pos: 0, ok: false };
+        }
+        let mut k: usize = 0;
+        while k < bytes {
+            global_pal[k] = src[pos + k];
+            active_pal[k] = src[pos + k];
+            k += 1;
+        }
+        pos += bytes;
+    }
+    NextPos { pos: pos, ok: true }
+}
+
+#[total]
+fn gif_read_image_desc(src: &[u8], pos: usize) -> ImgDesc {
+    let fail = ImgDesc { left: 0, top: 0, w: 0, h: 0, packed: 0, pos: pos, ok: false };
+    if pos + 10 > src.len() {
+        return fail;
+    }
+    ImgDesc {
+        left: read_u16_le(src, pos + 1) as u32,
+        top: read_u16_le(src, pos + 3) as u32,
+        w: read_u16_le(src, pos + 5) as u32,
+        h: read_u16_le(src, pos + 7) as u32,
+        packed: src[pos + 9],
+        pos: pos + 10,
+        ok: true,
+    }
+}
+
+#[total]
+fn gif_read_gce(src: &[u8], pos: usize) -> GceState {
+    let fail = GceState { pos: pos, delay: 0, disposal: 0, transparent: -1, ok: false };
+    if pos >= src.len() {
+        return fail;
+    }
+    let sz = src[pos] as usize;
+    let data = pos + 1;
+    if sz < 4 || sz > src.len() - data {
+        return fail;
+    }
+    let packed = src[data];
+    let delay = (src[data + 1] as i32) | ((src[data + 2] as i32) << 8);
+    let disposal = (packed >> 2) & 7;
+    let mut transparency: i32 = -1;
+    if (packed & 1) != 0 {
+        transparency = src[data + 3] as i32;
+    }
+    let sk = gif_skip_subblocks(src, data + sz);
+    if !sk.ok {
+        return fail;
+    }
+    GceState { pos: sk.pos, delay: delay, disposal: disposal, transparent: transparency, ok: true }
+}
+
+#[total]
+fn gif_load_palette(src: &[u8], pos: usize, packed: u8, entries: usize, global_pal: &[u8], active_pal: &mut [u8]) -> NextPos {
+    let bytes = entries * 3;
+    if bytes > active_pal.len() || bytes > 768 {
+        return NextPos { pos: pos, ok: false };
+    }
+    if (packed & 0x80) != 0 {
+        if bytes > src.len() - pos {
+            return NextPos { pos: pos, ok: false };
+        }
+        let mut i: usize = 0;
+        while i < bytes {
+            active_pal[i] = src[pos + i];
+            i += 1;
+        }
+        NextPos { pos: pos + bytes, ok: true }
+    } else {
+        if bytes > global_pal.len() {
+            return NextPos { pos: pos, ok: false };
+        }
+        let mut i: usize = 0;
+        while i < bytes {
+            active_pal[i] = global_pal[i];
+            i += 1;
+        }
+        NextPos { pos: pos, ok: true }
+    }
+}
+
+#[total]
+fn gif_prepare_frame(src: &[u8], d: ImgDesc, global_entries: usize, global_pal: &[u8], active_pal: &mut [u8], lzw_scratch: &mut [u8], indices: &mut [u8], prefix: &mut [u16], suffix: &mut [u8], first_ch: &mut [u8], stack: &mut [u8]) -> FramePrep {
+    let fail = FramePrep { pos: d.pos, entries: 0, ok: false };
+    let local_n = 1u32 << (((d.packed & 7) as u32) + 1);
+    let entries = if (d.packed & 0x80) != 0 { local_n as usize } else { global_entries };
+    let pl = gif_load_palette(src, d.pos, d.packed, entries, global_pal, active_pal);
+    if !pl.ok {
+        return fail;
+    }
+    let mut pos = pl.pos;
+    if pos >= src.len() {
+        return fail;
+    }
+    let min_code = src[pos];
+    pos += 1;
+    let sb = gif_collect_subblocks(src, pos, lzw_scratch);
+    if !sb.ok {
+        return fail;
+    }
+    let expected = (d.w as usize) * (d.h as usize);
+    if expected == 0 || expected > indices.len() {
+        return fail;
+    }
+    let lz = lzw_decode(min_code, lzw_scratch, sb.len, expected, indices, prefix, suffix, first_ch, stack);
+    if !lz.ok || lz.written != expected {
+        return fail;
+    }
+    FramePrep { pos: sb.pos, entries: entries, ok: true }
+}
+
+#[total]
+fn gif_fill_canvas_init(canvas: &mut [u8], transparent: i32, entries: usize, active_pal: &[u8]) -> bool {
+    let mut r: u8 = 0;
+    let mut g: u8 = 0;
+    let mut b: u8 = 0;
+    let mut a: u8 = 255;
+    let ti = transparent as usize;
+    if transparent >= 0 && ti < entries && ti * 3 + 2 < active_pal.len() {
+        r = active_pal[ti * 3];
+        g = active_pal[ti * 3 + 1];
+        b = active_pal[ti * 3 + 2];
+        a = 0;
+    } else if entries > 0 && active_pal.len() >= 3 {
+        r = active_pal[0];
+        g = active_pal[1];
+        b = active_pal[2];
+    } else {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i + 3 < canvas.len() {
+        canvas[i] = r;
+        canvas[i + 1] = g;
+        canvas[i + 2] = b;
+        canvas[i + 3] = a;
+        i += 4;
+    }
+    true
+}
+
+#[total]
+fn gif_draw_row(indices: &[u8], row_off: usize, fw: usize, cy: usize, left: usize, w: usize, entries: usize, active_pal: &[u8], transparent: i32, canvas: &mut [u8]) -> bool {
+    if row_off + fw > indices.len() {
+        return false;
+    }
+    let mut x: usize = 0;
+    while x < fw {
+        let idx = indices[row_off + x] as usize;
+        let is_trans = transparent >= 0 && idx == (transparent as usize);
+        if !is_trans {
+            if idx >= entries || idx * 3 + 2 >= active_pal.len() || left + x >= w {
+                return false;
+            }
+            let dst = (cy * w + left + x) * 4;
+            if dst + 3 >= canvas.len() {
+                return false;
+            }
+            canvas[dst] = active_pal[idx * 3];
+            canvas[dst + 1] = active_pal[idx * 3 + 1];
+            canvas[dst + 2] = active_pal[idx * 3 + 2];
+            canvas[dst + 3] = 255;
+        }
+        x += 1;
+    }
+    true
+}
+
+#[total]
+fn gif_draw_frame(indices: &[u8], d: ImgDesc, interlace: bool, entries: usize, active_pal: &[u8], transparent: i32, w: usize, h: usize, canvas: &mut [u8]) -> bool {
+    let fw = d.w as usize;
+    let fh = d.h as usize;
+    let mut r_in: usize = 0;
+    while r_in < fh {
+        let y_local = if interlace { gif_interlace_row(r_in, fh) } else { r_in };
+        let cy = (d.top as usize) + y_local;
+        if cy >= h {
+            return false;
+        }
+        if !gif_draw_row(indices, r_in * fw, fw, cy, d.left as usize, w, entries, active_pal, transparent, canvas) {
+            return false;
+        }
+        r_in += 1;
+    }
+    true
+}
+
+#[total]
+fn gif_store_frame(all_rgba: &mut [u8], frame_slot: usize, canvas: &[u8]) -> bool {
+    let clen = canvas.len();
+    let div = if clen == 0 { 1 } else { clen };
+    if frame_slot > all_rgba.len() / div {
+        return false;
+    }
+    let off = frame_slot * clen;
+    if clen > all_rgba.len() - off {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < clen {
+        all_rgba[off + i] = canvas[i];
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn gif_bg_color(transparent: i32, entries: usize, active_pal: &[u8], global_pal: &[u8], info: GifInfo) -> u32 {
+    let ti = transparent as usize;
+    if transparent >= 0 && ti < entries && ti * 3 + 2 < active_pal.len() {
+        return (active_pal[ti * 3] as u32)
+            | ((active_pal[ti * 3 + 1] as u32) << 8)
+            | ((active_pal[ti * 3 + 2] as u32) << 16);
+    }
+    if info.global_color_table {
+        let bi = info.background_index as usize;
+        if bi < (info.color_table_entries as usize) && bi * 3 + 2 < global_pal.len() {
+            return (global_pal[bi * 3] as u32)
+                | ((global_pal[bi * 3 + 1] as u32) << 8)
+                | ((global_pal[bi * 3 + 2] as u32) << 16)
+                | (255u32 << 24);
+        }
+    }
+    0
+}
+
+#[total]
+fn gif_dispose_bg(canvas: &mut [u8], w: usize, h: usize, d: ImgDesc, transparent: i32, entries: usize, active_pal: &[u8], global_pal: &[u8], info: GifInfo) -> bool {
+    let color = gif_bg_color(transparent, entries, active_pal, global_pal, info);
+    let r = (color & 255) as u8;
+    let g = ((color >> 8) & 255) as u8;
+    let b = ((color >> 16) & 255) as u8;
+    let a = ((color >> 24) & 255) as u8;
+    let mut yy: usize = 0;
+    while yy < (d.h as usize) {
+        let cy = (d.top as usize) + yy;
+        if cy >= h {
+            return false;
+        }
+        let mut xx: usize = 0;
+        while xx < (d.w as usize) {
+            let cx = (d.left as usize) + xx;
+            if cx >= w {
+                return false;
+            }
+            let dst = (cy * w + cx) * 4;
+            if dst + 3 >= canvas.len() {
+                return false;
+            }
+            canvas[dst] = r;
+            canvas[dst + 1] = g;
+            canvas[dst + 2] = b;
+            canvas[dst + 3] = a;
+            xx += 1;
+        }
+        yy += 1;
+    }
+    true
+}
+
+#[total]
+fn gif_handle_image(src: &[u8], d: ImgDesc, info: GifInfo, gce_delay: i32, gce_disposal: u8, gce_transparent: i32, w: usize, h: usize, all_rgba: &mut [u8], canvas: &mut [u8], saved: &mut [u8], global_pal: &mut [u8], active_pal: &mut [u8], lzw_scratch: &mut [u8], indices: &mut [u8], prefix: &mut [u16], suffix: &mut [u8], first_ch: &mut [u8], stack: &mut [u8], meta: &mut [GifFrameMeta], frame_count: usize, max_frames: usize) -> NextPos {
+    let fail = NextPos { pos: d.pos, ok: false };
+    if (d.left as u64) + (d.w as u64) > (w as u64) || (d.top as u64) + (d.h as u64) > (h as u64) {
+        return fail;
+    }
+    if d.w == 0 || d.h == 0 || frame_count >= max_frames || frame_count >= meta.len() {
+        return fail;
+    }
+    let prep = gif_prepare_frame(src, d, info.color_table_entries as usize, global_pal, active_pal, lzw_scratch, indices, prefix, suffix, first_ch, stack);
+    if !prep.ok {
+        return fail;
+    }
+    if frame_count == 0 && !gif_fill_canvas_init(canvas, gce_transparent, prep.entries, active_pal) {
+        return fail;
+    }
+    if !gif_copy_same(saved, canvas) {
+        return fail;
+    }
+    if !gif_draw_frame(indices, d, (d.packed & 0x40) != 0, prep.entries, active_pal, gce_transparent, w, h, canvas) {
+        return fail;
+    }
+    if !gif_store_frame(all_rgba, frame_count, canvas) {
+        return fail;
+    }
+    meta[frame_count] = GifFrameMeta { delay_cs: gce_delay, disposal: gce_disposal, transparent_index: gce_transparent, left: d.left, top: d.top, w: d.w, h: d.h };
+    if gce_disposal == 2 {
+        if !gif_dispose_bg(canvas, w, h, d, gce_transparent, prep.entries, active_pal, global_pal, info) {
+            return fail;
+        }
+    } else if gce_disposal == 3 {
+        if !gif_copy_same(canvas, saved) {
+            return fail;
+        }
+    }
+    NextPos { pos: prep.pos, ok: true }
+}
+
+#[total]
+fn gif_run_loop(src: &[u8], start: usize, info: GifInfo, w: usize, h: usize, all_rgba: &mut [u8], canvas: &mut [u8], saved: &mut [u8], global_pal: &mut [u8], active_pal: &mut [u8], lzw_scratch: &mut [u8], indices: &mut [u8], prefix: &mut [u16], suffix: &mut [u8], first_ch: &mut [u8], stack: &mut [u8], meta: &mut [GifFrameMeta], max_frames: usize) -> GifRunOut {
+    let mut pos = start;
+    let mut frame_count: usize = 0;
+    let mut total_delay: i64 = 0;
+    let mut ok = true;
+    let mut done = false;
+    let mut gce_delay: i32 = 0; let mut gce_disposal: u8 = 0; let mut gce_transparent: i32 = -1;
+    let mut guard: usize = 0;
+    while pos < src.len() && !done && ok && guard <= src.len() {
+        let b = src[pos];
+        if b == 0x3B {
+            done = true;
+        } else if b == 0x21 {
+            let ex = gif_read_extension(src, pos);
+            if !ex.ok { ok = false; }
+            else {
+                pos = ex.pos;
+                if ex.is_gce { gce_delay = ex.delay; gce_disposal = ex.disposal; gce_transparent = ex.transparent; }
+            }
+        } else if b == 0x2C {
+            let d = gif_read_image_desc(src, pos);
+            if !d.ok { ok = false; }
+            else {
+                let r = gif_handle_image(src, d, info, gce_delay, gce_disposal, gce_transparent, w, h, all_rgba, canvas, saved, global_pal, active_pal, lzw_scratch, indices, prefix, suffix, first_ch, stack, meta, frame_count, max_frames);
+                if !r.ok { ok = false; }
+                else {
+                    pos = r.pos; frame_count += 1; total_delay += gce_delay as i64;
+                    gce_delay = 0; gce_disposal = 0; gce_transparent = -1;
+                }
+            }
+        } else {
+            pos += 1;
+        }
+        guard += 1;
+    }
+    GifRunOut { frames: frame_count, total_delay: total_delay, ok: ok && frame_count > 0 && guard <= src.len() }
+}
+
+/// Decode all GIF frames, compositing each onto the logical screen canvas and
+/// emitting RGBA frames sequentially into `all_rgba`. Disposal methods 0/1
+/// keep the canvas, 2 clears the frame rect (to transparent if the frame had a
+/// transparent index, else the global background color), and 3 restores the
+/// canvas snapshot saved before drawing the frame.
+#[total]
+pub fn decode_gif_frames(src: &[u8], all_rgba: &mut [u8], canvas: &mut [u8], saved: &mut [u8], global_pal: &mut [u8], active_pal: &mut [u8], lzw_scratch: &mut [u8], indices: &mut [u8], prefix: &mut [u16], suffix: &mut [u8], first_ch: &mut [u8], stack: &mut [u8], meta: &mut [GifFrameMeta], max_frames: usize) -> GifDecodeResult {
+    let info = get_gif_info(src);
+    let fail = GifDecodeResult { frames: 0, width: 0, height: 0, total_delay_cs: 0, ok: false };
+    if !info.valid || meta.len() == 0 || prefix.len() < 4096 || suffix.len() < 4096 || first_ch.len() < 4096 || stack.len() < 4096 {
+        return fail;
+    }
+    let w = info.width as usize;
+    let h = info.height as usize;
+    let cbytes = w * h * 4;
+    if cbytes == 0 || cbytes > all_rgba.len() || cbytes > canvas.len() || cbytes > saved.len() || indices.len() < w * h {
+        return fail;
+    }
+    let init = gif_init_canvas_palette(src, info, cbytes, canvas, global_pal, active_pal);
+    if !init.ok {
+        return fail;
+    }
+    let run = gif_run_loop(src, init.pos, info, w, h, all_rgba, canvas, saved, global_pal, active_pal, lzw_scratch, indices, prefix, suffix, first_ch, stack, meta, max_frames);
+    if !run.ok {
+        return fail;
+    }
+    GifDecodeResult { frames: run.frames, width: info.width, height: info.height, total_delay_cs: run.total_delay, ok: true }
+}
+
+#[total]
+fn gif_read_extension(src: &[u8], pos: usize) -> ExtResult {
+    let fail = ExtResult { pos: pos, is_gce: false, delay: 0, disposal: 0, transparent: -1, ok: false };
+    if pos + 1 >= src.len() {
+        return fail;
+    }
+    let label = src[pos + 1];
+    if label == 0xF9 {
+        let gs = gif_read_gce(src, pos + 2);
+        if !gs.ok {
+            return fail;
+        }
+        ExtResult { pos: gs.pos, is_gce: true, delay: gs.delay, disposal: gs.disposal, transparent: gs.transparent, ok: true }
+    } else {
+        let sk = gif_skip_subblocks(src, pos + 2);
+        if !sk.ok {
+            return fail;
+        }
+        ExtResult { pos: sk.pos, is_gce: false, delay: 0, disposal: 0, transparent: -1, ok: true }
+    }
+}
+
+/// Frames shorter than 2 centiseconds are raised to 2 cs (browser floor).
+#[total]
+pub fn gif_effective_delay_cs(raw_cs: i32) -> i64 {
+    let v = raw_cs as i64;
+    if v < 2 { 2 } else { v }
+}
+
+/// Total effective duration of a frame sequence in centiseconds.
+#[total]
+pub fn get_gif_duration_cs(meta: &[GifFrameMeta]) -> i64 {
+    let mut sum: i64 = 0;
+    let mut i: usize = 0;
+    while i < meta.len() {
+        sum += gif_effective_delay_cs(meta[i].delay_cs);
+        i += 1;
+    }
+    sum
+}
+
+/// Total effective duration of a frame sequence in whole seconds.
+#[total]
+pub fn get_gif_duration_in_seconds(meta: &[GifFrameMeta]) -> i64 {
+    get_gif_duration_cs(meta) / 100
+}
+
+/// Return the active frame index for `time_ms` under optional looping and
+/// Q16 playback-rate scaling (`65536` = 1.0x).
+#[total]
+pub fn playback_frame_at_time(meta: &[GifFrameMeta], time_ms: i64, loop_flag: bool, playback_rate_q16: i64) -> usize {
+    if meta.len() == 0 {
+        return 0;
+    }
+    let rate = if playback_rate_q16 > 0 { playback_rate_q16 } else { 65536 };
+    let mut t: i64 = 0;
+    if time_ms > 0 {
+        t = (time_ms * rate) / 65536;
+    }
+    let mut total: i64 = get_gif_duration_cs(meta) * 10;
+    if total <= 0 {
+        total = (meta.len() as i64) * 20;
+    }
+    if loop_flag {
+        t = t % total;
+    } else if t >= total {
+        t = total - 1;
+    }
+    let mut acc: i64 = 0;
+    let mut k: usize = 0;
+    while k < meta.len() {
+        let dur = gif_effective_delay_cs(meta[k].delay_cs) * 10;
+        if t < acc + dur {
+            return k;
+        }
+        acc += dur;
+        k += 1;
+    }
+    meta.len() - 1
+}

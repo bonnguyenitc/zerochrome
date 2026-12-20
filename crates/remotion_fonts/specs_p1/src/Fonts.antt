@@ -1,0 +1,221 @@
+-- Machine-checked specifications for remotion_fonts + remotion_layout.
+-- Covers: big-endian SFNT readers, cmap idRangeOffset wrap, glyph index
+-- bounds, Flexbox grow/shrink distribution conservation, justify-content
+-- spacing bounds, fitText monotonicity/clamp, atlas rectangle non-overlap,
+-- checked pixel-area products, and line-wrap non-negativity.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Nat use
+    add-mul, div-le_self, le_of_mul-le-mul_left, mod-lt, mul-add, mul-le-mul_left,
+    mul-le-mul_right, mul_comm, mul-div-le, one-mul
+from std.List use List, [], ◌∷◌
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- 1. SFNT big-endian readers & cmap arithmetic bounds
+-- ============================================================================
+
+abbrev pub be_u16_value : ℕ → ℕ → ℕ
+be_u16_value b0 b1 = b0 * 256 + b1
+
+pub be_u16_in_range :
+    (b0 b1 : ℕ) → b0 < 256 → b1 < 256 → be_u16_value b0 b1 < 65536
+be_u16_in_range b0 b1 h0 h1 = omega
+
+abbrev pub be_u32_value : ℕ → ℕ → ℕ → ℕ → ℕ
+be_u32_value b0 b1 b2 b3 = b0 * 16777216 + b1 * 65536 + b2 * 256 + b3
+
+pub be_u32_in_range :
+    (b0 b1 b2 b3 : ℕ) → b0 < 256 → b1 < 256 → b2 < 256 → b3 < 256 →
+    be_u32_value b0 b1 b2 b3 < 4294967296
+be_u32_in_range b0 b1 b2 b3 h0 h1 h2 h3 = omega
+
+pub zero_lt_65536 : zero < 65536
+zero_lt_65536 = omega
+
+pub cmap_id_delta_wrap_bound :
+    (raw delta : ℕ) → (raw + delta) % 65536 < 65536
+cmap_id_delta_wrap_bound raw delta = mod-lt (raw + delta) zero_lt_65536
+
+pub cmap_remaining_span_ok :
+    (endpt startpt cp : ℕ) → startpt ≤ cp → cp ≤ endpt → cp - startpt + startpt ≡ cp
+cmap_remaining_span_ok endpt startpt cp hs he = omega
+
+pub cmap_half_segments_le : (seg_x2 : ℕ) → seg_x2 / 2 ≤ seg_x2
+cmap_half_segments_le seg_x2 = div-le_self seg_x2 2
+
+-- ============================================================================
+-- 2. Glyph index invariants
+-- ============================================================================
+
+pub glyph_index_lt_succ : (gid num : ℕ) → gid < num → gid + 1 ≤ num
+glyph_index_lt_succ gid num h = omega
+
+pub glyph_loca_pair_increasing :
+    (start end gid : ℕ) → gid < 65536 → start ≤ end → end - start ≤ end
+glyph_loca_pair_increasing start end gid hg hse = omega
+
+pub glyph_contour_span_ok :
+    (start end np : ℕ) → start < end → end ≤ np → end - start ≤ np
+glyph_contour_span_ok start end np hse hen = omega
+
+-- ============================================================================
+-- 3. Flexbox grow / shrink distribution conservation
+-- ============================================================================
+
+-- Weighted two-item grow split: floor(free*w1/d) + floor(free*w2/d) <= free
+-- for d = w1 + w2 > 0 (no rect overlap / total main extent stays bounded).
+pub flex_grow_shares_sum_le :
+    (free w1 w2 : ℕ) → zero < w1 + w2 →
+    free * w1 / (w1 + w2) + free * w2 / (w1 + w2) ≤ free
+flex_grow_shares_sum_le free w1 w2 hpos =
+    let d : ℕ = w1 + w2 in
+    let s1 : ℕ = free * w1 / d in
+    let s2 : ℕ = free * w2 / d in
+    let h1 : d * s1 ≤ free * w1 = mul-div-le (free * w1) d in
+    let h2 : d * s2 ≤ free * w2 = mul-div-le (free * w2) d in
+    let hsum : d * (s1 + s2) ≤ free * (w1 + w2) =
+        omega (h1, h2, mul-add d s1 s2, mul-add free w1 w2) in
+    let hrew : d * (s1 + s2) ≤ d * free = omega (hsum, mul_comm free d) in
+    le_of_mul-le-mul_left hrew hpos
+
+pub flex_grow_share_le :
+    (free weight denom : ℕ) → zero < denom → weight ≤ denom →
+    free * weight / denom ≤ free
+flex_grow_share_le free weight denom hpos hwt =
+    let s : ℕ = free * weight / denom in
+    let h1 : denom * s ≤ free * weight = mul-div-le (free * weight) denom in
+    let h2 : free * weight ≤ free * denom = mul-le-mul_left free hwt in
+    let h3 : denom * s ≤ denom * free = omega (h1, h2, mul_comm free denom) in
+    le_of_mul-le-mul_left h3 hpos
+
+-- Clamp model: min-wins-over-max clamp never goes below min_size and never
+-- becomes negative.
+abbrev pub clamp_size_model : ℕ → ℕ → ℕ → ℕ
+clamp_size_model raw minsz maxsz = max minsz (min raw maxsz)
+
+pub flex_clamped_ge_min :
+    (raw minsz maxsz : ℕ) → minsz ≤ clamp_size_model raw minsz maxsz
+flex_clamped_ge_min raw minsz maxsz = omega
+
+pub flex_clamped_nonneg :
+    (raw minsz maxsz : ℕ) → zero ≤ clamp_size_model raw minsz maxsz
+flex_clamped_nonneg raw minsz maxsz = omega
+
+-- Inner content box after padding never exceeds the border box.
+pub layout_content_box_le :
+    (w pad_l pad_r : ℕ) → pad_l + pad_r ≤ w →
+    w - pad_l - pad_r ≤ w
+layout_content_box_le w pad_l pad_r h = omega
+
+-- ============================================================================
+-- 4. Justify-content spacing bounds
+-- ============================================================================
+
+-- space-between: consumed + extra*(count-1) <= main size (items stay inside).
+pub justify_between_extent_fits :
+    (main consumed count : ℕ) → consumed ≤ main → 2 ≤ count →
+    consumed + (main - consumed) / (count - 1) * (count - 1) ≤ main
+justify_between_extent_fits main consumed count hc hcnt =
+    let extra : ℕ = (main - consumed) / (count - 1) in
+    let h1 : (count - 1) * extra ≤ main - consumed =
+        mul-div-le (main - consumed) (count - 1) in
+    let h2 : extra * (count - 1) ≡ (count - 1) * extra = mul_comm extra (count - 1) in
+    omega (h1, h2)
+
+-- center: offset = slack/2, offset + consumed <= main.
+pub justify_center_extent_fits :
+    (main consumed : ℕ) → consumed ≤ main →
+    consumed + (main - consumed) / 2 ≤ main
+justify_center_extent_fits main consumed hc =
+    let h1 : (main - consumed) / 2 ≤ main - consumed =
+        div-le_self (main - consumed) 2 in
+    omega (h1)
+
+-- space-evenly: unit = slack/(count+1); offset + (count+1)*unit <= slack+offset.
+pub justify_evenly_unit_le :
+    (main consumed count : ℕ) → consumed ≤ main →
+    (main - consumed) / (count + 1) ≤ main - consumed
+justify_evenly_unit_le main consumed count hc =
+    div-le_self (main - consumed) (count + 1)
+
+-- ============================================================================
+-- 5. fitText monotonicity & fit-size bounds
+-- ============================================================================
+
+pub fit_width_monotone :
+    (fs1 fs2 per_em : ℕ) → fs1 ≤ fs2 → fs1 * per_em ≤ fs2 * per_em
+fit_width_monotone fs1 fs2 per_em h = mul-le-mul_right per_em h
+
+abbrev pub fit_clamp_model : ℕ → ℕ → ℕ
+fit_clamp_model est maxfs = min est maxfs
+
+pub fit_result_within_max : (est maxfs : ℕ) → fit_clamp_model est maxfs ≤ maxfs
+fit_result_within_max est maxfs = omega
+
+pub fit_result_nonneg : (est maxfs : ℕ) → zero ≤ fit_clamp_model est maxfs
+fit_result_nonneg est maxfs = omega
+
+abbrev pub adv_sum : List ℕ → ℕ
+adv_sum [] = zero
+adv_sum (x ∷ xs) = x + adv_sum xs
+
+pub advance_sum_nonneg : (xs : List ℕ) → zero ≤ adv_sum xs
+advance_sum_nonneg [] = omega
+advance_sum_nonneg (x ∷ xs) = omega (advance_sum_nonneg xs)
+
+pub advance_sum_cons_positive :
+    (x : ℕ) (xs : List ℕ) → zero < x → zero < adv_sum (x ∷ xs)
+advance_sum_cons_positive x xs hx = omega (advance_sum_nonneg xs)
+
+abbrev pub wrap_line_count : List ℕ → ℕ
+wrap_line_count [] = zero
+wrap_line_count (_ ∷ _) = suc zero
+
+pub wrap_line_count_nonneg : (xs : List ℕ) → zero ≤ wrap_line_count xs
+wrap_line_count_nonneg xs = omega
+
+pub wrap_line_count_nonempty :
+    (x : ℕ) (xs : List ℕ) → zero < wrap_line_count (x ∷ xs)
+wrap_line_count_nonempty x xs = omega
+
+-- ============================================================================
+-- 6. Glyph atlas rectangle non-overlap & checked area bounds
+-- ============================================================================
+
+-- Shelf packer: a rectangle placed at x2 >= shelf_x + w + pad cannot overlap.
+pub atlas_rects_disjoint :
+    (shelf_x w pad x2 : ℕ) → shelf_x + w + pad ≤ x2 → shelf_x + w ≤ x2
+atlas_rects_disjoint shelf_x w pad x2 h = omega
+
+pub atlas_rect_inside_atlas :
+    (x w atlas_w : ℕ) → x + w ≤ atlas_w → w ≤ atlas_w
+atlas_rect_inside_atlas x w atlas_w h = omega
+
+pub atlas_row_index_in_bounds :
+    (atlas_w x y h : ℕ) → x < atlas_w → y + 1 ≤ h → y * atlas_w + x < h * atlas_w
+atlas_row_index_in_bounds atlas_w x y h hx hy =
+    let h3 : (y + 1) * atlas_w ≤ h * atlas_w = mul-le-mul_right atlas_w hy in
+    let h4a : (y + 1) * atlas_w ≡ y * atlas_w + 1 * atlas_w = add-mul y 1 atlas_w in
+    let h4b : y * atlas_w + 1 * atlas_w ≡ y * atlas_w + atlas_w =
+        ap (λ t. y * atlas_w + t) (one-mul atlas_w) in
+    let h4 : (y + 1) * atlas_w ≡ y * atlas_w + atlas_w = h4a ∙ h4b in
+    omega (hx, h3, h4)
+
+-- Checked Q16.16 rounded area product: RGB32/RGBA frame bytes & w*h fit u64.
+pub checked_product_lt_2_64 :
+    (w h : ℕ) → w < 4294967296 → h < 4294967296 → w * h < 18446744073709551616
+checked_product_lt_2_64 w h hw hh =
+    let hw1 : w ≤ 4294967295 = omega in
+    let hh1 : h ≤ 4294967295 = omega in
+    let p1 : w * h ≤ 4294967295 * h = mul-le-mul_right h hw1 in
+    let p2 : 4294967295 * h ≤ 4294967295 * 4294967295 = mul-le-mul_left 4294967295 hh1 in
+    omega (p1, p2)
+
+pub checked_rgba_bytes_lt_2_66 :
+    (w h : ℕ) → w < 4294967296 → h < 4294967296 → w * h * 4 < 18446744073709551616 * 4
+checked_rgba_bytes_lt_2_66 w h hw hh =
+    let p : w * h < 18446744073709551616 = checked_product_lt_2_64 w h hw hh in
+    let hle : w * h ≤ 18446744073709551615 = omega p in
+    let q : w * h * 4 ≤ 18446744073709551615 * 4 = mul-le-mul_right 4 hle in
+    omega (q)

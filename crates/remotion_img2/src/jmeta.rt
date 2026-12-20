@@ -1,0 +1,62 @@
+//! JPEG decoder metadata slice layout (caller-allocated `&mut [i32]` scratch).
+
+/// Per-component record stride in `i32` entries.
+pub const M_STRIDE: usize = 24;
+
+pub const M_ID: usize = 0;
+pub const M_H: usize = 1;
+pub const M_V: usize = 2;
+pub const M_TQ: usize = 3;
+pub const M_DC: usize = 4;
+pub const M_AC: usize = 5;
+pub const M_CW: usize = 6;
+pub const M_CH: usize = 7;
+pub const M_GBX: usize = 8;
+pub const M_GBY: usize = 9;
+pub const M_POFF: usize = 10;
+pub const M_BOFF: usize = 11;
+pub const M_PRED: usize = 12;
+pub const M_BW: usize = 13;
+pub const M_BH: usize = 14;
+pub const M_RSV15: usize = 15;
+
+/// Global record starts after 4 component slots (96).
+pub const G_BASE: usize = 96;
+pub const G_W: usize = 96;
+pub const G_H: usize = 97;
+pub const G_NCOMP: usize = 98;
+pub const G_HMAX: usize = 99;
+pub const G_VMAX: usize = 100;
+pub const G_PROG: usize = 101;
+pub const G_ADOBE: usize = 102;
+pub const G_DRI: usize = 103;
+pub const G_SOFM: usize = 104;
+pub const G_SCANS: usize = 105;
+pub const G_NS: usize = 106;
+pub const G_SS: usize = 107;
+pub const G_SE: usize = 108;
+pub const G_AH: usize = 109;
+pub const G_AL: usize = 110;
+pub const G_EOBRUN: usize = 111;
+pub const G_SCAN0: usize = 112;
+pub const G_SCAN1: usize = 113;
+pub const G_SCAN2: usize = 114;
+pub const G_SCAN3: usize = 115;
+pub const G_ERR: usize = 116;
+pub const G_BLOCKS: usize = 117;
+pub const G_PLANE: usize = 118;
+pub const G_RSV119: usize = 119;
+pub const G_POS: usize = 120;
+pub const G_PENDING: usize = 121;
+pub const G_DONE: usize = 122;
+pub const G_GUARD: usize = 123;
+
+/// Minimum `meta` slice length required by the decoder.
+pub const META_MIN_LEN: usize = 160;
+/// Quant table slice length: 4 * 64 tables + 4 defined flags.
+pub const QT_LEN: usize = 260;
+/// Huffman table layout: 8 tables (4 DC, 4 AC), each 274 `i32`.
+pub const H_STRIDE: usize = 274;
+pub const H_COUNTS: usize = 1;
+pub const H_SYMS: usize = 17;
+pub const HUFF_LEN: usize = 8 * 274;

@@ -1,0 +1,595 @@
+//! Stage0 layout harness: exercises pure-Rattle Flexbox, Grid, layout-utils
+//! and glyph-atlas kernels and streams raw test id + i64 value arrays
+//! (`LYT1` magic) for Python to assert exact values.
+
+use crate::{STDOUT_FD, emit_i64_array, write_all};
+use remotion_fonts::{
+    atlas_cache_find, atlas_cache_insert, atlas_cache_key, atlas_new,
+    atlas_pack_rects, atlas_place,
+    WOFF1_MAGIC, woff1_parse_header, woff1_find_table, woff1_extract_table,
+};
+use remotion_layout::{
+    ALIGN_CENTER, ALIGN_START, ALIGN_STRETCH, FlexStyle, JUSTIFY_SPACE_BETWEEN,
+    NodeBox, count_lines, default_flex_style, fill_text_box, fit_text,
+    fit_text_on_n_lines, flex_layout, grid_layout, measure_advance_units,
+    measure_text, multiline_height, node_box_empty, utf8_codepoint_count,
+    wrap_word_lines,
+};
+use std::arena::{PageArena, byte_slice, byte_view, view_mut};
+
+const Q: i64 = 65536;
+
+fn alloc_i64<'a>(arena: &'a mut PageArena, n: usize) -> &'a mut [i64] {
+    let p = arena.alloc_typed::<i64>(n);
+    unsafe { view_mut::<i64>(p, n) }
+}
+
+fn alloc_u32<'a>(arena: &'a mut PageArena, n: usize) -> &'a mut [u32] {
+    let p = arena.alloc_typed::<u32>(n);
+    unsafe { view_mut::<u32>(p, n) }
+}
+
+fn alloc_u64<'a>(arena: &'a mut PageArena, n: usize) -> &'a mut [u64] {
+    let p = arena.alloc_typed::<u64>(n);
+    unsafe { view_mut::<u64>(p, n) }
+}
+
+fn alloc_styles<'a>(arena: &'a mut PageArena, n: usize) -> &'a mut [FlexStyle] {
+    let p = arena.alloc_typed::<FlexStyle>(n);
+    let s = unsafe { view_mut::<FlexStyle>(p, n) };
+    let mut i: usize = 0;
+    while i < n {
+        s[i] = default_flex_style();
+        i += 1;
+    }
+    s
+}
+
+fn alloc_nodes<'a>(arena: &'a mut PageArena, n: usize) -> &'a mut [NodeBox] {
+    let p = arena.alloc_typed::<NodeBox>(n);
+    let s = unsafe { view_mut::<NodeBox>(p, n) };
+    let mut i: usize = 0;
+    while i < n {
+        s[i] = node_box_empty();
+        i += 1;
+    }
+    s
+}
+
+fn set_node(
+    nodes: &mut [NodeBox], idx: usize, parent: i32, first_child: i32,
+    next_sibling: i32, style_idx: u32,
+) {
+    if idx < nodes.len() {
+        nodes[idx] = NodeBox {
+            parent,
+            first_child,
+            next_sibling,
+            style_idx,
+            intrinsic_w_q16: 0,
+            intrinsic_h_q16: 0,
+        };
+    }
+}
+
+fn chain_children(nodes: &mut [NodeBox], count: usize) {
+    if count < 1 || count >= nodes.len() {
+        return;
+    }
+    set_node(nodes, 0, -1, 1, -1, 0);
+    let mut i: usize = 1;
+    while i <= count {
+        let next: i32 = if i < count { (i + 1) as i32 } else { -1 };
+        set_node(nodes, i, 0, -1, next, i as u32);
+        i += 1;
+    }
+}
+
+fn test_flex_grow(arena: &mut PageArena) -> bool {
+    let styles = alloc_styles(arena, 3);
+    let nodes = alloc_nodes(arena, 3);
+    let ox = alloc_i64(arena, 4);
+    let oy = alloc_i64(arena, 4);
+    let ow = alloc_i64(arena, 4);
+    let oh = alloc_i64(arena, 4);
+    let out = alloc_i64(arena, 4);
+    chain_children(nodes, 2);
+    styles[0].align_items = ALIGN_START;
+    styles[1].flex_grow_q16 = Q;
+    styles[2].flex_grow_q16 = 2 * Q;
+    let ok = flex_layout(styles, nodes, 900 * Q, 300 * Q, ox, oy, ow, oh);
+    out[0] = ox[1];
+    out[1] = ow[1];
+    out[2] = ox[2];
+    out[3] = ow[2];
+    ok && emit_i64_array(1, out, 4)
+}
+
+fn test_space_between(arena: &mut PageArena) -> bool {
+    let styles = alloc_styles(arena, 4);
+    let nodes = alloc_nodes(arena, 4);
+    let ox = alloc_i64(arena, 5);
+    let oy = alloc_i64(arena, 5);
+    let ow = alloc_i64(arena, 5);
+    let oh = alloc_i64(arena, 5);
+    let out = alloc_i64(arena, 6);
+    chain_children(nodes, 3);
+    styles[0].align_items = ALIGN_START;
+    styles[0].justify = JUSTIFY_SPACE_BETWEEN;
+    styles[1].has_w = true;
+    styles[1].width_q16 = 100 * Q;
+    styles[2].has_w = true;
+    styles[2].width_q16 = 100 * Q;
+    styles[3].has_w = true;
+    styles[3].width_q16 = 100 * Q;
+    let ok = flex_layout(styles, nodes, 500 * Q, 100 * Q, ox, oy, ow, oh);
+    out[0] = ox[1];
+    out[1] = ox[2];
+    out[2] = ox[3];
+    out[3] = ow[1];
+    out[4] = ow[2];
+    out[5] = ow[3];
+    ok && emit_i64_array(2, out, 6)
+}
+
+fn test_flex_wrap(arena: &mut PageArena) -> bool {
+    let styles = alloc_styles(arena, 6);
+    let nodes = alloc_nodes(arena, 6);
+    let ox = alloc_i64(arena, 8);
+    let oy = alloc_i64(arena, 8);
+    let ow = alloc_i64(arena, 8);
+    let oh = alloc_i64(arena, 8);
+    let out = alloc_i64(arena, 24);
+    chain_children(nodes, 5);
+    styles[0].align_items = ALIGN_START;
+    styles[0].flex_wrap = 1;
+    styles[0].gap_q16 = 10 * Q;
+    let mut i: usize = 1;
+    while i <= 5 {
+        styles[i].has_w = true;
+        styles[i].width_q16 = 120 * Q;
+        styles[i].has_h = true;
+        styles[i].height_q16 = 100 * Q;
+        i += 1;
+    }
+    let ok = flex_layout(styles, nodes, 300 * Q, 600 * Q, ox, oy, ow, oh);
+    let mut k: usize = 0;
+    while k < 5 {
+        let ci = k + 1;
+        out[k * 4] = ox[ci];
+        out[k * 4 + 1] = oy[ci];
+        out[k * 4 + 2] = ow[ci];
+        out[k * 4 + 3] = oh[ci];
+        k += 1;
+    }
+    ok && emit_i64_array(3, out, 20)
+}
+
+fn test_flex_shrink(arena: &mut PageArena) -> bool {
+    let styles = alloc_styles(arena, 4);
+    let nodes = alloc_nodes(arena, 4);
+    let ox = alloc_i64(arena, 5);
+    let oy = alloc_i64(arena, 5);
+    let ow = alloc_i64(arena, 5);
+    let oh = alloc_i64(arena, 5);
+    let out = alloc_i64(arena, 6);
+    chain_children(nodes, 3);
+    styles[0].align_items = ALIGN_START;
+    let mut i: usize = 1;
+    while i <= 3 {
+        styles[i].has_basis = true;
+        styles[i].flex_basis_q16 = 100 * Q;
+        styles[i].flex_shrink_q16 = Q;
+        i += 1;
+    }
+    let ok = flex_layout(styles, nodes, 200 * Q, 100 * Q, ox, oy, ow, oh);
+    out[0] = ow[1];
+    out[1] = ow[2];
+    out[2] = ow[3];
+    out[3] = ox[1];
+    out[4] = ox[2];
+    out[5] = ox[3];
+    ok && emit_i64_array(4, out, 6)
+}
+
+fn test_flex_align(arena: &mut PageArena) -> bool {
+    let styles = alloc_styles(arena, 3);
+    let nodes = alloc_nodes(arena, 3);
+    let ox = alloc_i64(arena, 4);
+    let oy = alloc_i64(arena, 4);
+    let ow = alloc_i64(arena, 4);
+    let oh = alloc_i64(arena, 4);
+    let out = alloc_i64(arena, 4);
+    chain_children(nodes, 2);
+    styles[0].align_items = ALIGN_STRETCH;
+    styles[1].has_w = true;
+    styles[1].width_q16 = 50 * Q;
+    styles[1].align_self = ALIGN_CENTER;
+    nodes[1].intrinsic_h_q16 = 50 * Q;
+    styles[2].has_w = true;
+    styles[2].width_q16 = 50 * Q;
+    let ok = flex_layout(styles, nodes, 200 * Q, 200 * Q, ox, oy, ow, oh);
+    out[0] = oy[1];
+    out[1] = oh[1];
+    out[2] = oy[2];
+    out[3] = oh[2];
+    ok && emit_i64_array(5, out, 4)
+}
+
+fn test_minmax(arena: &mut PageArena) -> bool {
+    let styles = alloc_styles(arena, 3);
+    let nodes = alloc_nodes(arena, 3);
+    let ox = alloc_i64(arena, 4);
+    let oy = alloc_i64(arena, 4);
+    let ow = alloc_i64(arena, 4);
+    let oh = alloc_i64(arena, 4);
+    let out = alloc_i64(arena, 3);
+    chain_children(nodes, 2);
+    styles[0].align_items = ALIGN_START;
+    styles[1].has_basis = true;
+    styles[1].flex_basis_q16 = 0;
+    styles[1].flex_grow_q16 = Q;
+    styles[1].max_w = 300 * Q;
+    styles[2].has_w = true;
+    styles[2].width_q16 = 100 * Q;
+    let ok = flex_layout(styles, nodes, 1000 * Q, 100 * Q, ox, oy, ow, oh);
+    out[0] = ow[1];
+    out[1] = ox[2];
+    out[2] = ow[2];
+    ok && emit_i64_array(6, out, 3)
+}
+
+fn test_min_clamp(arena: &mut PageArena) -> bool {
+    let styles = alloc_styles(arena, 2);
+    let nodes = alloc_nodes(arena, 2);
+    let ox = alloc_i64(arena, 3);
+    let oy = alloc_i64(arena, 3);
+    let ow = alloc_i64(arena, 3);
+    let oh = alloc_i64(arena, 3);
+    let out = alloc_i64(arena, 2);
+    chain_children(nodes, 1);
+    styles[0].align_items = ALIGN_START;
+    styles[1].has_w = true;
+    styles[1].width_q16 = 50 * Q;
+    styles[1].min_w = 150 * Q;
+    let ok = flex_layout(styles, nodes, 500 * Q, 100 * Q, ox, oy, ow, oh);
+    out[0] = ow[1];
+    out[1] = ox[1];
+    ok && emit_i64_array(7, out, 2)
+}
+
+fn test_grid_basic(arena: &mut PageArena) -> bool {
+    let styles = alloc_styles(arena, 7);
+    let nodes = alloc_nodes(arena, 7);
+    let ox = alloc_i64(arena, 8);
+    let oy = alloc_i64(arena, 8);
+    let ow = alloc_i64(arena, 8);
+    let oh = alloc_i64(arena, 8);
+    let out = alloc_i64(arena, 24);
+    let col_tracks = alloc_i64(arena, 3);
+    let row_tracks = alloc_i64(arena, 2);
+    let col_sizes = alloc_i64(arena, 3);
+    let row_sizes = alloc_i64(arena, 2);
+    let spans = alloc_u32(arena, 8);
+    chain_children(nodes, 6);
+    col_tracks[0] = 100 * Q;
+    col_tracks[1] = -1;
+    col_tracks[2] = -2;
+    row_tracks[0] = 50 * Q;
+    row_tracks[1] = -1;
+    let ok = grid_layout(
+        styles, nodes, col_tracks, row_tracks, 0, 0, spans,
+        700 * Q, 250 * Q, col_sizes, row_sizes, ox, oy, ow, oh,
+    );
+    let mut k: usize = 0;
+    while k < 6 {
+        let ci = k + 1;
+        out[k * 4] = ox[ci];
+        out[k * 4 + 1] = oy[ci];
+        out[k * 4 + 2] = ow[ci];
+        out[k * 4 + 3] = oh[ci];
+        k += 1;
+    }
+    ok && emit_i64_array(8, out, 24)
+}
+
+fn test_grid_span(arena: &mut PageArena) -> bool {
+    let styles = alloc_styles(arena, 3);
+    let nodes = alloc_nodes(arena, 3);
+    let ox = alloc_i64(arena, 4);
+    let oy = alloc_i64(arena, 4);
+    let ow = alloc_i64(arena, 4);
+    let oh = alloc_i64(arena, 4);
+    let out = alloc_i64(arena, 8);
+    let col_tracks = alloc_i64(arena, 3);
+    let row_tracks = alloc_i64(arena, 2);
+    let col_sizes = alloc_i64(arena, 3);
+    let row_sizes = alloc_i64(arena, 2);
+    let spans = alloc_u32(arena, 4);
+    chain_children(nodes, 2);
+    col_tracks[0] = 100 * Q;
+    col_tracks[1] = 100 * Q;
+    col_tracks[2] = 100 * Q;
+    row_tracks[0] = 40 * Q;
+    row_tracks[1] = 40 * Q;
+    spans[1] = 2;
+    spans[2] = 2 << 16;
+    let ok = grid_layout(
+        styles, nodes, col_tracks, row_tracks, 0, 0, spans,
+        300 * Q, 120 * Q, col_sizes, row_sizes, ox, oy, ow, oh,
+    );
+    out[0] = ox[1];
+    out[1] = oy[1];
+    out[2] = ow[1];
+    out[3] = oh[1];
+    out[4] = ox[2];
+    out[5] = oy[2];
+    out[6] = ow[2];
+    out[7] = oh[2];
+    ok && emit_i64_array(9, out, 8)
+}
+
+fn test_measure_text(arena: &mut PageArena) -> bool {
+    let out = alloc_i64(arena, 4);
+    let advs = alloc_i64(arena, 4);
+    advs[0] = 0;
+    advs[1] = Q;
+    advs[2] = 32768;
+    advs[3] = 0;
+    let gids = alloc_u32(arena, 2);
+    gids[0] = 1;
+    gids[1] = 2;
+    let measured = measure_text(b"AB", advs, gids, 2 * Q, 32 * Q);
+    let ub = arena.alloc_bytes(5);
+    let ubytes = unsafe { byte_slice(ub) };
+    ubytes[0] = 195;
+    ubytes[1] = 169;
+    ubytes[2] = 228;
+    ubytes[3] = 184;
+    ubytes[4] = 173;
+    let uro = unsafe { byte_view(ub) };
+    let uview = uro.split_at(5).0;
+    out[0] = measured;
+    out[1] = utf8_codepoint_count(uview) as i64;
+    out[2] = count_lines(b"a\nb\nc") as i64;
+    out[3] = multiline_height(3, 20 * Q, Q) / Q;
+    emit_i64_array(10, out, 4)
+}
+
+fn test_fit_text(arena: &mut PageArena) -> bool {
+    let out = alloc_i64(arena, 4);
+    let advs = alloc_i64(arena, 4);
+    advs[0] = 500;
+    advs[1] = 501;
+    advs[2] = 500;
+    advs[3] = 501;
+    let gids = alloc_u32(arena, 4);
+    let mut i: usize = 0;
+    while i < 4 {
+        gids[i] = (i + 1) as u32;
+        i += 1;
+    }
+    let fit = fit_text(b"ABCD", gids, advs, 1000, 180 * Q, 100 * Q, 0);
+    let w_fit = measure_advance_units(advs, 4, 1000, fit, 0);
+    let w_next = measure_advance_units(advs, 4, 1000, fit + 1, 0);
+    let fit_cap = fit_text(b"ABCD", gids, advs, 1000, 333 * Q, 100 * Q, 0);
+    out[0] = fit;
+    out[1] = w_fit;
+    out[2] = w_next;
+    out[3] = fit_cap;
+    emit_i64_array(11, out, 4)
+}
+
+fn test_fit_lines(arena: &mut PageArena) -> bool {
+    let out = alloc_i64(arena, 3);
+    let words = alloc_i64(arena, 20);
+    let mut i: usize = 0;
+    while i < 20 {
+        words[i] = 2 * Q;
+        i += 1;
+    }
+    let res = fit_text_on_n_lines(words, 2, 100 * Q, 100 * Q);
+    let (lines_next, ok_next) = wrap_word_lines(words, res.font_size_q16 + 1, 100 * Q);
+    out[0] = res.font_size_q16;
+    out[1] = res.lines as i64;
+    out[2] = if ok_next { lines_next as i64 } else { 9999 };
+    emit_i64_array(12, out, 3)
+}
+
+fn test_fill_box(arena: &mut PageArena) -> bool {
+    let out = alloc_i64(arena, 4);
+    let words = alloc_i64(arena, 20);
+    let mut i: usize = 0;
+    while i < 20 {
+        words[i] = 2 * Q;
+        i += 1;
+    }
+    let r = fill_text_box(words, 100 * Q, 30 * Q, 12 * Q, Q, 10);
+    out[0] = r.count as i64;
+    out[1] = r.lines_used as i64;
+    out[2] = r.last_line_width_q16;
+    out[3] = if r.overflowed { 1 } else { 0 };
+    emit_i64_array(13, out, 4)
+}
+
+fn test_fill_box_fit(arena: &mut PageArena) -> bool {
+    let out = alloc_i64(arena, 4);
+    let words = alloc_i64(arena, 20);
+    let mut i: usize = 0;
+    while i < 20 {
+        words[i] = 2 * Q;
+        i += 1;
+    }
+    let r = fill_text_box(words, 100 * Q, 60 * Q, 10 * Q, Q, 4);
+    out[0] = r.count as i64;
+    out[1] = r.lines_used as i64;
+    out[2] = r.last_line_width_q16;
+    out[3] = if r.overflowed { 1 } else { 0 };
+    emit_i64_array(14, out, 4)
+}
+
+fn test_atlas(arena: &mut PageArena) -> bool {
+    let out = alloc_i64(arena, 11);
+    let rw = alloc_i64(arena, 3);
+    let rh = alloc_i64(arena, 3);
+    let x = alloc_i64(arena, 3);
+    let y = alloc_i64(arena, 3);
+    rw[0] = 40;
+    rw[1] = 30;
+    rw[2] = 50;
+    rh[0] = 20;
+    rh[1] = 30;
+    rh[2] = 10;
+    let pack_ok = atlas_pack_rects(rw, rh, 3, 100, 100, 0, x, y);
+    let keys = alloc_u64(arena, 4);
+    let xs = alloc_i64(arena, 4);
+    let ys = alloc_i64(arena, 4);
+    let k1 = atlas_cache_key(1, 65, 2);
+    let k2 = atlas_cache_key(1, 66, 2);
+    let cnt = atlas_cache_insert(keys, xs, ys, 0, k1, 7, 9);
+    let hit = atlas_cache_find(keys, cnt, k1);
+    let miss = atlas_cache_find(keys, cnt, k2);
+    let st = atlas_new(100, 100, 0);
+    let big = atlas_place(st, 150, 10);
+    out[0] = if pack_ok { 1 } else { 0 };
+    out[1] = x[0];
+    out[2] = y[0];
+    out[3] = x[1];
+    out[4] = y[1];
+    out[5] = x[2];
+    out[6] = y[2];
+    out[7] = hit;
+    out[8] = miss;
+    out[9] = cnt as i64;
+    out[10] = if big.ok { 1 } else { 0 };
+    emit_i64_array(15, out, 11)
+}
+
+fn put_be16(buf: &mut [u8], pos: usize, v: u32) {
+    if pos + 1 < buf.len() {
+        buf[pos] = ((v >> 8) & 255) as u8;
+        buf[pos + 1] = (v & 255) as u8;
+    }
+}
+
+fn put_be32(buf: &mut [u8], pos: usize, v: u32) {
+    if pos + 3 < buf.len() {
+        buf[pos] = ((v >> 24) & 255) as u8;
+        buf[pos + 1] = ((v >> 16) & 255) as u8;
+        buf[pos + 2] = ((v >> 8) & 255) as u8;
+        buf[pos + 3] = (v & 255) as u8;
+    }
+}
+
+fn build_synth_woff1(buf: &mut [u8]) {
+    put_be32(buf, 0, WOFF1_MAGIC);
+    put_be32(buf, 4, 65536);
+    put_be32(buf, 8, 160);
+    put_be16(buf, 12, 3);
+    put_be16(buf, 14, 0);
+    put_be32(buf, 16, 100);
+    put_be16(buf, 20, 1);
+    put_be16(buf, 22, 0);
+    put_be32(buf, 44, 1751474532);
+    put_be32(buf, 48, 104);
+    put_be32(buf, 52, 16);
+    put_be32(buf, 56, 16);
+    put_be32(buf, 64, 1668112752);
+    put_be32(buf, 68, 120);
+    put_be32(buf, 72, 19);
+    put_be32(buf, 76, 8);
+    put_be32(buf, 84, 1735162214);
+    put_be32(buf, 88, 140);
+    put_be32(buf, 92, 10);
+    put_be32(buf, 96, 8);
+    let mut i: usize = 0;
+    while i < 16 {
+        buf[104 + i] = i as u8;
+        i += 1;
+    }
+    buf[120] = 120;
+    buf[121] = 1;
+    buf[122] = 1;
+    buf[123] = 8;
+    buf[124] = 0;
+    buf[125] = 247;
+    buf[126] = 255;
+    i = 0;
+    while i < 8 {
+        buf[127 + i] = (65 + i) as u8;
+        i += 1;
+    }
+    buf[140] = 120;
+    buf[141] = 156;
+    buf[142] = 3;
+}
+
+fn sum_bytes(buf: &[u8], n: usize) -> i64 {
+    let mut s: i64 = 0;
+    let mut i: usize = 0;
+    while i < n && i < buf.len() {
+        s += buf[i] as i64;
+        i += 1;
+    }
+    s
+}
+
+fn test_woff1(arena: &mut PageArena) -> bool {
+    let out = alloc_i64(arena, 12);
+    let wb = arena.alloc_bytes(192);
+    let wbuf = unsafe { byte_slice(wb) };
+    let mut z: usize = 0;
+    while z < 192 {
+        wbuf[z] = 0;
+        z += 1;
+    }
+    build_synth_woff1(wbuf);
+    let wro = unsafe { byte_view(wb) };
+    let wv = wro.split_at(192).0;
+    let hdr = woff1_parse_header(wv);
+    let th = woff1_find_table(wv, 1751474532);
+    let tc = woff1_find_table(wv, 1668112752);
+    let tg = woff1_find_table(wv, 1735162214);
+    let ob = arena.alloc_bytes(64);
+    let obuf = unsafe { byte_slice(ob) };
+    let ok_h = woff1_extract_table(wv, th, obuf);
+    let sum_h = sum_bytes(obuf, 16);
+    let ok_c = woff1_extract_table(wv, tc, obuf);
+    let sum_c = sum_bytes(obuf, 8);
+    let ok_g = woff1_extract_table(wv, tg, obuf);
+    out[0] = if hdr.valid { 1 } else { 0 };
+    out[1] = hdr.num_tables as i64;
+    out[2] = if th.found { 1 } else { 0 };
+    out[3] = th.comp_len as i64;
+    out[4] = th.orig_len as i64;
+    out[5] = if ok_h { 1 } else { 0 };
+    out[6] = sum_h;
+    out[7] = if ok_c { 1 } else { 0 };
+    out[8] = sum_c;
+    out[9] = if ok_g { 1 } else { 0 };
+    emit_i64_array(16, out, 10)
+}
+
+pub fn run_layout_tests() -> bool {
+    let mut arena = PageArena::new();
+    let m: &[u8] = b"LYT1";
+    let mut ok = write_all(STDOUT_FD, m);
+    if ok { ok = test_flex_grow(&mut arena); }
+    if ok { ok = test_space_between(&mut arena); }
+    if ok { ok = test_flex_wrap(&mut arena); }
+    if ok { ok = test_flex_shrink(&mut arena); }
+    if ok { ok = test_flex_align(&mut arena); }
+    if ok { ok = test_minmax(&mut arena); }
+    if ok { ok = test_min_clamp(&mut arena); }
+    if ok { ok = test_grid_basic(&mut arena); }
+    if ok { ok = test_grid_span(&mut arena); }
+    if ok { ok = test_measure_text(&mut arena); }
+    if ok { ok = test_fit_text(&mut arena); }
+    if ok { ok = test_fit_lines(&mut arena); }
+    if ok { ok = test_fill_box(&mut arena); }
+    if ok { ok = test_fill_box_fit(&mut arena); }
+    if ok { ok = test_atlas(&mut arena); }
+    if ok { ok = test_woff1(&mut arena); }
+    arena.free();
+    ok
+}

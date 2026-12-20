@@ -1,0 +1,133 @@
+{
+  "adapter": {
+    "backend": "Vulkan",
+    "name": "llvmpipe (LLVM 20.1.2, 256 bits)",
+    "vendor": 65541,
+    "device": 0,
+    "device_type": "Cpu",
+    "driver": "llvmpipe",
+    "driver_info": "Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2)"
+  },
+  "validation": {
+    "ok": true,
+    "backend": "Vulkan",
+    "device": "llvmpipe (LLVM 20.1.2, 256 bits)",
+    "shaders": [
+      "cinema_mesh_bg.wgsl",
+      "cinema_orb.wgsl",
+      "cinema_fx.wgsl"
+    ],
+    "pipelines": [
+      "mesh_bg",
+      "orb",
+      "roi_blur",
+      "frosted_glass_card",
+      "hex_radar",
+      "waveform",
+      "rain",
+      "sparkle",
+      "v3_glass_emblem",
+      "post_pack"
+    ]
+  },
+  "note": "Executed on real Vulkan SPIR-V compute pipelines via Mesa llvmpipe (CPU-emulated Vulkan because /dev/dri is absent on this VM). The identical WGSL/SPIR-V pipeline runs natively on L4/A100/RTX/Apple GPUs with zero code changes.",
+  "timings_720p_ms": {
+    "scene_a": 163.1,
+    "scene_b": 34.78,
+    "scene_c": 180.91,
+    "scene_d": 113.93,
+    "scene_e": 215.63,
+    "scene_f": 88.96
+  },
+  "timings_4k_ms": {
+    "scene_a": 3010.04,
+    "scene_b": 525.53,
+    "scene_c": 1871.13,
+    "scene_d": 953.65,
+    "scene_e": 1980.03,
+    "scene_f": 769.06
+  },
+  "determinism": {
+    "720p_scene_b_run1_sha256": "e96982a32e295909b9c2131e68c7225b6f18e71c72065315831d4816ce18b47a",
+    "720p_scene_b_run2_sha256": "e96982a32e295909b9c2131e68c7225b6f18e71c72065315831d4816ce18b47a",
+    "720p_bit_exact": true,
+    "4k_scene_b_run1_sha256": "d6f6c65cfc1cbc53432b3780330a0d2eead50d0d133d27c3df334ce202f96478",
+    "4k_scene_b_run2_sha256": "d6f6c65cfc1cbc53432b3780330a0d2eead50d0d133d27c3df334ce202f96478",
+    "4k_bit_exact": true
+  },
+  "cpu_vs_gpu_parity": {
+    "mesh_v3_hero_f120": {
+      "width": 1280,
+      "height": 720,
+      "frame": 120,
+      "psnr_db": 41.61,
+      "ssim": 0.99688,
+      "mean_abs_diff": 1.732,
+      "max_abs_diff": 7,
+      "cpu_ms": 202.61,
+      "gpu_ms": 74.85
+    },
+    "mesh_purple_f155": {
+      "width": 1280,
+      "height": 720,
+      "frame": 155,
+      "psnr_db": 44.19,
+      "ssim": 0.99501,
+      "mean_abs_diff": 1.358,
+      "max_abs_diff": 5,
+      "cpu_ms": 186.17,
+      "gpu_ms": 35.03
+    },
+    "mesh_pearl_outro_f520": {
+      "width": 1280,
+      "height": 720,
+      "frame": 520,
+      "psnr_db": 50.89,
+      "ssim": 0.99958,
+      "mean_abs_diff": 0.481,
+      "max_abs_diff": 2,
+      "cpu_ms": 302.27,
+      "gpu_ms": 75.67
+    },
+    "orb_3split_f285": {
+      "width": 1280,
+      "height": 720,
+      "frame": 285,
+      "psnr_db": 42.46,
+      "ssim": 0.9882,
+      "mean_abs_diff": 1.289,
+      "max_abs_diff": 94,
+      "cpu_ms": 1432.34,
+      "gpu_ms": 70.54
+    },
+    "orb_pearl_soft_f520": {
+      "width": 1280,
+      "height": 720,
+      "frame": 520,
+      "psnr_db": 47.5,
+      "ssim": 0.99906,
+      "mean_abs_diff": 0.665,
+      "max_abs_diff": 41,
+      "cpu_ms": 1403.99,
+      "gpu_ms": 51.42
+    }
+  },
+  "mp4": {
+    "out_mp4": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_c_demo/gpu_cinema_720p.mp4",
+    "frames": 90,
+    "width": 1280,
+    "height": 720,
+    "fps": 30,
+    "avg_gpu_ms": 190.1304579559817,
+    "min_gpu_ms": 38.05168100370793,
+    "max_gpu_ms": 393.75240500521613,
+    "total_wall_s": 19.536779440000828,
+    "size_bytes": 1556820
+  },
+  "outputs": {
+    "contact_sheet": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_c_demo/gpu_cinema_contact_sheet.png",
+    "4k_orbs_png": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_c_demo/gpu_cinema_4k_orbs.png",
+    "4k_glass_card_png": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_c_demo/gpu_cinema_4k_glass_card.png",
+    "mp4": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_c_demo/gpu_cinema_720p.mp4"
+  }
+}

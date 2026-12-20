@@ -1,0 +1,106 @@
+{
+  "ok": true,
+  "iterations": 2,
+  "score_before": 60.0,
+  "grade_before": "D",
+  "score_after": 99.7,
+  "grade_after": "A+",
+  "score_delta": 39.7,
+  "improved": true,
+  "patches_applied_count": 8,
+  "applied_patches": [
+    {
+      "code": "WCAG_LOW_CONTRAST",
+      "line": 13,
+      "kind": "TEXT",
+      "summary": "Boosted TEXT RGB [225, 230, 242] -> [14, 18, 28] (WCAG AAA >= 7:1)"
+    },
+    {
+      "code": "WCAG_LOW_CONTRAST",
+      "line": 14,
+      "kind": "TEXT",
+      "summary": "Boosted TEXT RGB [44, 50, 68] -> [245, 248, 252] (WCAG AAA >= 7:1)"
+    },
+    {
+      "code": "LAYOUT_OUT_OF_BOUNDS",
+      "line": 13,
+      "kind": "TEXT",
+      "summary": "Clamped TEXT (210, 10->10) -> (477, 44->44) inside 5% safe zone"
+    },
+    {
+      "code": "LAYOUT_TEXT_OVERLAP",
+      "line": 16,
+      "kind": "TEXT",
+      "summary": "Separated overlapping text lines 15 & 16: shifted line 16 y (400, 400) -> (434, 434)"
+    },
+    {
+      "code": "LUMA_HIGHLIGHT_CLIPPING",
+      "line": 10,
+      "kind": "BG",
+      "summary": "Re-exposed clipped BG [254, 254, 255]..[248, 250, 255] -> studio slate [18,24,42]..[28,38,64]"
+    },
+    {
+      "code": "LUMA_HIGHLIGHT_CLIPPING",
+      "line": 11,
+      "kind": "GLOW",
+      "summary": "Attenuated blown-out GLOW alpha 255->88, RGB [255, 255, 255]->[110, 150, 215], r<=302"
+    },
+    {
+      "code": "TEMPORAL_MISSING_FADE_IN",
+      "line": 17,
+      "kind": "FADE",
+      "summary": "Inserted smooth broadcast opening fade-in: `FADE 0 4 8 10 18 255 0 1`"
+    },
+    {
+      "code": "WCAG_LOW_CONTRAST",
+      "line": 13,
+      "kind": "TEXT",
+      "summary": "Boosted TEXT RGB [14, 18, 28] -> [245, 248, 252] (WCAG AAA >= 7:1)"
+    }
+  ],
+  "before_summary": {
+    "critical_issues": 5,
+    "warnings": 1,
+    "info_advisories": 0,
+    "recommend_motion_blur": false,
+    "broadcast_ready": false
+  },
+  "after_summary": {
+    "critical_issues": 0,
+    "warnings": 1,
+    "info_advisories": 0,
+    "recommend_motion_blur": false,
+    "broadcast_ready": true
+  },
+  "before_pillars": {
+    "luminance": 62.0,
+    "contrast": 42.8,
+    "layout": 58.0,
+    "temporal": 88.0,
+    "audio": null
+  },
+  "after_pillars": {
+    "luminance": 98.9,
+    "contrast": 100.0,
+    "layout": 100.0,
+    "temporal": 100.0,
+    "audio": null
+  },
+  "visual_diff_midframe": {
+    "width": 1280,
+    "height": 720,
+    "resized_b_to_match": false,
+    "identical": false,
+    "psnr_db": 2.905,
+    "ssim": 0.38344,
+    "mae": 156.636,
+    "mse": 33307.47,
+    "max_channel_error": 248,
+    "changed_pixels_pct": 99.03,
+    "amplify_factor": 5.0,
+    "heatmap_path": null
+  },
+  "before_after_png": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_f_demo/self_heal_before_after.png",
+  "patched_rscene_path": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_f_demo/healed_after.rscene",
+  "patched_scene": "RSCENE 4\n# Deliberately Defective Broadcast Scene (Strike F Self-Healing Proof)\n# Defects:\n#  1. Blown-out overexposed BG + clipping GLOW flooding >45% of frame to pure white\n#  2. Clipped / off-margin title violating left & top 5% title-safe boundaries + low contrast on white\n#  3. Low-contrast dark-gray TEXT on dark slate RECT card (WCAG ~1.2:1 FAIL)\n#  4. Two overlapping TEXT lines colliding vertically inside the card\n#  5. Missing opening FADE (abrupt hard start on frame 0)\nCONFIG 1280 720 30 24\nBG 0 24 18 24 42 28 38 64\nGLOW 0 24 640 300 302 110 150 215 88\nRECT 0 24 220 210 220 210 840 310 22 22 26 42 245 0\nTEXT 0 24 477 44 44 5 245 248 252 0 \"REMOTION RATTLE LIVE STUDIO\"\nTEXT 0 24 640 270 270 4 245 248 252 0 \"LOW CONTRAST CARD SUBTITLE\"\nTEXT 0 24 640 390 390 4 235 242 255 0 \"OVERLAPPING CALLOUT ONE\"\nTEXT 0 24 640 434 434 4 125 211 252 0 \"OVERLAPPING CALLOUT TWO\"\nFADE 0 4 8 10 18 255 0 1\n"
+}

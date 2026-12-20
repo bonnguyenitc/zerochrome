@@ -1,0 +1,146 @@
+//! Linear, piecewise keyframe, and RGBA color channel interpolation in Q16.16 fixed-point.
+
+use crate::fixed::{SCALE, clamp_i64};
+
+#[derive(Copy, Clone)]
+pub enum ExtrapolateMode {
+    Clamp,
+    Extend,
+    Identity,
+}
+
+#[total]
+pub fn interpolate(
+    input: i64,
+    in_min: i64,
+    in_max: i64,
+    out_min: i64,
+    out_max: i64,
+    left: ExtrapolateMode,
+    right: ExtrapolateMode,
+) -> i64 {
+    if in_min == in_max {
+        return out_min;
+    }
+    if input < in_min {
+        match left {
+            ExtrapolateMode::Clamp => return out_min,
+            ExtrapolateMode::Identity => return input,
+            ExtrapolateMode::Extend => {}
+        }
+    }
+    if input > in_max {
+        match right {
+            ExtrapolateMode::Clamp => return out_max,
+            ExtrapolateMode::Identity => return input,
+            ExtrapolateMode::Extend => {}
+        }
+    }
+    let span_in = in_max - in_min;
+    let span_out = out_max - out_min;
+    out_min + ((input - in_min) * span_out) / span_in
+}
+
+#[total]
+pub fn interpolate_clamped(
+    input: i64,
+    in_min: i64,
+    in_max: i64,
+    out_min: i64,
+    out_max: i64,
+) -> i64 {
+    interpolate(
+        input,
+        in_min,
+        in_max,
+        out_min,
+        out_max,
+        ExtrapolateMode::Clamp,
+        ExtrapolateMode::Clamp,
+    )
+}
+
+#[total]
+fn extrapolate_single(input: i64, key: i64, val: i64, left: ExtrapolateMode, right: ExtrapolateMode) -> i64 {
+    if input < key {
+        match left {
+            ExtrapolateMode::Identity => input,
+            ExtrapolateMode::Clamp => val,
+            ExtrapolateMode::Extend => val,
+        }
+    } else if input > key {
+        match right {
+            ExtrapolateMode::Identity => input,
+            ExtrapolateMode::Clamp => val,
+            ExtrapolateMode::Extend => val,
+        }
+    } else {
+        val
+    }
+}
+
+#[total]
+pub fn interpolate_keyframes(
+    input: i64,
+    inputs: &[i64],
+    outputs: &[i64],
+    left: ExtrapolateMode,
+    right: ExtrapolateMode,
+) -> i64 {
+    let n = if inputs.len() < outputs.len() {
+        inputs.len()
+    } else {
+        outputs.len()
+    };
+    if n == 0 {
+        return 0;
+    }
+    if n == 1 {
+        return extrapolate_single(input, inputs[0], outputs[0], left, right);
+    }
+    if input <= inputs[0] {
+        return interpolate(input, inputs[0], inputs[1], outputs[0], outputs[1], left, right);
+    }
+    if input >= inputs[n - 1] {
+        return interpolate(input, inputs[n - 2], inputs[n - 1], outputs[n - 2], outputs[n - 1], left, right);
+    }
+    let mut i: usize = 0;
+    while i + 1 < n {
+        if input <= inputs[i + 1] {
+            return interpolate(input, inputs[i], inputs[i + 1], outputs[i], outputs[i + 1], left, right);
+        }
+        i += 1;
+    }
+    outputs[n - 1]
+}
+
+#[total]
+pub fn interpolate_channel(a: u8, b: u8, t_q16: i64) -> u8
+    ensures { result ≤ 255 }
+{
+    let t = clamp_i64(t_q16, 0, SCALE);
+    let a_i = a as i64;
+    let b_i = b as i64;
+    let val = (a_i * (SCALE - t) + b_i * t) / SCALE;
+    let clamped = clamp_i64(val, 0, 255);
+    clamped as u8
+}
+
+#[total]
+pub fn interpolate_rgba(
+    r1: u8,
+    g1: u8,
+    b1: u8,
+    a1: u8,
+    r2: u8,
+    g2: u8,
+    b2: u8,
+    a2: u8,
+    t_q16: i64,
+) -> (u8, u8, u8, u8) {
+    let r = interpolate_channel(r1, r2, t_q16);
+    let g = interpolate_channel(g1, g2, t_q16);
+    let b = interpolate_channel(b1, b2, t_q16);
+    let a = interpolate_channel(a1, a2, t_q16);
+    (r, g, b, a)
+}

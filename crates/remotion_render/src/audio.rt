@@ -1,0 +1,200 @@
+use remotion_animate::fixed::{SCALE, clamp_i64};
+use remotion_animate::trig::{TURN_Q16, sin_q16};
+use remotion_core::random::random_u32;
+
+#[derive(Copy, Clone)]
+pub enum AudioWaveform {
+    Sine,
+    Triangle,
+    Saw,
+    Noise,
+}
+
+#[derive(Copy, Clone)]
+pub struct AudioClip {
+    pub start_frame: u32,
+    pub duration_frames: u32,
+    pub freq_start_hz: u32,
+    pub freq_end_hz: u32,
+    pub amp: i32,
+    pub fade_in_frames: u32,
+    pub fade_out_frames: u32,
+    pub waveform: AudioWaveform,
+    pub pan_q16: i64,
+}
+
+#[total]
+pub fn synth_sample(sample_idx: u32, sample_rate: u32, freq_hz: u32, amp: i32) -> i16 {
+    if sample_rate == 0 || freq_hz == 0 || amp <= 0 {
+        return 0;
+    }
+    let clamped_amp: i64 = if amp > 32767 { 32767 } else { amp as i64 };
+    let sr = sample_rate as u64;
+    let phase = ((sample_idx as u64) * (freq_hz as u64)) % sr;
+    let sr_i = sample_rate as i64;
+    let p4 = (phase as i64) * 4;
+    let val: i64 = if p4 < sr_i {
+        (p4 * clamped_amp) / sr_i
+    } else if p4 < 3 * sr_i {
+        ((2 * sr_i - p4) * clamped_amp) / sr_i
+    } else {
+        ((p4 - 4 * sr_i) * clamped_amp) / sr_i
+    };
+    clamp_i16(val)
+}
+
+#[total]
+pub fn mix_clamp_i16(a: i16, b: i16) -> i16 {
+    let sum = (a as i32) + (b as i32);
+    if sum > 32767 {
+        32767
+    } else if sum < -32768 {
+        -32768
+    } else {
+        sum as i16
+    }
+}
+
+#[total]
+fn clamp_i16(val: i64) -> i16 {
+    if val > 32767 {
+        32767
+    } else if val < -32768 {
+        -32768
+    } else {
+        val as i16
+    }
+}
+
+#[total]
+fn eval_waveform(waveform: AudioWaveform, phase_q16: i64, noise_seed: u32) -> i64 {
+    let p = ((phase_q16 % TURN_Q16) + TURN_Q16) % TURN_Q16;
+    match waveform {
+        AudioWaveform::Sine => sin_q16(p),
+        AudioWaveform::Triangle => {
+            if p < 16384 {
+                p * 4
+            } else if p < 49152 {
+                131072 - p * 4
+            } else {
+                p * 4 - 262144
+            }
+        }
+        AudioWaveform::Saw => p * 2 - SCALE,
+        AudioWaveform::Noise => {
+            let r = (random_u32(noise_seed) & 0x1FFFF) as i64;
+            r - SCALE
+        }
+    }
+}
+
+#[total]
+fn clip_envelope_q16(clip: AudioClip, local_s: i64, total_s: i64, spf: i64) -> i64 {
+    let mut env = SCALE;
+    let fi_s = (clip.fade_in_frames as i64) * spf;
+    if fi_s > 0 && local_s < fi_s {
+        let fi = (local_s * SCALE) / fi_s;
+        if fi < env {
+            env = fi;
+        }
+    }
+    let fo_s = (clip.fade_out_frames as i64) * spf;
+    let rem = if total_s > local_s + 1 { total_s - 1 - local_s } else { 0 };
+    if fo_s > 0 && rem < fo_s {
+        let fo = (rem * SCALE) / fo_s;
+        if fo < env {
+            env = fo;
+        }
+    }
+    env
+}
+
+#[total]
+fn clip_phase_q16(clip: AudioClip, local_s: i64, total_s: i64, sr: i64) -> i64 {
+    if sr <= 0 {
+        return 0;
+    }
+    let f0 = clip.freq_start_hz as i64;
+    let df = (clip.freq_end_hz as i64) - f0;
+    let denom = total_s * 2;
+    let cyc_num = if denom > 0 && df != 0 {
+        let n2 = local_s * local_s;
+        let q = n2 / denom;
+        let r = n2 % denom;
+        f0 * local_s + df * q + (df * r) / denom
+    } else {
+        f0 * local_s
+    };
+    let rem_sr = ((cyc_num % sr) + sr) % sr;
+    (rem_sr * TURN_Q16) / sr
+}
+
+#[total]
+fn mix_clip_frame(
+    clip: AudioClip,
+    local_frame: u32,
+    count: usize,
+    spf: usize,
+    sample_rate: u32,
+    out_stereo: &mut [i16],
+) {
+    if clip.amp <= 0 || clip.duration_frames == 0 || sample_rate == 0 {
+        return;
+    }
+    let clamped_amp = if clip.amp > 32767 { 32767 } else { clip.amp as i64 };
+    let spf_i = spf as i64;
+    let total_s = (clip.duration_frames as i64) * spf_i;
+    let base_s = (local_frame as i64) * spf_i;
+    let sr_i = sample_rate as i64;
+    let pan = clamp_i64(clip.pan_q16, 0, SCALE);
+    let left_gain = SCALE - pan;
+    let seed_base = clip.start_frame.wrapping_mul(2654435761) ^ clip.freq_start_hz.wrapping_mul(31);
+    let mut s: usize = 0;
+    while s < count {
+        let idx = s * 2;
+        if idx + 1 < out_stereo.len() {
+            let local_s = base_s + (s as i64);
+            let phase = clip_phase_q16(clip, local_s, total_s, sr_i);
+            let env = clip_envelope_q16(clip, local_s, total_s, spf_i);
+            let wave = eval_waveform(clip.waveform, phase, seed_base.wrapping_add(local_s as u32));
+            let mono = ((wave * clamped_amp) / SCALE * env) / SCALE;
+            let l = clamp_i16((mono * left_gain) / SCALE);
+            let r = clamp_i16((mono * pan) / SCALE);
+            out_stereo[idx] = mix_clamp_i16(out_stereo[idx], l);
+            out_stereo[idx + 1] = mix_clamp_i16(out_stereo[idx + 1], r);
+        }
+        s += 1;
+    }
+}
+
+#[total]
+pub fn render_audio_frame(
+    frame: u32,
+    fps: u32,
+    sample_rate: u32,
+    clips: &[AudioClip],
+    out_stereo: &mut [i16],
+) -> usize {
+    let samples_per_frame = if fps == 0 { 0 } else { (sample_rate / fps) as usize };
+    let max_frames = out_stereo.len() / 2;
+    let count = if samples_per_frame < max_frames { samples_per_frame } else { max_frames };
+    let total_i16 = count * 2;
+    let mut z: usize = 0;
+    while z < total_i16 && z < out_stereo.len() {
+        out_stereo[z] = 0;
+        z += 1;
+    }
+    if count == 0 || sample_rate == 0 {
+        return total_i16;
+    }
+    let mut ci: usize = 0;
+    while ci < clips.len() {
+        let clip = clips[ci];
+        if frame >= clip.start_frame && (frame - clip.start_frame) < clip.duration_frames {
+            let local_frame = frame - clip.start_frame;
+            mix_clip_frame(clip, local_frame, count, samples_per_frame, sample_rate, out_stereo);
+        }
+        ci += 1;
+    }
+    total_i16
+}

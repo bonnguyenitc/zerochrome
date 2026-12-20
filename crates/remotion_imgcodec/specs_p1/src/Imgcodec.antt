@@ -1,0 +1,195 @@
+-- Formal specifications and machine-checked proofs for remotion_imgcodec.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.Nat use add-mul, div-le_of_le-mul, div-lt_iff_lt-mul, mod-lt, mul-add, mul-le-mul_left, mul-le-mul_right, mul_comm
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- 1. LZW dictionary slot and code-width bounds
+-- ============================================================================
+
+abbrev pub lzw_slot_bump : ℕ → ℕ
+lzw_slot_bump next = next + 1
+
+pub lzw_slot_stays_in_table : (next : ℕ) → next < 4096 → lzw_slot_bump next ≤ 4096
+lzw_slot_stays_in_table next h = omega
+
+pub lzw_slot_index_bounded : (slot next : ℕ) → slot ≡ next → next < 4096 → slot < 4096
+lzw_slot_index_bounded slot next h hn = omega
+
+abbrev pub lzw_width_bump : ℕ → ℕ
+lzw_width_bump w = w + 1
+
+pub lzw_width_stays_within_12 : (w : ℕ) → w < 12 → lzw_width_bump w ≤ 12
+lzw_width_stays_within_12 w hw = omega
+
+-- ============================================================================
+-- 2. LZW prefix-chain termination bound
+-- ============================================================================
+
+abbrev pub chain_parent : ℕ → ℕ
+chain_parent c = c / 2
+
+abbrev pub chain_steps : ℕ → ℕ → ℕ
+chain_steps zero c = 0
+chain_steps (suc f) c = suc (chain_steps f (chain_parent c))
+
+pub chain_steps_le_fuel : (fuel c : ℕ) → chain_steps fuel c ≤ fuel
+chain_steps_le_fuel zero c = omega
+chain_steps_le_fuel (suc f) c = omega (chain_steps_le_fuel f (chain_parent c))
+
+pub chain_bound_4096 : (c : ℕ) → c ≤ 4095 → chain_steps 4096 c ≤ 4096
+chain_bound_4096 c h = chain_steps_le_fuel 4096 c
+
+pub chain_parent_lt_code : (c : ℕ) → c ≤ 4095 → 1 < c → chain_parent c < c
+chain_parent_lt_code c hc h1 = omega
+
+-- ============================================================================
+-- 3. DEFLATE match copy bounds
+-- ============================================================================
+
+abbrev pub match_src_index : ℕ → ℕ → ℕ → ℕ
+match_src_index wpos dist k = (wpos + k) - dist
+
+pub match_src_before_write : (wpos dist k : ℕ) → 0 < dist → dist ≤ wpos → match_src_index wpos dist k < wpos + k
+match_src_before_write wpos dist k hd hle = omega
+
+pub match_write_in_bounds : (wpos len outcap k : ℕ) → wpos + len ≤ outcap → k < len → wpos + k < outcap
+match_write_in_bounds wpos len outcap k hcap hk = omega
+
+pub match_src_in_output : (wpos dist len outcap k : ℕ) → 0 < dist → dist ≤ wpos → k < len → wpos + len ≤ outcap → match_src_index wpos dist k < outcap
+match_src_in_output wpos dist len outcap k hd hle hk hcap = omega
+
+pub match_write_step_bounded : (wpos len outcap k : ℕ) → wpos + len ≤ outcap → k ≤ len → wpos + k ≤ outcap
+match_write_step_bounded wpos len outcap k hcap hk = omega
+
+-- ============================================================================
+-- 4. Huffman canonical lookup index bound
+-- ============================================================================
+
+abbrev pub huff_symbol_slot : ℕ → ℕ → ℕ → ℕ
+huff_symbol_slot index code first = index + (code - first)
+
+pub huff_slot_lt_count : (index code first count : ℕ) → first ≤ code → code < first + count → huff_symbol_slot index code first < index + count
+huff_slot_lt_count index code first count h1 h2 = omega
+
+-- ============================================================================
+-- 5. CRC-32 nibble step and Adler-32 chunk non-overflow
+-- ============================================================================
+
+pub crc_hi_shift_bounded : (crc : ℕ) → crc < 4294967296 → crc / 16 < 268435456
+crc_hi_shift_bounded crc hc = omega
+
+pub crc_step_below_doubled : (crc lo : ℕ) → crc < 4294967296 → lo < 4294967296 → crc / 16 + lo < 8589934592
+crc_step_below_doubled crc lo hc hl = omega
+
+pub adler_chunk_no_overflow : (a : ℕ) → a ≤ 65520 → a + 5552 * 255 + (5552 * 5553 * 255) / 2 < 4294967296
+adler_chunk_no_overflow a ha = omega
+
+-- ============================================================================
+-- 6. PNG row stride and filter bpp arithmetic
+-- ============================================================================
+
+abbrev pub png_row_bits : ℕ → ℕ → ℕ → ℕ
+png_row_bits w channels depth = w * channels * depth
+
+abbrev pub png_row_bytes : ℕ → ℕ → ℕ
+png_row_bytes w bpp = (w * bpp + 7) / 8
+
+pub png_row_bytes_under_cap :
+    (w bpp : ℕ) → w ≤ 16777216 → bpp ≤ 64 → png_row_bytes w bpp ≤ 134217729
+png_row_bytes_under_cap w bpp hw hb =
+    let p1 : w * bpp ≤ 16777216 * bpp = mul-le-mul_right bpp hw in
+    let p2 : 16777216 * bpp ≤ 16777216 * 64 = mul-le-mul_left 16777216 hb in
+    let p3 : w * bpp ≤ 1073741824 = omega (p1, p2) in
+    let p4 : w * bpp + 7 ≤ 134217729 * 8 = omega p3 in
+    div-le_of_le-mul 8 p4
+
+abbrev pub png_filter_bpp : ℕ → ℕ → ℕ
+png_filter_bpp channels depth = max 1 ((channels * depth + 7) / 8)
+
+pub png_filter_bpp_positive : (channels depth : ℕ) → 1 ≤ png_filter_bpp channels depth
+png_filter_bpp_positive channels depth = omega
+
+pub png_filter_bpp_upper :
+    (channels depth : ℕ) → channels ≤ 4 → depth ≤ 16 → png_filter_bpp channels depth ≤ 9
+png_filter_bpp_upper channels depth hc hd =
+    let p1 : channels * depth ≤ 4 * depth = mul-le-mul_right depth hc in
+    let p2 : 4 * depth ≤ 4 * 16 = mul-le-mul_left 4 hd in
+    omega (p1, p2)
+
+-- ============================================================================
+-- 7. Paeth filter candidate bounds
+-- ============================================================================
+
+abbrev pub paeth_pick : ℕ → ℕ → ℕ → ℕ → ℕ
+paeth_pick a b c sel = cond (eqb sel 0) a (cond (eqb sel 1) b c)
+
+pub paeth_pick_zero : (a b c : ℕ) → paeth_pick a b c 0 ≡ a
+paeth_pick_zero a b c = grind
+
+pub paeth_pick_one : (a b c : ℕ) → paeth_pick a b c 1 ≡ b
+paeth_pick_one a b c = grind
+
+pub paeth_pick_le_max : (a b c sel : ℕ) → paeth_pick a b c sel ≤ max a (max b c)
+paeth_pick_le_max a b c sel = grind
+
+pub paeth_pick_ge_min : (a b c sel : ℕ) → min a (min b c) ≤ paeth_pick a b c sel
+paeth_pick_ge_min a b c sel = grind
+
+-- ============================================================================
+-- 8. GIF delays, pixel offsets, LZW bit window, capacity guards
+-- ============================================================================
+
+abbrev pub gif_effective_delay : ℕ → ℕ
+gif_effective_delay cs = max cs 2
+
+pub gif_delay_at_least_two : (cs : ℕ) → 2 ≤ gif_effective_delay cs
+gif_delay_at_least_two cs = omega
+
+pub gif_delay_ge_raw : (cs : ℕ) → cs ≤ gif_effective_delay cs
+gif_delay_ge_raw cs = omega
+
+abbrev pub gif_total_delay : List ℕ → ℕ
+gif_total_delay [] = 0
+gif_total_delay (x ∷ rest) = gif_effective_delay x + gif_total_delay rest
+
+pub gif_total_delay_nonneg : (xs : List ℕ) → 0 ≤ gif_total_delay xs
+gif_total_delay_nonneg xs = omega
+
+pub gif_total_delay_head_le : (x : ℕ) (rest : List ℕ) → gif_effective_delay x ≤ gif_total_delay (x ∷ rest)
+gif_total_delay_head_le x rest = omega
+
+abbrev pub rgba_px_offset : ℕ → ℕ → ℕ → ℕ
+rgba_px_offset w x y = (y * w + x) * 4
+
+pub rgba_px_offset_in_bounds : (w h x y : ℕ) → x < w → y < h → rgba_px_offset w x y + 3 < w * h * 4
+rgba_px_offset_in_bounds w h x y hx hy =
+    let hy1 : y + 1 ≤ h = omega in
+    let step1 : (y + 1) * w ≤ h * w = mul-le-mul_right w hy1 in
+    let step2 : (y + 1) * w ≡ y * w + w = add-mul y 1 w ∙ omega in
+    let step3 : h * w ≡ w * h = mul_comm h w in
+    omega (step1, step2, step3)
+
+pub lzw_bit_within_window : (bitpos width i dlen : ℕ) → i < width → bitpos + width ≤ dlen * 8 → bitpos + i < dlen * 8
+lzw_bit_within_window bitpos width i dlen hi hw = omega
+
+pub lzw_byte_index_in_bounds : (bp dlen : ℕ) → bp < dlen * 8 → bp / 8 < dlen
+lzw_byte_index_in_bounds bp dlen h =
+    let hn : 0 < 8 = omega in
+    (div-lt_iff_lt-mul {k = 8} {x = bp} {y = dlen} hn).1 h
+
+pub pixel_counter_monotone : (written chunk len : ℕ) → written + chunk ≤ len → (written ≤ written + chunk) × (written + chunk ≤ len)
+pixel_counter_monotone written chunk len h = (omega, h)
+
+pub encode_guard_advances : (wpos len length : ℕ) → 0 < length → wpos + length ≤ len → wpos < len
+encode_guard_advances wpos len length hl hcap = omega
+
+pub gif_frame_slot_in_bounds : (slot cbytes cap : ℕ) → (slot + 1) * cbytes ≤ cap → slot * cbytes + cbytes ≤ cap
+gif_frame_slot_in_bounds slot cbytes cap hcap =
+    let eq : (slot + 1) * cbytes ≡ slot * cbytes + cbytes = add-mul slot 1 cbytes ∙ omega in
+    omega (eq, hcap)

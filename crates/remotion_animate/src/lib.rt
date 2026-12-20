@@ -1,0 +1,18 @@
+#![targets("x86_64-linux")]
+
+//! Deterministic Q16.16 fixed-point animation, interpolation, easing, and spring physics for Remotion in Rattle.
+
+pub mod fixed;
+pub mod interpolate;
+pub mod easing;
+pub mod spring;
+pub mod trig;
+
+pub use fixed::{SCALE, from_int, to_int, mul_q16, div_q16, clamp_i64, clamp_u32, lerp_q16};
+pub use interpolate::{
+    ExtrapolateMode, interpolate, interpolate_clamped, interpolate_keyframes, interpolate_channel,
+    interpolate_rgba,
+};
+pub use easing::{Easing, ease, cubic_bezier};
+pub use spring::{SpringConfig, spring, measure_spring};
+pub use trig::{TURN_Q16, sin_q16, cos_q16, Transform2D};

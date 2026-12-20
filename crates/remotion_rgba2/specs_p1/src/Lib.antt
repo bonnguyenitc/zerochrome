@@ -1,0 +1,3 @@
+-- Formally verified specifications and machine-checked proofs for remotion_rgba2.
+
+pub mod Rgba2

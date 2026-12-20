@@ -1,0 +1,251 @@
+//! Pure-Rattle analytic AA polygon filler (non-zero winding).
+//!
+//! Each pixel row is sampled at 16 subpixel scanlines (`1/16 px` vertical
+//! resolution). Every sub-scanline computes exact Q16.16 horizontal edge
+//! crossings, sorts them, and accumulates fractional horizontal span coverage
+//! for each pixel with the non-zero winding rule. Opposite-winding inner
+//! contours (glyph counters such as `O` / `0` / `B`) therefore stay unfilled.
+
+pub const AA_SUBSCANLINES: i64 = 16;
+pub const AA_ROW_FULL: i64 = 1048576;
+
+#[total]
+fn clamp_coord(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+#[total]
+fn edge_cross(
+    x0: i64, y0: i64, x1: i64, y1: i64, sy: i64,
+    cross_x: &mut [i64], cross_dir: &mut [u8], count: u32,
+) -> u32 {
+    if y0 == y1 {
+        return count;
+    }
+    let up = y0 <= sy && sy < y1;
+    let down = y1 <= sy && sy < y0;
+    if !up && !down {
+        return count;
+    }
+    let idx = count as usize;
+    if idx >= cross_x.len() || idx >= cross_dir.len() {
+        return count;
+    }
+    let dy = y1 - y0;
+    let x = x0 + ((sy - y0) * (x1 - x0)) / dy;
+    cross_x[idx] = x;
+    cross_dir[idx] = if up { 1 } else { 0 };
+    count + 1
+}
+
+/// Collects all polygon edge crossings at sub-scanline `sy`.
+#[total]
+fn gather_crossings(
+    poly_x: &[i64], poly_y: &[i64], poly_starts: &[u32],
+    contour_count: u32, poly_count: u32, sy: i64,
+    cross_x: &mut [i64], cross_dir: &mut [u8],
+) -> u32 {
+    let mut count: u32 = 0;
+    let mut c: u32 = 0;
+    while c < contour_count {
+        if (c as usize) >= poly_starts.len() {
+            return count;
+        }
+        let ps = poly_starts[c as usize];
+        let pe = if c + 1 < contour_count && ((c + 1) as usize) < poly_starts.len() {
+            poly_starts[(c + 1) as usize]
+        } else {
+            poly_count
+        };
+        if ps < pe && pe <= poly_count {
+            let start = ps as usize;
+            let end = pe as usize;
+            if end <= poly_x.len() && end <= poly_y.len() {
+                let mut j = start;
+                while j < end {
+                    let k = if j + 1 < end { j + 1 } else { start };
+                    count = edge_cross(
+                        poly_x[j], poly_y[j], poly_x[k], poly_y[k], sy,
+                        cross_x, cross_dir, count,
+                    );
+                    j += 1;
+                }
+            }
+        }
+        c += 1;
+    }
+    count
+}
+
+#[total]
+fn sort_crossings(cross_x: &mut [i64], cross_dir: &mut [u8], n: u32) {
+    if n <= 1 || (n as usize) > cross_x.len() || (n as usize) > cross_dir.len() {
+        return;
+    }
+    let mut i: usize = 1;
+    while i < n as usize {
+        let key_x = cross_x[i];
+        let key_d = cross_dir[i];
+        let mut j = i;
+        while j > 0 && cross_x[j - 1] > key_x {
+            cross_x[j] = cross_x[j - 1];
+            cross_dir[j] = cross_dir[j - 1];
+            j -= 1;
+        }
+        cross_x[j] = key_x;
+        cross_dir[j] = key_d;
+        i += 1;
+    }
+}
+
+/// Adds horizontal span coverage `[xa, xb]` (Q16.16 pixel units) to `acc`.
+#[total]
+fn add_span(acc: &mut [i64], width: usize, xa_in: i64, xb_in: i64) {
+    if width == 0 || acc.len() < width {
+        return;
+    }
+    let max_x = (width as i64) << 16;
+    let xa = clamp_coord(xa_in, 0, max_x);
+    let xb = clamp_coord(xb_in, 0, max_x);
+    if xb <= xa {
+        return;
+    }
+    let first = (xa >> 16) as usize;
+    let mut last = ((xb - 1) >> 16) as usize;
+    if last >= width {
+        last = width - 1;
+    }
+    if first >= width {
+        return;
+    }
+    if first == last {
+        acc[first] += xb - xa;
+        return;
+    }
+    acc[first] += (((first as i64) + 1) << 16) - xa;
+    let mut p = first + 1;
+    while p < last {
+        acc[p] += 65536;
+        p += 1;
+    }
+    acc[last] += xb - ((last as i64) << 16);
+}
+
+#[total]
+fn sweep_crossings(
+    cross_x: &mut [i64], cross_dir: &mut [u8], n: u32, acc: &mut [i64], width: usize,
+) {
+    if n == 0 || (n as usize) > cross_x.len() || (n as usize) > cross_dir.len() {
+        return;
+    }
+    sort_crossings(cross_x, cross_dir, n);
+    let mut winding: i32 = 0;
+    let mut k: usize = 0;
+    while k < n as usize {
+        if cross_dir[k] == 1 {
+            winding += 1;
+        } else {
+            winding -= 1;
+        }
+        if k + 1 < n as usize && winding != 0 {
+            let xa = cross_x[k];
+            let xb = cross_x[k + 1];
+            if xb > xa {
+                add_span(acc, width, xa, xb);
+            }
+        }
+        k += 1;
+    }
+}
+
+#[total]
+fn zero_row(acc: &mut [i64], width: usize) {
+    let mut x: usize = 0;
+    while x < width && x < acc.len() {
+        acc[x] = 0;
+        x += 1;
+    }
+}
+
+#[total]
+fn resolve_row(
+    out: &mut [u8], acc: &[i64], y: u32, w: usize,
+) {
+    if w == 0 || y > 1048575 {
+        return;
+    }
+    let row_base = (y as usize) * w;
+    let mut x: usize = 0;
+    while x < w && x < acc.len() && row_base + x < out.len() {
+        let c = acc[x];
+        let a: i64 = if c <= 0 { 0 } else { (c * 255) / AA_ROW_FULL };
+        out[row_base + x] = if a >= 255 { 255 } else if a <= 0 { 0 } else { a as u8 };
+        x += 1;
+    }
+}
+
+/// Rasterizes polygon contours (`poly_x`, `poly_y` in canvas pixel Q16.16,
+/// contour boundaries in `poly_starts[0..contour_count]`) into an 8-bit alpha
+/// canvas `out` of `width * height` bytes using the non-zero winding rule.
+#[total]
+pub fn aa_fill_alpha(
+    out: &mut [u8], width: u32, height: u32,
+    poly_x: &[i64], poly_y: &[i64],
+    poly_starts: &[u32], poly_count: u32, contour_count: u32,
+    cross_x: &mut [i64], cross_dir: &mut [u8], row_acc: &mut [i64],
+) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    if w > 1048576 || h > 1048576 {
+        return false;
+    }
+    if out.len() < w * h || row_acc.len() < w || cross_x.len() == 0 || cross_dir.len() == 0 {
+        return false;
+    }
+    let mut y: u32 = 0;
+    while y < height {
+        zero_row(row_acc, w);
+        let mut s: u32 = 0;
+        while s < AA_SUBSCANLINES as u32 {
+            let sy = ((y as i64) << 16) + (s as i64) * 4096 + 2048;
+            let n = gather_crossings(
+                poly_x, poly_y, poly_starts, contour_count, poly_count, sy,
+                cross_x, cross_dir,
+            );
+            sweep_crossings(cross_x, cross_dir, n, row_acc, w);
+            s += 1;
+        }
+        resolve_row(out, row_acc, y, w);
+        y += 1;
+    }
+    true
+}
+
+/// Expands an 8-bit alpha canvas into straight RGBA with a solid fill color.
+#[total]
+pub fn alpha_to_rgba(out_rgba: &mut [u8], alpha: &[u8], r: u8, g: u8, b: u8) -> bool {
+    if alpha.len() > 1073741823 || out_rgba.len() < alpha.len() * 4 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < alpha.len() {
+        let a = alpha[i];
+        out_rgba[i * 4] = r;
+        out_rgba[i * 4 + 1] = g;
+        out_rgba[i * 4 + 2] = b;
+        out_rgba[i * 4 + 3] = a;
+        i += 1;
+    }
+    true
+}
+
+

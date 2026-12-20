@@ -1,0 +1,174 @@
+-- Formal specifications and machine-checked proofs for remotion_paths2.
+-- Covers integer sqrt bounds, bounded emission counts, Q16 interpolation,
+-- monotone arc-length LUTs, winding accumulation, and Bezier convex hulls.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use leb, ltb
+from native.Nat use
+    add-mul, add-sub_cancel, div-le_of_le-mul, div-lt_self,
+    le-add_right, le-div_iff_mul-le, le_of_mul-le-mul_left, le_refl, le_trans,
+    le-min, min-le_left, min-le_right, mul-add, mul_assoc, mul-div_cancel,
+    mul-le-mul, mul-le-mul_left, mul-le-mul_right, mul_comm, mul-zero, one-mul,
+    two-mul, three-mul, zero-add, zero-div
+from std.Bool use Bool, cond
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub isqrt_ok : ℕ → ℕ → Type 0
+isqrt_ok n r = (r * r ≤ n) × (n < (r + 1) * (r + 1))
+
+abbrev pub isqrt_step : ℕ → ℕ → ℕ
+isqrt_step n r = (r + n / r) / 2
+
+pub isqrt_ok_lower : (n r : ℕ) → isqrt_ok n r → r * r ≤ n
+isqrt_ok_lower n r h = h.0
+
+pub isqrt_ok_upper : (n r : ℕ) → isqrt_ok n r → n < (r + 1) * (r + 1)
+isqrt_ok_upper n r h = h.1
+
+pub isqrt_step_ge :
+    (n r : ℕ) → zero < r → r * r ≤ n → r ≤ isqrt_step n r
+isqrt_step_ge n r hr hsq =
+    let hdiv : r ≤ n / r = (le-div_iff_mul-le {k = r} {x = r} {y = n} hr).1 hsq in
+    let hsum : r + r ≤ r + n / r = omega hdiv in
+    let hmul : r * 2 ≤ r + n / r = omega (hsum, two-mul r, mul_comm r 2) in
+    let hstep : r ≤ (r + n / r) / 2 =
+        (le-div_iff_mul-le {k = 2} {x = r} {y = r + n / r} omega).1 hmul in
+    hstep
+
+pub isqrt_step_le :
+    (n r : ℕ) → zero < r → n ≤ r * r → isqrt_step n r ≤ r
+isqrt_step_le n r hr hsq =
+    let hdiv : n / r ≤ r = div-le_of_le-mul r (omega hsq) in
+    let hsum : r + n / r ≤ r + r = omega hdiv in
+    let hmul : r + n / r ≤ 2 * r = omega (hsum, two-mul r, mul_comm r 2) in
+    let hstep : (r + n / r) / 2 ≤ r = div-le_of_le-mul 2 hmul in
+    hstep
+
+pub isqrt_hi_shift : (r : ℕ) → (r + 1) * (r + 1) ≤ (r + 2) * (r + 2)
+isqrt_hi_shift r = mul-le-mul (omega) (omega)
+
+pub isqrt_ok_gap_one : (n r : ℕ) → isqrt_ok n r → r * r ≤ n × n < (r + 1) * (r + 1)
+isqrt_ok_gap_one n r h = (h.0, h.1)
+
+abbrev pub push_model : ℕ → ℕ → ℕ
+push_model n cap = min (n + 1) cap
+
+pub push_model_le_cap : (n cap : ℕ) → push_model n cap ≤ cap
+push_model_le_cap n cap = min-le_right (n + 1) cap
+
+pub push_model_keeps_n : (n cap : ℕ) → n ≤ cap → n ≤ push_model n cap
+push_model_keeps_n n cap h = le-min (le-add_right n 1) h
+
+pub sharp_count_bound : (n cap : ℕ) → n ≤ cap → n + 1 ≤ cap + 1
+sharp_count_bound n cap h = omega h
+
+pub round_count_bound :
+    (n cap : ℕ) → n ≤ cap → 2 * n + 2 ≤ 2 * cap + 2
+round_count_bound n cap h = omega h
+
+abbrev pub lerp_q16_nat : ℕ → ℕ → ℕ → ℕ
+lerp_q16_nat a b t = a + (b - a) * t / 65536
+
+pub lerp_q16_bounds :
+    (a b t : ℕ) → a ≤ b → t ≤ 65536 → (a ≤ lerp_q16_nat a b t) × (lerp_q16_nat a b t ≤ b)
+lerp_q16_bounds a b t hab ht =
+    let p1 : (b - a) * t ≤ (b - a) * 65536 = mul-le-mul_left (b - a) ht in
+    let p2 : (b - a) * 65536 ≡ 65536 * (b - a) = mul_comm (b - a) 65536 in
+    let p3 : (b - a) * t ≤ 65536 * (b - a) = rw (← p2) p1 in
+    let p4 : (b - a) * t / 65536 ≤ b - a = div-le_of_le-mul 65536 p3 in
+    (omega, omega p4)
+
+abbrev pub trim_len_nat : ℕ → ℕ → ℕ → ℕ
+trim_len_nat total start end = total * (end - start) / 65536
+
+pub trim_len_bounds :
+    (total start end : ℕ) → start ≤ end → end ≤ 65536 → trim_len_nat total start end ≤ total
+trim_len_bounds total start end hse he =
+    let hd : end - start ≤ 65536 = omega (hse, he) in
+    let p1 : total * (end - start) ≤ total * 65536 = mul-le-mul_left total hd in
+    let p2 : total * 65536 ≡ 65536 * total = mul_comm total 65536 in
+    let p3 : total * (end - start) ≤ 65536 * total = rw (← p2) p1 in
+    div-le_of_le-mul 65536 p3
+
+pub trim_len_zero : (total start : ℕ) → trim_len_nat total start start ≡ zero
+trim_len_zero total start =
+    let h1 : start - start ≡ zero = omega in
+    let h2 : total * (start - start) ≡ zero = ap (λ x. total * x) h1 ∙ mul-zero total in
+    let h3 : total * (start - start) / 65536 ≡ zero / 65536 = ap (λ x. x / 65536) h2 in
+    h3 ∙ zero-div 65536
+
+abbrev pub nondec : (ℕ → ℕ) → Type 0
+nondec f = (i j : ℕ) → i ≤ j → f i ≤ f j
+
+pub nondec_const : (c : ℕ) → nondec (λ n. c)
+nondec_const c = λ i j h. le_refl c
+
+pub nondec_add :
+    (f g : ℕ → ℕ) → nondec f → nondec g → nondec (λ n. f n + g n)
+nondec_add f g hf hg = λ i j h. omega (hf i j h, hg i j h)
+
+pub nondec_trans :
+    (f : ℕ → ℕ) → nondec f → (i j k : ℕ) → i ≤ j → j ≤ k → f i ≤ f k
+nondec_trans f h i j k hij hjk = le_trans (h i j hij) (h j k hjk)
+
+abbrev pub bs_mid : ℕ → ℕ → ℕ
+bs_mid lo hi = lo + (hi - lo) / 2
+
+pub bs_mid_ge_lo : (lo hi : ℕ) → lo ≤ bs_mid lo hi
+bs_mid_ge_lo lo hi = le-add_right lo ((hi - lo) / 2)
+
+pub bs_mid_lt_hi : (lo hi : ℕ) → lo < hi → bs_mid lo hi < hi
+bs_mid_lt_hi lo hi h =
+    let hpos : zero < hi - lo = omega h in
+    let hlt : (hi - lo) / 2 < hi - lo =
+        div-lt_self {n = hi - lo} {k = 2} hpos omega in
+    omega (h, hlt)
+
+abbrev pub wind_step : ℕ → ℕ → ℕ → ℕ × ℕ
+wind_step pos neg dir = (pos + dir, neg + (1 - dir))
+
+pub wind_step_sum :
+    (pos neg dir : ℕ) → dir ≤ 1 → pos + neg ≤ 1000000 →
+    (wind_step pos neg dir).0 + (wind_step pos neg dir).1 ≤ 1000001
+wind_step_sum pos neg dir hd hb = omega (hd, hb)
+
+pub wind_step_keeps_bound :
+    (pos neg total dir : ℕ) → dir ≤ 1 → pos + neg ≤ total →
+    (wind_step pos neg dir).0 + (wind_step pos neg dir).1 ≤ total + 1
+wind_step_keeps_bound pos neg total dir hd hb = omega (hd, hb)
+
+pub wind_step_nonneg : (pos neg dir : ℕ) → dir ≤ 1 → (wind_step pos neg dir).0 + (wind_step pos neg dir).1 ≡ pos + neg + 1
+wind_step_nonneg pos neg dir hd = omega hd
+
+pub no_wind_step_zero_total : (pos neg : ℕ) → pos + neg ≡ zero → pos ≡ zero × neg ≡ zero
+no_wind_step_zero_total pos neg h =
+    let p : pos ≡ zero = omega h in
+    let q : neg ≡ zero = omega h in
+    (p, q)
+
+-- Bernstein weights of degree 3 in Q16^3 units; weights sum to 65536^3.
+abbrev pub bern0 : ℕ → ℕ
+bern0 t = (65536 - t) * (65536 - t) * (65536 - t)
+
+abbrev pub bern1 : ℕ → ℕ
+bern1 t = 3 * (65536 - t) * (65536 - t) * t
+
+abbrev pub bern2 : ℕ → ℕ
+bern2 t = 3 * (65536 - t) * t * t
+
+abbrev pub bern3 : ℕ → ℕ
+bern3 t = t * t * t
+
+abbrev pub bern_sum : ℕ → ℕ
+bern_sum t = bern0 t + bern1 t + bern2 t + bern3 t
+
+pub bern_poly_identity :
+    (u t : ℕ) → u * u * u + 3 * u * u * t + 3 * u * t * t + t * t * t ≡ (u + t) * (u + t) * (u + t)
+bern_poly_identity u t = omega
+
+pub bern_sum_eq : (t : ℕ) → t ≤ 65536 → bern_sum t ≡ 65536 * 65536 * 65536
+bern_sum_eq t ht =
+    let u : ℕ = 65536 - t in
+    let hsum : u + t ≡ 65536 = omega ht in
+    let id = rw hsum at (bern_poly_identity u t) in
+    id

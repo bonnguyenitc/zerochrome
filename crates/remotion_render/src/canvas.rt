@@ -1,0 +1,259 @@
+use crate::color::{Rgba, BlendMode, blend_u8, blend_mode, lerp_color};
+use remotion_animate::fixed::SCALE;
+use remotion_core::layout::Rect;
+
+#[derive(Drop)]
+pub struct Canvas<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub clip: Rect,
+    pub pixels: &'a mut [u8],
+}
+
+#[total]
+fn clamp_coord(v: i64, limit: u32) -> i32 {
+    let lim = limit as i64;
+    if v < 0 {
+        0
+    } else if v > lim {
+        lim as i32
+    } else {
+        v as i32
+    }
+}
+
+impl<'a> Canvas<'a> {
+    #[total]
+    pub fn new(width: u32, height: u32, pixels: &'a mut [u8]) -> Canvas<'a> {
+        let clip = Rect::new(0, 0, width as i32, height as i32);
+        Canvas { width, height, clip, pixels }
+    }
+
+    #[total]
+    pub fn set_clip(&mut self, clip: Rect) {
+        let full = Rect::new(0, 0, self.width as i32, self.height as i32);
+        self.clip = full.intersect(clip);
+    }
+
+    #[total]
+    pub fn clear_clip(&mut self) {
+        self.clip = Rect::new(0, 0, self.width as i32, self.height as i32);
+    }
+
+    #[total]
+    fn in_clip(&self, x: i32, y: i32) -> bool {
+        x >= self.clip.x
+            && y >= self.clip.y
+            && x < self.clip.right()
+            && y < self.clip.bottom()
+    }
+
+    #[total]
+    pub fn clear(&mut self, color: Rgba) {
+        let total = (self.width as usize) * (self.height as usize);
+        let len = self.pixels.len();
+        let mut i: usize = 0;
+        let mut idx: usize = 0;
+        while i < total && idx + 2 < len {
+            self.pixels[idx] = color.r;
+            self.pixels[idx + 1] = color.g;
+            self.pixels[idx + 2] = color.b;
+            i += 1;
+            idx += 3;
+        }
+    }
+
+    #[total]
+    pub fn set_pixel(&mut self, x: i32, y: i32, color: Rgba) {
+        if !self.in_clip(x, y) || x < 0 || y < 0 {
+            return;
+        }
+        let ux = x as u32;
+        let uy = y as u32;
+        if ux >= self.width || uy >= self.height {
+            return;
+        }
+        let idx = ((uy as usize) * (self.width as usize) + (ux as usize)) * 3;
+        if idx + 2 < self.pixels.len() {
+            self.pixels[idx] = color.r;
+            self.pixels[idx + 1] = color.g;
+            self.pixels[idx + 2] = color.b;
+        }
+    }
+
+    #[total]
+    pub fn blend_pixel(&mut self, x: i32, y: i32, color: Rgba) {
+        if color.a == 0 {
+            return;
+        }
+        if color.a == 255 {
+            self.set_pixel(x, y, color);
+            return;
+        }
+        if !self.in_clip(x, y) || x < 0 || y < 0 {
+            return;
+        }
+        let ux = x as u32;
+        let uy = y as u32;
+        if ux >= self.width || uy >= self.height {
+            return;
+        }
+        let idx = ((uy as usize) * (self.width as usize) + (ux as usize)) * 3;
+        if idx + 2 < self.pixels.len() {
+            self.pixels[idx] = blend_u8(self.pixels[idx], color.r, color.a);
+            self.pixels[idx + 1] = blend_u8(self.pixels[idx + 1], color.g, color.a);
+            self.pixels[idx + 2] = blend_u8(self.pixels[idx + 2], color.b, color.a);
+        }
+    }
+
+    #[total]
+    pub fn blend_pixel_mode(&mut self, x: i32, y: i32, color: Rgba, mode: BlendMode) {
+        if color.a == 0 || !self.in_clip(x, y) || x < 0 || y < 0 {
+            return;
+        }
+        let ux = x as u32;
+        let uy = y as u32;
+        if ux >= self.width || uy >= self.height {
+            return;
+        }
+        let idx = ((uy as usize) * (self.width as usize) + (ux as usize)) * 3;
+        if idx + 2 < self.pixels.len() {
+            let dst = Rgba::rgb(self.pixels[idx], self.pixels[idx + 1], self.pixels[idx + 2]);
+            let out = blend_mode(dst, color, mode);
+            self.pixels[idx] = out.r;
+            self.pixels[idx + 1] = out.g;
+            self.pixels[idx + 2] = out.b;
+        }
+    }
+
+    #[total]
+    pub fn blit_rgb24(
+        &mut self,
+        src: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_x: i32,
+        dst_y: i32,
+        alpha: u8,
+    ) {
+        if alpha == 0 || src_w == 0 || src_h == 0 {
+            return;
+        }
+        let slen = src.len();
+        let clip_top = self.clip.y;
+        let clip_bot = self.clip.bottom();
+        let mut sy: u32 = 0;
+        while sy < src_h {
+            let dy = dst_y + (sy as i32);
+            if dy >= clip_top && dy < clip_bot {
+                let row_base = (sy as usize) * (src_w as usize) * 3;
+                let mut sx: u32 = 0;
+                while sx < src_w {
+                    let sidx = row_base + (sx as usize) * 3;
+                    if sidx + 2 < slen {
+                        let c = Rgba::rgba(src[sidx], src[sidx + 1], src[sidx + 2], alpha);
+                        self.blend_pixel(dst_x + (sx as i32), dy, c);
+                    }
+                    sx += 1;
+                }
+            }
+            sy += 1;
+        }
+    }
+
+    #[total]
+    pub fn get_pixel(&self, x: u32, y: u32) -> Rgba {
+        if x >= self.width || y >= self.height {
+            return Rgba::rgba(0, 0, 0, 0);
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 3;
+        if idx + 2 < self.pixels.len() {
+            Rgba::rgb(self.pixels[idx], self.pixels[idx + 1], self.pixels[idx + 2])
+        } else {
+            Rgba::rgba(0, 0, 0, 0)
+        }
+    }
+
+    #[total]
+    pub fn fill_linear_gradient_v(&mut self, top: Rgba, bottom: Rgba) {
+        let len = self.pixels.len();
+        let mut y: u32 = 0;
+        while y < self.height {
+            let t = if self.height <= 1 {
+                0
+            } else {
+                ((y as i64) * SCALE) / ((self.height - 1) as i64)
+            };
+            let c = lerp_color(top, bottom, t);
+            let row_base = (y as usize) * (self.width as usize) * 3;
+            let mut x: u32 = 0;
+            while x < self.width {
+                let idx = row_base + (x as usize) * 3;
+                if idx + 2 < len {
+                    self.pixels[idx] = c.r;
+                    self.pixels[idx + 1] = c.g;
+                    self.pixels[idx + 2] = c.b;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+
+    #[total]
+    pub fn fill_linear_gradient_h(&mut self, left: Rgba, right: Rgba) {
+        let len = self.pixels.len();
+        let stride = (self.width as usize) * 3;
+        let mut x: u32 = 0;
+        while x < self.width {
+            let t = if self.width <= 1 {
+                0
+            } else {
+                ((x as i64) * SCALE) / ((self.width - 1) as i64)
+            };
+            let c = lerp_color(left, right, t);
+            let mut y: u32 = 0;
+            while y < self.height {
+                let idx = (y as usize) * stride + (x as usize) * 3;
+                if idx + 2 < len {
+                    self.pixels[idx] = c.r;
+                    self.pixels[idx + 1] = c.g;
+                    self.pixels[idx + 2] = c.b;
+                }
+                y += 1;
+            }
+            x += 1;
+        }
+    }
+
+    #[total]
+    pub fn fill_radial_glow(&mut self, cx: i32, cy: i32, radius: i32, inner: Rgba) {
+        if radius <= 0 || inner.a == 0 || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let r64 = radius as i64;
+        let x0 = clamp_coord((cx as i64) - r64, self.width);
+        let x1 = clamp_coord((cx as i64) + r64 + 1, self.width);
+        let y0 = clamp_coord((cy as i64) - r64, self.height);
+        let y1 = clamp_coord((cy as i64) + r64 + 1, self.height);
+        let r2 = r64 * r64;
+        let mut py = y0;
+        while py < y1 {
+            let dy = (py - cy) as i64;
+            let dy2 = dy * dy;
+            let mut px = x0;
+            while px < x1 {
+                let dx = (px - cx) as i64;
+                let dist2 = dx * dx + dy2;
+                if dist2 < r2 {
+                    let a = (((inner.a as i64) * (r2 - dist2)) / r2) as u8;
+                    if a > 0 {
+                        self.blend_pixel(px, py, inner.with_alpha(a));
+                    }
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+}

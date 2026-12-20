@@ -1,0 +1,13 @@
+#![targets("x86_64-linux")]
+
+//! Pure-Rattle deterministic Q16.16 fixed-point 3D software rendering engine (`@remotion/three` equivalent).
+
+pub mod math3d;
+pub mod raster3d;
+pub mod meshes;
+
+pub use math3d::{
+    Vec3, vec3, add3, sub3, dot3, cross3, len3_q16, normalize3, rotate_xyz, project_point,
+};
+pub use raster3d::{Tri3D, ProjTri, empty_proj_tri, shade_color, draw_mesh_tris, draw_mesh_tris_scratch};
+pub use meshes::{MeshKind, draw_mesh_3d, draw_mesh_3d_scratch, draw_grid_floor_3d};

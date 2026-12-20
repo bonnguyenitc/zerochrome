@@ -1,0 +1,714 @@
+//! Arena-backed, unclamped, true Z-buffered textured triangle rasterizer for remotion_3d_v2.
+//!
+//! Pipeline: vertex world/clip transform -> homogeneous frustum clipping
+//! (w >= near_eps plus the 6 canonical NDC planes) -> Sutherland-Hodgman polygon
+//! clipping -> fan triangulation -> screen-space bounding-box rasterization with
+//! perspective-correct attribute interpolation -> per-pixel depth test (strict `<`)
+//! -> GGX PBR / Blinn-Phong / unlit shading with shadow sampling and alpha MASK.
+//!
+//! Depth is stored as NDC `(z + 1) / 2` in Q16.16, smaller = nearer. A pixel is
+//! only shaded and written when `depth < zbuf[idx]`; `ZBUF_FAR` marks empty pixels.
+//! Screen-space winding: front-facing (glTF CCW in NDC) triangles have negative
+//! signed area; `cull_backfaces != 0` discards triangles with positive area.
+
+use remotion_animate::fixed::{SCALE, clamp_i64};
+use crate::math3d_v2::{
+    Mat4, q16_div, mat4_mul, mat4_normal_matrix, mat4_transform_point4,
+    vec3, vec3_normalize,
+};
+use crate::pbr3d::{
+    Frag, MatInfo, ShadeCfg, load_mat_info, shade_frag,
+};
+use crate::shadow3d::shadow_zbuf_clear;
+
+pub const ZBUF_FAR: i32 = 0x3fffffff;
+pub const NEAR_EPS_Q16: i64 = 512;
+
+#[derive(Copy, Clone)]
+pub struct RenderCfg {
+    pub width: u32,
+    pub height: u32,
+    pub cull_backfaces: u32,
+    pub clear_r: u8,
+    pub clear_g: u8,
+    pub clear_b: u8,
+}
+
+#[derive(Copy, Clone)]
+pub struct ClipVert {
+    pub cx: i64,
+    pub cy: i64,
+    pub cz: i64,
+    pub cw: i64,
+    pub nx: i64,
+    pub ny: i64,
+    pub nz: i64,
+    pub u: i64,
+    pub v: i64,
+    pub wx: i64,
+    pub wy: i64,
+    pub wz: i64,
+}
+
+#[derive(Copy, Clone)]
+pub struct PVert {
+    pub sx: i64,
+    pub sy: i64,
+    pub depth: i64,
+    pub invw: i64,
+    pub wx: i64,
+    pub wy: i64,
+    pub wz: i64,
+    pub nx: i64,
+    pub ny: i64,
+    pub nz: i64,
+    pub u: i64,
+    pub v: i64,
+}
+
+#[derive(Copy, Clone)]
+pub struct TriProj {
+    pub v0: PVert,
+    pub v1: PVert,
+    pub v2: PVert,
+}
+
+#[total]
+fn cv_zero() -> ClipVert {
+    ClipVert {
+        cx: 0, cy: 0, cz: 0, cw: 0,
+        nx: 0, ny: 0, nz: 0,
+        u: 0, v: 0,
+        wx: 0, wy: 0, wz: 0,
+    }
+}
+
+#[total]
+fn lerp_cv(a: ClipVert, b: ClipVert, t: i64) -> ClipVert {
+    ClipVert {
+        cx: a.cx + (((b.cx - a.cx) * t) >> 16),
+        cy: a.cy + (((b.cy - a.cy) * t) >> 16),
+        cz: a.cz + (((b.cz - a.cz) * t) >> 16),
+        cw: a.cw + (((b.cw - a.cw) * t) >> 16),
+        nx: a.nx + (((b.nx - a.nx) * t) >> 16),
+        ny: a.ny + (((b.ny - a.ny) * t) >> 16),
+        nz: a.nz + (((b.nz - a.nz) * t) >> 16),
+        u: a.u + (((b.u - a.u) * t) >> 16),
+        v: a.v + (((b.v - a.v) * t) >> 16),
+        wx: a.wx + (((b.wx - a.wx) * t) >> 16),
+        wy: a.wy + (((b.wy - a.wy) * t) >> 16),
+        wz: a.wz + (((b.wz - a.wz) * t) >> 16),
+    }
+}
+
+#[total]
+fn plane_dist(v: &ClipVert, plane: u32) -> i64 {
+    if plane == 0 {
+        v.cw - NEAR_EPS_Q16
+    } else if plane == 1 {
+        v.cx + v.cw
+    } else if plane == 2 {
+        v.cw - v.cx
+    } else if plane == 3 {
+        v.cy + v.cw
+    } else if plane == 4 {
+        v.cw - v.cy
+    } else if plane == 5 {
+        v.cz + v.cw
+    } else {
+        v.cw - v.cz
+    }
+}
+
+#[total]
+fn clip_plane(src: &[ClipVert], n: usize, plane: u32, dst: &mut [ClipVert]) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let mut out: usize = 0;
+    let mut prev = src[n - 1];
+    let mut dprev = plane_dist(&prev, plane);
+    let mut prev_in = dprev >= 0;
+    let mut i: usize = 0;
+    while i < n {
+        let cur = src[i];
+        let dcur = plane_dist(&cur, plane);
+        let cur_in = dcur >= 0;
+        if cur_in != prev_in {
+            let den = dprev - dcur;
+            let t = if den == 0 { 0 } else { (dprev * SCALE) / den };
+            if out < dst.len() {
+                dst[out] = lerp_cv(prev, cur, t);
+                out += 1;
+            }
+        }
+        if cur_in && out < dst.len() {
+            dst[out] = cur;
+            out += 1;
+        }
+        prev = cur;
+        dprev = dcur;
+        prev_in = cur_in;
+        i += 1;
+    }
+    out
+}
+
+/// Clip a triangle against `w >= NEAR_EPS` plus all 6 canonical frustum planes.
+/// Writes the resulting convex polygon (3..=10 vertices) into `out`, returns count.
+#[total]
+pub fn clip_poly3(a: ClipVert, b: ClipVert, c: ClipVert, out: &mut [ClipVert]) -> usize {
+    let mut buf_a: [ClipVert; 12] = [cv_zero(); 12];
+    let mut buf_b: [ClipVert; 12] = [cv_zero(); 12];
+    buf_a[0] = a;
+    buf_a[1] = b;
+    buf_a[2] = c;
+    let mut n: usize = 3;
+    let mut plane: u32 = 0;
+    while plane < 7 {
+        let m = clip_plane(&buf_a, n, plane, &mut buf_b);
+        if m < 3 {
+            return 0;
+        }
+        let mut i: usize = 0;
+        while i < m && i < 12 {
+            buf_a[i] = buf_b[i];
+            i += 1;
+        }
+        n = m;
+        plane += 1;
+    }
+    let mut j: usize = 0;
+    while j < n && j < out.len() {
+        out[j] = buf_a[j];
+        j += 1;
+    }
+    n
+}
+
+#[total]
+pub fn transform_vertices_main(
+    cfg: &RenderCfg, verts: &[i64], normals: &[i64], uvs: &[i64],
+    n_verts: usize, view_proj: Mat4, model: Mat4, clipv: &mut [ClipVert],
+) {
+    let nm = mat4_normal_matrix(model);
+    let mut i: usize = 0;
+    while i < n_verts && i < clipv.len() {
+        let p = i * 3;
+        let q = i * 2;
+        if p + 2 >= verts.len() {
+            clipv[i] = cv_zero();
+        } else {
+            let px = verts[p]; let py = verts[p + 1]; let pz = verts[p + 2];
+            let w = mat4_transform_point4(model, px, py, pz);
+            let c = mat4_transform_point4(view_proj, w.x, w.y, w.z);
+            let mut nx: i64 = 0; let mut ny: i64 = 0; let mut nz: i64 = 0;
+            if p + 2 < normals.len() {
+                let rx = normals[p]; let ry = normals[p + 1]; let rz = normals[p + 2];
+                let tx = (nm[0] * rx + nm[1] * ry + nm[2] * rz) >> 16;
+                let ty = (nm[3] * rx + nm[4] * ry + nm[5] * rz) >> 16;
+                let tz = (nm[6] * rx + nm[7] * ry + nm[8] * rz) >> 16;
+                let nn = vec3_normalize(vec3(tx, ty, tz));
+                nx = nn.x; ny = nn.y; nz = nn.z;
+            }
+            let mut u: i64 = 0; let mut v: i64 = 0;
+            if q + 1 < uvs.len() { u = uvs[q]; v = uvs[q + 1]; }
+            clipv[i] = ClipVert {
+                cx: c.x, cy: c.y, cz: c.z, cw: c.w,
+                nx: nx, ny: ny, nz: nz, u: u, v: v,
+                wx: w.x, wy: w.y, wz: w.z,
+            };
+        }
+        i += 1;
+    }
+}
+
+#[total]
+pub fn transform_vertices_shadow(
+    verts: &[i64],
+    n_verts: usize,
+    light_vp: Mat4,
+    model: Mat4,
+    clipv: &mut [ClipVert],
+) {
+    let mvp = mat4_mul(light_vp, model);
+    let mut i: usize = 0;
+    while i < n_verts && i < clipv.len() {
+        let p = i * 3;
+        if p + 2 >= verts.len() {
+            clipv[i] = cv_zero();
+        } else {
+            let c = mat4_transform_point4(mvp, verts[p], verts[p + 1], verts[p + 2]);
+            let mut z = cv_zero();
+            z.cx = c.x;
+            z.cy = c.y;
+            z.cz = c.z;
+            z.cw = c.w;
+            clipv[i] = z;
+        }
+        i += 1;
+    }
+}
+
+#[total]
+fn project_cv(cv: &ClipVert, w: i64, h: i64) -> PVert {
+    let ndcx = q16_div(cv.cx, cv.cw);
+    let ndcy = q16_div(cv.cy, cv.cw);
+    let ndcz = q16_div(cv.cz, cv.cw);
+    PVert {
+        sx: ((ndcx + SCALE) * w) / 2,
+        sy: ((SCALE - ndcy) * h) / 2,
+        depth: (ndcz + SCALE) / 2,
+        invw: q16_div(SCALE, cv.cw),
+        wx: cv.wx, wy: cv.wy, wz: cv.wz,
+        nx: cv.nx, ny: cv.ny, nz: cv.nz,
+        u: cv.u, v: cv.v,
+    }
+}
+
+#[total]
+fn persp_attr(a0: i64, a1: i64, a2: i64, p0: i64, p1: i64, p2: i64, psum: i64) -> i64 {
+    if psum <= 0 {
+        return 0;
+    }
+    (p0 * a0 + p1 * a1 + p2 * a2) / psum
+}
+
+#[total]
+fn interp_frag(tri: &TriProj, p0: i64, p1: i64, p2: i64, psum: i64) -> Frag {
+    Frag {
+        wx: persp_attr(tri.v0.wx, tri.v1.wx, tri.v2.wx, p0, p1, p2, psum),
+        wy: persp_attr(tri.v0.wy, tri.v1.wy, tri.v2.wy, p0, p1, p2, psum),
+        wz: persp_attr(tri.v0.wz, tri.v1.wz, tri.v2.wz, p0, p1, p2, psum),
+        nx: persp_attr(tri.v0.nx, tri.v1.nx, tri.v2.nx, p0, p1, p2, psum),
+        ny: persp_attr(tri.v0.ny, tri.v1.ny, tri.v2.ny, p0, p1, p2, psum),
+        nz: persp_attr(tri.v0.nz, tri.v1.nz, tri.v2.nz, p0, p1, p2, psum),
+        u: persp_attr(tri.v0.u, tri.v1.u, tri.v2.u, p0, p1, p2, psum),
+        v: persp_attr(tri.v0.v, tri.v1.v, tri.v2.v, p0, p1, p2, psum),
+    }
+}
+
+#[total]
+fn edge_ab(a: &PVert, b: &PVert, px: i64, py: i64) -> i64 {
+    (b.sx - a.sx) * (py - a.sy) - (b.sy - a.sy) * (px - a.sx)
+}
+
+/// Fill with lexicographic top-left tie-break so shared edges are covered by
+/// exactly one triangle (order-independent, crack-free).
+#[total]
+fn edge_inside(e: i64, a: &PVert, b: &PVert) -> bool {
+    if e > 0 {
+        return true;
+    }
+    if e < 0 {
+        return false;
+    }
+    a.sy < b.sy || (a.sy == b.sy && a.sx < b.sx)
+}
+
+#[total]
+fn floor_q16(v: i64) -> i64 {
+    if v >= 0 {
+        v / SCALE
+    } else {
+        -(((-v) + SCALE - 1) / SCALE)
+    }
+}
+
+#[total]
+fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+#[total]
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+#[total]
+fn tri_bbox(t: &TriProj, w: i64, h: i64) -> Option<(i64, i64, i64, i64)> {
+    let minx = min_i64(min_i64(t.v0.sx, t.v1.sx), t.v2.sx);
+    let maxx = max_i64(max_i64(t.v0.sx, t.v1.sx), t.v2.sx);
+    let miny = min_i64(min_i64(t.v0.sy, t.v1.sy), t.v2.sy);
+    let maxy = max_i64(max_i64(t.v0.sy, t.v1.sy), t.v2.sy);
+    let mut x0 = floor_q16(minx);
+    let mut x1 = floor_q16(maxx) + 1;
+    let mut y0 = floor_q16(miny);
+    let mut y1 = floor_q16(maxy) + 1;
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x1 > w { x1 = w; }
+    if y1 > h { y1 = h; }
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    Some((x0, x1, y0, y1))
+}
+
+#[total]
+pub fn rgba_clear(rgba: &mut [u8], pixels: usize, r: u8, g: u8, b: u8) {
+    let mut i: usize = 0;
+    while i < pixels {
+        let off = i * 4;
+        if off + 3 < rgba.len() {
+            rgba[off] = r;
+            rgba[off + 1] = g;
+            rgba[off + 2] = b;
+            rgba[off + 3] = 255;
+        }
+        i += 1;
+    }
+}
+
+#[total]
+pub fn zbuf_clear(zbuf: &mut [i32], pixels: usize) {
+    let mut i: usize = 0;
+    while i < pixels && i < zbuf.len() {
+        zbuf[i] = ZBUF_FAR;
+        i += 1;
+    }
+}
+
+#[total]
+fn pixel_pass(
+    cfg: &RenderCfg, scfg: &ShadeCfg, m: &MatInfo, mat_idx: usize, tri: &TriProj,
+    e0: i64, e1: i64, e2: i64, den_q: i64, px: i64, py: i64,
+    rgba: &mut [u8], zbuf: &mut [i32], tex_rgba: &[u8],
+    light_pd: &[i64], light_col: &[i64], n_lights: usize,
+    shadow_zbuf: &[i32], mat_emissive: &[i64],
+) {
+    let w0 = e0 / den_q;
+    let w1 = e1 / den_q;
+    let w2 = e2 / den_q;
+    let dsum = w0 * tri.v0.depth + w1 * tri.v1.depth + w2 * tri.v2.depth;
+    let depth = clamp_i64(dsum >> 16, 0, 1000000) as i32;
+    let idx = (py as usize) * (cfg.width as usize) + (px as usize);
+    if idx >= zbuf.len() || depth >= zbuf[idx] {
+        return;
+    }
+    let p0 = (w0 * tri.v0.invw) >> 16;
+    let p1 = (w1 * tri.v1.invw) >> 16;
+    let p2 = (w2 * tri.v2.invw) >> 16;
+    let psum = p0 + p1 + p2;
+    if psum <= 0 {
+        return;
+    }
+    let frag = interp_frag(tri, p0, p1, p2, psum);
+    match shade_frag(
+        scfg, &frag, m, tex_rgba, light_pd, light_col, n_lights,
+        shadow_zbuf, mat_emissive, mat_idx,
+    ) {
+        Some(out) => {
+            let off = idx * 4;
+            if off + 3 < rgba.len() {
+                rgba[off] = out.r; rgba[off + 1] = out.g;
+                rgba[off + 2] = out.b; rgba[off + 3] = 255;
+                zbuf[idx] = depth;
+            }
+        }
+        None => {}
+    }
+}
+
+#[total]
+fn raster_tri(
+    cfg: &RenderCfg, scfg: &ShadeCfg, m: &MatInfo, mat_idx: usize, tri_in: &TriProj,
+    rgba: &mut [u8], zbuf: &mut [i32], tex_rgba: &[u8], light_pd: &[i64],
+    light_col: &[i64], n_lights: usize, shadow_zbuf: &[i32], mat_emissive: &[i64],
+) {
+    let mut tri = *tri_in;
+    let mut area = (tri.v1.sx - tri.v0.sx) * (tri.v2.sy - tri.v0.sy)
+        - (tri.v1.sy - tri.v0.sy) * (tri.v2.sx - tri.v0.sx);
+    if area == 0 || (cfg.cull_backfaces != 0 && area > 0) { return; }
+    if area < 0 { let tmp = tri.v1; tri.v1 = tri.v2; tri.v2 = tmp; area = -area; }
+    let den_q = area >> 16;
+    if den_q <= 0 { return; }
+    let bb = match tri_bbox(&tri, cfg.width as i64, cfg.height as i64) {
+        Some(v) => v, None => return,
+    };
+    let mut py = bb.2;
+    while py < bb.3 {
+        let pyc = py * SCALE + SCALE / 2;
+        let mut px = bb.0;
+        while px < bb.1 {
+            let pxc = px * SCALE + SCALE / 2;
+            let e0 = edge_ab(&tri.v1, &tri.v2, pxc, pyc);
+            let e1 = edge_ab(&tri.v2, &tri.v0, pxc, pyc);
+            let e2 = edge_ab(&tri.v0, &tri.v1, pxc, pyc);
+            if edge_inside(e0, &tri.v1, &tri.v2)
+                && edge_inside(e1, &tri.v2, &tri.v0)
+                && edge_inside(e2, &tri.v0, &tri.v1)
+            {
+                pixel_pass(
+                    cfg, scfg, m, mat_idx, &tri, e0, e1, e2, den_q, px, py,
+                    rgba, zbuf, tex_rgba, light_pd, light_col, n_lights,
+                    shadow_zbuf, mat_emissive,
+                );
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+#[total]
+fn draw_clipped(
+    cfg: &RenderCfg,
+    scfg: &ShadeCfg,
+    m: &MatInfo,
+    mat_idx: usize,
+    a: &ClipVert,
+    b: &ClipVert,
+    c: &ClipVert,
+    rgba: &mut [u8],
+    zbuf: &mut [i32],
+    tex_rgba: &[u8],
+    light_pd: &[i64],
+    light_col: &[i64],
+    n_lights: usize,
+    shadow_zbuf: &[i32],
+    mat_emissive: &[i64],
+) {
+    let mut poly: [ClipVert; 12] = [cv_zero(); 12];
+    let n = clip_poly3(*a, *b, *c, &mut poly);
+    if n < 3 {
+        return;
+    }
+    let w = cfg.width as i64;
+    let h = cfg.height as i64;
+    let p0 = project_cv(&poly[0], w, h);
+    let mut i: usize = 1;
+    while i + 1 < n {
+        let p1 = project_cv(&poly[i], w, h);
+        let p2 = project_cv(&poly[i + 1], w, h);
+        let tri = TriProj { v0: p0, v1: p1, v2: p2 };
+        raster_tri(
+            cfg, scfg, m, mat_idx, &tri, rgba, zbuf, tex_rgba,
+            light_pd, light_col, n_lights, shadow_zbuf, mat_emissive,
+        );
+        i += 1;
+    }
+}
+
+/// Main color pass. Returns false on invalid target sizes.
+#[total]
+pub fn render_scene(
+    cfg: &RenderCfg, scfg: &ShadeCfg, view_proj: Mat4, model: Mat4,
+    n_verts: usize, n_tris: usize, n_lights: usize,
+    verts: &[i64], normals: &[i64], uvs: &[i64], indices: &[u32], tri_mat: &[u32],
+    mat_rgba: &[u8], mat_params: &[i64], mat_tex_meta: &[u32], mat_uv_xform: &[i64],
+    mat_emissive: &[i64], shadow_zbuf: &[i32], light_pd: &[i64], light_col: &[i64],
+    tex_rgba: &[u8], rgba: &mut [u8], zbuf: &mut [i32], clipv: &mut [ClipVert],
+) -> bool {
+    let w = cfg.width as usize;
+    let h = cfg.height as usize;
+    let pixels = w * h;
+    if w == 0 || h == 0 || pixels == 0 {
+        return false;
+    }
+    if rgba.len() < pixels * 4 || zbuf.len() < pixels || clipv.len() < n_verts {
+        return false;
+    }
+    rgba_clear(rgba, pixels, cfg.clear_r, cfg.clear_g, cfg.clear_b);
+    zbuf_clear(zbuf, pixels);
+    transform_vertices_main(cfg, verts, normals, uvs, n_verts, view_proj, model, clipv);
+    let mut tri: usize = 0;
+    while tri < n_tris {
+        let io = tri * 3;
+        if io + 2 < indices.len() && tri < tri_mat.len() {
+            let ia = indices[io] as usize;
+            let ib = indices[io + 1] as usize;
+            let ic = indices[io + 2] as usize;
+            if ia < n_verts && ib < n_verts && ic < n_verts
+                && ia < clipv.len() && ib < clipv.len() && ic < clipv.len()
+            {
+                let mi = tri_mat[tri] as usize;
+                let m = load_mat_info(mat_rgba, mat_params, mat_tex_meta, mat_uv_xform, mi);
+                let a = clipv[ia]; let b = clipv[ib]; let c = clipv[ic];
+                draw_clipped(
+                    cfg, scfg, &m, mi, &a, &b, &c, rgba, zbuf, tex_rgba,
+                    light_pd, light_col, n_lights, shadow_zbuf, mat_emissive,
+                );
+            }
+        }
+        tri += 1;
+    }
+    true
+}
+
+#[total]
+fn shadow_pixel(
+    sw: i64,
+    tri: &TriProj,
+    e0: i64,
+    e1: i64,
+    e2: i64,
+    den_q: i64,
+    px: i64,
+    py: i64,
+    zbuf: &mut [i32],
+) {
+    let w0 = e0 / den_q;
+    let w1 = e1 / den_q;
+    let w2 = e2 / den_q;
+    let dsum = w0 * tri.v0.depth + w1 * tri.v1.depth + w2 * tri.v2.depth;
+    let depth = clamp_i64(dsum >> 16, 0, 1000000) as i32;
+    let idx = (py as usize) * (sw as usize) + (px as usize);
+    if idx < zbuf.len() && depth < zbuf[idx] {
+        zbuf[idx] = depth;
+    }
+}
+
+#[total]
+fn raster_shadow_tri(sw: i64, sh: i64, tri_in: &TriProj, zbuf: &mut [i32]) {
+    let mut tri = *tri_in;
+    let mut area = (tri.v1.sx - tri.v0.sx) * (tri.v2.sy - tri.v0.sy)
+        - (tri.v1.sy - tri.v0.sy) * (tri.v2.sx - tri.v0.sx);
+    if area == 0 {
+        return;
+    }
+    if area < 0 {
+        let tmp = tri.v1;
+        tri.v1 = tri.v2;
+        tri.v2 = tmp;
+        area = -area;
+    }
+    let den_q = area >> 16;
+    if den_q <= 0 {
+        return;
+    }
+    let bb = match tri_bbox(&tri, sw, sh) {
+        Some(v) => v,
+        None => return,
+    };
+    let mut py = bb.2;
+    while py < bb.3 {
+        let pyc = py * SCALE + SCALE / 2;
+        let mut px = bb.0;
+        while px < bb.1 {
+            let pxc = px * SCALE + SCALE / 2;
+            let e0 = edge_ab(&tri.v1, &tri.v2, pxc, pyc);
+            let e1 = edge_ab(&tri.v2, &tri.v0, pxc, pyc);
+            let e2 = edge_ab(&tri.v0, &tri.v1, pxc, pyc);
+            if edge_inside(e0, &tri.v1, &tri.v2)
+                && edge_inside(e1, &tri.v2, &tri.v0)
+                && edge_inside(e2, &tri.v0, &tri.v1)
+            {
+                shadow_pixel(sw, &tri, e0, e1, e2, den_q, px, py, zbuf);
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+#[total]
+fn shadow_draw_clipped(
+    sw: i64,
+    sh: i64,
+    a: &ClipVert,
+    b: &ClipVert,
+    c: &ClipVert,
+    zbuf: &mut [i32],
+) {
+    let mut poly: [ClipVert; 12] = [cv_zero(); 12];
+    let n = clip_poly3(*a, *b, *c, &mut poly);
+    if n < 3 {
+        return;
+    }
+    let p0 = project_cv(&poly[0], sw, sh);
+    let mut i: usize = 1;
+    while i + 1 < n {
+        let p1 = project_cv(&poly[i], sw, sh);
+        let p2 = project_cv(&poly[i + 1], sw, sh);
+        let tri = TriProj { v0: p0, v1: p1, v2: p2 };
+        raster_shadow_tri(sw, sh, &tri, zbuf);
+        i += 1;
+    }
+}
+
+/// Pass 1: directional shadow-map depth pass from `light_vp` (depth only, no shading).
+#[total]
+pub fn render_shadow_map(
+    sm_w: u32,
+    sm_h: u32,
+    n_verts: usize,
+    n_tris: usize,
+    verts: &[i64],
+    indices: &[u32],
+    model: Mat4,
+    light_vp: Mat4,
+    shadow_zbuf: &mut [i32],
+    clipv: &mut [ClipVert],
+) -> bool {
+    let sw = sm_w as i64;
+    let sh = sm_h as i64;
+    if sw <= 0 || sh <= 0 || shadow_zbuf.len() < (sw * sh) as usize {
+        return false;
+    }
+    if clipv.len() < n_verts {
+        return false;
+    }
+    shadow_zbuf_clear(shadow_zbuf);
+    transform_vertices_shadow(verts, n_verts, light_vp, model, clipv);
+    let mut tri: usize = 0;
+    while tri < n_tris {
+        let io = tri * 3;
+        if io + 2 < indices.len() {
+            let ia = indices[io] as usize;
+            let ib = indices[io + 1] as usize;
+            let ic = indices[io + 2] as usize;
+            if ia < n_verts && ib < n_verts && ic < n_verts
+                && ia < clipv.len() && ib < clipv.len() && ic < clipv.len()
+            {
+                let a = clipv[ia];
+                let b = clipv[ib];
+                let c = clipv[ic];
+                shadow_draw_clipped(sw, sh, &a, &b, &c, shadow_zbuf);
+            }
+        }
+        tri += 1;
+    }
+    true
+}
+
+/// 2x2 box downsample of an RGBA32 image (`w2 = 2*w`, `h2 = 2*h`).
+#[total]
+pub fn downsample2x_rgba(
+    src: &[u8],
+    w2: u32,
+    h2: u32,
+    dst: &mut [u8],
+    w: u32,
+    h: u32,
+) -> bool {
+    if w == 0 || h == 0 || w * 2 != w2 || h * 2 != h2 {
+        return false;
+    }
+    let need_src = (w2 as usize) * (h2 as usize) * 4;
+    let need_dst = (w as usize) * (h as usize) * 4;
+    if src.len() < need_src || dst.len() < need_dst {
+        return false;
+    }
+    let mut y: u32 = 0;
+    while y < h {
+        let mut x: u32 = 0;
+        while x < w {
+            let o00 = ((y * 2) as usize * (w2 as usize) + (x * 2) as usize) * 4;
+            let o01 = o00 + 4;
+            let o10 = o00 + (w2 as usize) * 4;
+            let o11 = o10 + 4;
+            let od = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            let mut c: usize = 0;
+            while c < 4 {
+                let s = (src[o00 + c] as u32) + (src[o01 + c] as u32)
+                    + (src[o10 + c] as u32) + (src[o11 + c] as u32);
+                dst[od + c] = ((s + 2) >> 2) as u8;
+                c += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    true
+}

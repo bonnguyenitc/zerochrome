@@ -1,0 +1,6 @@
+# Remotion rewritten in Anthropic's Rattle language
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "/home/antigravity/rattle/rattle",
+)

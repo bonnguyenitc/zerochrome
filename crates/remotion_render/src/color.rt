@@ -1,0 +1,137 @@
+use remotion_animate::interpolate::interpolate_rgba;
+
+#[derive(Copy, Clone)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    #[total]
+    pub fn rgb(r: u8, g: u8, b: u8) -> Rgba {
+        Rgba { r, g, b, a: 255 }
+    }
+
+    #[total]
+    pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba {
+        Rgba { r, g, b, a }
+    }
+
+    #[total]
+    pub fn with_alpha(self, a: u8) -> Rgba {
+        Rgba { r: self.r, g: self.g, b: self.b, a }
+    }
+}
+
+#[total]
+pub fn blend_u8(dst: u8, src: u8, alpha: u8) -> u8
+    ensures { result ≡ specs.blend_u8 dst src alpha }
+    ensures bounded { result ≤ 255 }
+{
+    let a = alpha as u32;
+    let inv = 255 - a;
+    let num = (dst as u32) * inv + (src as u32) * a + 127;
+    (num / 255) as u8
+}
+
+#[total]
+pub fn source_over(dst: Rgba, src: Rgba) -> Rgba {
+    if src.a == 0 {
+        return dst;
+    }
+    if src.a == 255 || dst.a == 0 {
+        return src;
+    }
+    if dst.a == 255 {
+        return Rgba {
+            r: blend_u8(dst.r, src.r, src.a),
+            g: blend_u8(dst.g, src.g, src.a),
+            b: blend_u8(dst.b, src.b, src.a),
+            a: 255,
+        };
+    }
+    let sa = src.a as u32;
+    let da = dst.a as u32;
+    let da_scaled = (da * (255 - sa) + 127) / 255;
+    let out_a = sa + da_scaled;
+    if out_a == 0 {
+        return Rgba::rgba(0, 0, 0, 0);
+    }
+    let r = ((src.r as u32) * sa + (dst.r as u32) * da_scaled + out_a / 2) / out_a;
+    let g = ((src.g as u32) * sa + (dst.g as u32) * da_scaled + out_a / 2) / out_a;
+    let b = ((src.b as u32) * sa + (dst.b as u32) * da_scaled + out_a / 2) / out_a;
+    Rgba {
+        r: if r > 255 { 255 } else { r as u8 },
+        g: if g > 255 { 255 } else { g as u8 },
+        b: if b > 255 { 255 } else { b as u8 },
+        a: if out_a > 255 { 255 } else { out_a as u8 },
+    }
+}
+
+#[total]
+pub fn lerp_color(a: Rgba, b: Rgba, t_q16: i64) -> Rgba {
+    let (r, g, bl, al) = interpolate_rgba(
+        a.r, a.g, a.b, a.a, b.r, b.g, b.b, b.a, t_q16,
+    );
+    Rgba { r, g, b: bl, a: al }
+}
+
+#[derive(Copy, Clone)]
+pub enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Add,
+    Overlay,
+}
+
+#[total]
+pub fn blend_channel_mode(dst: u8, src: u8, mode: BlendMode) -> u8 {
+    let d = dst as u32;
+    let s = src as u32;
+    match mode {
+        BlendMode::Normal => src,
+        BlendMode::Multiply => ((d * s + 127) / 255) as u8,
+        BlendMode::Screen => (255 - ((255 - d) * (255 - s) + 127) / 255) as u8,
+        BlendMode::Add => {
+            let sum = d + s;
+            if sum > 255 { 255 } else { sum as u8 }
+        }
+        BlendMode::Overlay => {
+            if d < 128 {
+                let v = (2 * d * s + 127) / 255;
+                if v > 255 { 255 } else { v as u8 }
+            } else {
+                let inv = (2 * (255 - d) * (255 - s) + 127) / 255;
+                if inv >= 255 { 0 } else { (255 - inv) as u8 }
+            }
+        }
+    }
+}
+
+#[total]
+pub fn blend_mode(dst: Rgba, src: Rgba, mode: BlendMode) -> Rgba {
+    if src.a == 0 {
+        return dst;
+    }
+    let mr = blend_channel_mode(dst.r, src.r, mode);
+    let mg = blend_channel_mode(dst.g, src.g, mode);
+    let mb = blend_channel_mode(dst.b, src.b, mode);
+    let out_a = if dst.a == 255 || src.a == 255 {
+        255
+    } else {
+        blend_u8(dst.a, 255, src.a)
+    };
+    if src.a == 255 {
+        return Rgba { r: mr, g: mg, b: mb, a: out_a };
+    }
+    Rgba {
+        r: blend_u8(dst.r, mr, src.a),
+        g: blend_u8(dst.g, mg, src.a),
+        b: blend_u8(dst.b, mb, src.a),
+        a: out_a,
+    }
+}
+

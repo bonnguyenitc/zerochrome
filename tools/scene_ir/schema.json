@@ -1,0 +1,1982 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://remotion-rattle.local/schemas/rattle-scene-ir-1.json",
+  "title": "Rattle Canonical Scene IR v1 (rattle-scene-ir/1)",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "rattle-scene-ir/1"
+    },
+    "id": {
+      "type": "string"
+    },
+    "width": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "height": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "fps": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000
+    },
+    "durationInFrames": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "defaultProps": {
+      "type": "object"
+    },
+    "propsSchema": {
+      "type": "object"
+    },
+    "folder": {
+      "type": "string"
+    },
+    "assets": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          }
+        ]
+      }
+    },
+    "root": {
+      "$ref": "#/$defs/node"
+    },
+    "layers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/leaf"
+      }
+    }
+  },
+  "$defs": {
+    "Layer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Layer"
+        },
+        "directive": {
+          "type": "string",
+          "enum": [
+            "AUDIO",
+            "AUDIO_FILE",
+            "BAR",
+            "BG",
+            "BLUR",
+            "CAPTION",
+            "CIRCLE",
+            "FADE",
+            "GLOW",
+            "GRAIN",
+            "HEX_RADAR",
+            "IMG",
+            "IMG_MASK",
+            "LEAK",
+            "LUT",
+            "MESH3D",
+            "MESH_BG",
+            "NOISE",
+            "ORB",
+            "RAIN",
+            "RECT",
+            "RING",
+            "SCORE",
+            "SPARKLE",
+            "SPRITE",
+            "STAR",
+            "TEXT",
+            "VIDEO",
+            "VTEXT",
+            "WAVEFORM"
+          ]
+        },
+        "params": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "quoted": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "directive",
+        "params"
+      ]
+    },
+    "Bg": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Bg"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "r0": {
+          "type": "integer"
+        },
+        "g0": {
+          "type": "integer"
+        },
+        "b0": {
+          "type": "integer"
+        },
+        "r1": {
+          "type": "integer"
+        },
+        "g1": {
+          "type": "integer"
+        },
+        "b1": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "r0",
+        "g0",
+        "b0",
+        "r1",
+        "g1",
+        "b1"
+      ]
+    },
+    "Glow": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Glow"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "x": {
+          "type": "integer"
+        },
+        "y": {
+          "type": "integer"
+        },
+        "radius": {
+          "type": "integer"
+        },
+        "r": {
+          "type": "integer"
+        },
+        "g": {
+          "type": "integer"
+        },
+        "b": {
+          "type": "integer"
+        },
+        "a": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "radius",
+        "r",
+        "g",
+        "b",
+        "a"
+      ]
+    },
+    "Rect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Rect"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "x0": {
+          "type": "integer"
+        },
+        "y0": {
+          "type": "integer"
+        },
+        "x1": {
+          "type": "integer"
+        },
+        "y1": {
+          "type": "integer"
+        },
+        "w": {
+          "type": "integer"
+        },
+        "h": {
+          "type": "integer"
+        },
+        "radius": {
+          "type": "integer"
+        },
+        "r": {
+          "type": "integer"
+        },
+        "g": {
+          "type": "integer"
+        },
+        "b": {
+          "type": "integer"
+        },
+        "a": {
+          "type": "integer"
+        },
+        "ease": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "x0",
+        "y0",
+        "x1",
+        "y1",
+        "w",
+        "h",
+        "radius",
+        "r",
+        "g",
+        "b",
+        "a"
+      ]
+    },
+    "Circle": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Circle"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "cx0": {
+          "type": "integer"
+        },
+        "cy0": {
+          "type": "integer"
+        },
+        "cx1": {
+          "type": "integer"
+        },
+        "cy1": {
+          "type": "integer"
+        },
+        "r0": {
+          "type": "integer"
+        },
+        "r1": {
+          "type": "integer"
+        },
+        "r": {
+          "type": "integer"
+        },
+        "g": {
+          "type": "integer"
+        },
+        "b": {
+          "type": "integer"
+        },
+        "a": {
+          "type": "integer"
+        },
+        "ease": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cx0",
+        "cy0",
+        "cx1",
+        "cy1",
+        "r0",
+        "r1",
+        "r",
+        "g",
+        "b",
+        "a"
+      ]
+    },
+    "Star": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Star"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "cx": {
+          "type": "integer"
+        },
+        "cy": {
+          "type": "integer"
+        },
+        "outerR": {
+          "type": "integer"
+        },
+        "innerR": {
+          "type": "integer"
+        },
+        "points": {
+          "type": "integer"
+        },
+        "rot": {
+          "type": "integer"
+        },
+        "r": {
+          "type": "integer"
+        },
+        "g": {
+          "type": "integer"
+        },
+        "b": {
+          "type": "integer"
+        },
+        "a": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cx",
+        "cy",
+        "outerR",
+        "innerR",
+        "points",
+        "rot",
+        "r",
+        "g",
+        "b",
+        "a"
+      ]
+    },
+    "Ring": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Ring"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "cx": {
+          "type": "integer"
+        },
+        "cy": {
+          "type": "integer"
+        },
+        "outerR": {
+          "type": "integer"
+        },
+        "innerR": {
+          "type": "integer"
+        },
+        "r": {
+          "type": "integer"
+        },
+        "g": {
+          "type": "integer"
+        },
+        "b": {
+          "type": "integer"
+        },
+        "a": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cx",
+        "cy",
+        "outerR",
+        "innerR",
+        "r",
+        "g",
+        "b",
+        "a"
+      ]
+    },
+    "Bar": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Bar"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "x": {
+          "type": "integer"
+        },
+        "y": {
+          "type": "integer"
+        },
+        "w": {
+          "type": "integer"
+        },
+        "h": {
+          "type": "integer"
+        },
+        "r": {
+          "type": "integer"
+        },
+        "g": {
+          "type": "integer"
+        },
+        "b": {
+          "type": "integer"
+        },
+        "ease": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "w",
+        "h",
+        "r",
+        "g",
+        "b"
+      ]
+    },
+    "Blur": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Blur"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "x": {
+          "type": "integer"
+        },
+        "y": {
+          "type": "integer"
+        },
+        "w": {
+          "type": "integer"
+        },
+        "h": {
+          "type": "integer"
+        },
+        "radius": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "w",
+        "h",
+        "radius"
+      ]
+    },
+    "Img": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Img"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "x0": {
+          "type": "integer"
+        },
+        "y0": {
+          "type": "integer"
+        },
+        "x1": {
+          "type": "integer"
+        },
+        "y1": {
+          "type": "integer"
+        },
+        "w": {
+          "type": "integer"
+        },
+        "h": {
+          "type": "integer"
+        },
+        "alpha": {
+          "type": "integer"
+        },
+        "ease": {
+          "type": "integer"
+        },
+        "src": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "x0",
+        "y0",
+        "x1",
+        "y1",
+        "w",
+        "h",
+        "alpha",
+        "src"
+      ]
+    },
+    "Text": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Text"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "x0": {
+          "type": "integer"
+        },
+        "y0": {
+          "type": "integer"
+        },
+        "x1": {
+          "type": "integer"
+        },
+        "y1": {
+          "type": "integer"
+        },
+        "r": {
+          "type": "integer"
+        },
+        "g": {
+          "type": "integer"
+        },
+        "b": {
+          "type": "integer"
+        },
+        "ease": {
+          "type": "integer"
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "x0",
+        "y0",
+        "x1",
+        "y1",
+        "r",
+        "g",
+        "b",
+        "content"
+      ]
+    },
+    "VText": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "VText"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "x0": {
+          "type": "integer"
+        },
+        "y0": {
+          "type": "integer"
+        },
+        "x1": {
+          "type": "integer"
+        },
+        "y1": {
+          "type": "integer"
+        },
+        "r": {
+          "type": "integer"
+        },
+        "g": {
+          "type": "integer"
+        },
+        "b": {
+          "type": "integer"
+        },
+        "ease": {
+          "type": "integer"
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "x0",
+        "y0",
+        "x1",
+        "y1",
+        "r",
+        "g",
+        "b",
+        "content"
+      ]
+    },
+    "ImgMask": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "ImgMask"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "x0": {
+          "type": "integer"
+        },
+        "y0": {
+          "type": "integer"
+        },
+        "x1": {
+          "type": "integer"
+        },
+        "y1": {
+          "type": "integer"
+        },
+        "w": {
+          "type": "integer"
+        },
+        "h": {
+          "type": "integer"
+        },
+        "alpha": {
+          "type": "integer"
+        },
+        "maskLevel": {
+          "type": "integer"
+        },
+        "ease": {
+          "type": "integer"
+        },
+        "src": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "x0",
+        "y0",
+        "x1",
+        "y1",
+        "w",
+        "h",
+        "alpha",
+        "maskLevel",
+        "src"
+      ]
+    },
+    "Video": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Video"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "x": {
+          "type": "integer"
+        },
+        "y": {
+          "type": "integer"
+        },
+        "w": {
+          "type": "integer"
+        },
+        "h": {
+          "type": "integer"
+        },
+        "alpha": {
+          "type": "integer"
+        },
+        "p7": {
+          "type": "integer"
+        },
+        "p8": {
+          "type": "integer"
+        },
+        "p9": {
+          "type": "integer"
+        },
+        "p10": {
+          "type": "integer"
+        },
+        "loopFlag": {
+          "type": "integer"
+        },
+        "src": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "w",
+        "h",
+        "alpha",
+        "p7",
+        "p8",
+        "p9",
+        "p10",
+        "loopFlag",
+        "src"
+      ]
+    },
+    "Mesh3D": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Mesh3D"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "ease": {
+          "type": "integer"
+        },
+        "p3": {
+          "type": "integer"
+        },
+        "p4": {
+          "type": "integer"
+        },
+        "p5": {
+          "type": "integer"
+        },
+        "p6": {
+          "type": "integer"
+        },
+        "p7": {
+          "type": "integer"
+        },
+        "c0": {
+          "type": "integer"
+        },
+        "c1": {
+          "type": "integer"
+        },
+        "c2": {
+          "type": "integer"
+        },
+        "c3": {
+          "type": "integer"
+        },
+        "c4": {
+          "type": "integer"
+        },
+        "c5": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "p3",
+        "p4",
+        "p5",
+        "p6",
+        "p7",
+        "c0",
+        "c1",
+        "c2",
+        "c3",
+        "c4",
+        "c5"
+      ]
+    },
+    "Noise": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Noise"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "seed": {
+          "type": "integer"
+        },
+        "p3": {
+          "type": "integer"
+        },
+        "c0": {
+          "type": "integer"
+        },
+        "c1": {
+          "type": "integer"
+        },
+        "c2": {
+          "type": "integer"
+        },
+        "c3": {
+          "type": "integer"
+        },
+        "c4": {
+          "type": "integer"
+        },
+        "c5": {
+          "type": "integer"
+        },
+        "ease": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seed",
+        "p3",
+        "c0",
+        "c1",
+        "c2",
+        "c3",
+        "c4",
+        "c5"
+      ]
+    },
+    "Leak": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Leak"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "seed": {
+          "type": "integer"
+        },
+        "c0": {
+          "type": "integer"
+        },
+        "c1": {
+          "type": "integer"
+        },
+        "c2": {
+          "type": "integer"
+        },
+        "c3": {
+          "type": "integer"
+        },
+        "c4": {
+          "type": "integer"
+        },
+        "c5": {
+          "type": "integer"
+        },
+        "ease": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seed",
+        "c0",
+        "c1",
+        "c2",
+        "c3",
+        "c4",
+        "c5"
+      ]
+    },
+    "Lut": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Lut"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "lutId": {
+          "type": "integer"
+        },
+        "strength": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "lutId",
+        "strength"
+      ]
+    },
+    "Sprite": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Sprite"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "p2": {
+          "type": "integer"
+        },
+        "p3": {
+          "type": "integer"
+        },
+        "p4": {
+          "type": "integer"
+        },
+        "p5": {
+          "type": "integer"
+        },
+        "p6": {
+          "type": "integer"
+        },
+        "p7": {
+          "type": "integer"
+        },
+        "p8": {
+          "type": "integer"
+        },
+        "r": {
+          "type": "integer"
+        },
+        "g": {
+          "type": "integer"
+        },
+        "b": {
+          "type": "integer"
+        },
+        "ease": {
+          "type": "integer"
+        },
+        "src": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "p2",
+        "p3",
+        "p4",
+        "p5",
+        "p6",
+        "p7",
+        "p8",
+        "r",
+        "g",
+        "b",
+        "src"
+      ]
+    },
+    "Fade": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Fade"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "r": {
+          "type": "integer"
+        },
+        "g": {
+          "type": "integer"
+        },
+        "b": {
+          "type": "integer"
+        },
+        "alpha0": {
+          "type": "integer"
+        },
+        "alpha1": {
+          "type": "integer"
+        },
+        "ease": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "r",
+        "g",
+        "b",
+        "alpha0",
+        "alpha1"
+      ]
+    },
+    "Grain": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Grain"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "amount": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "amount"
+      ]
+    },
+    "MeshBg": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "MeshBg"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "c0": {
+          "type": "integer"
+        },
+        "c1": {
+          "type": "integer"
+        },
+        "c2": {
+          "type": "integer"
+        },
+        "c3": {
+          "type": "integer"
+        },
+        "c4": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "c0",
+        "c1",
+        "c2",
+        "c3",
+        "c4"
+      ]
+    },
+    "Orb": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Orb"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "p2": {
+          "type": "integer"
+        },
+        "p3": {
+          "type": "integer"
+        },
+        "p4": {
+          "type": "integer"
+        },
+        "p5": {
+          "type": "integer"
+        },
+        "p6": {
+          "type": "integer"
+        },
+        "p7": {
+          "type": "integer"
+        },
+        "p8": {
+          "type": "integer"
+        },
+        "p9": {
+          "type": "integer"
+        },
+        "c0": {
+          "type": "integer"
+        },
+        "c1": {
+          "type": "integer"
+        },
+        "c2": {
+          "type": "integer"
+        },
+        "c3": {
+          "type": "integer"
+        },
+        "ease": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "p2",
+        "p3",
+        "p4",
+        "p5",
+        "p6",
+        "p7",
+        "p8",
+        "p9",
+        "c0",
+        "c1",
+        "c2",
+        "c3"
+      ]
+    },
+    "HexRadar": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "HexRadar"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "p2": {
+          "type": "integer"
+        },
+        "p3": {
+          "type": "integer"
+        },
+        "p4": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "p2",
+        "p3",
+        "p4"
+      ]
+    },
+    "Waveform": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Waveform"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "p2": {
+          "type": "integer"
+        },
+        "p3": {
+          "type": "integer"
+        },
+        "p4": {
+          "type": "integer"
+        },
+        "p5": {
+          "type": "integer"
+        },
+        "c0": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "p2",
+        "p3",
+        "p4",
+        "p5",
+        "c0"
+      ]
+    },
+    "Rain": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Rain"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "p2": {
+          "type": "integer"
+        },
+        "p3": {
+          "type": "integer"
+        },
+        "c0": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "p2",
+        "p3",
+        "c0"
+      ]
+    },
+    "Sparkle": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Sparkle"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "p2": {
+          "type": "integer"
+        },
+        "p3": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "p2",
+        "p3"
+      ]
+    },
+    "Caption": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Caption"
+        },
+        "start": {
+          "type": "integer"
+        },
+        "end": {
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ]
+    },
+    "Audio": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Audio"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "freqStartHz": {
+          "type": "integer"
+        },
+        "freqEndHz": {
+          "type": "integer"
+        },
+        "amp": {
+          "type": "integer"
+        },
+        "waveform": {
+          "type": "integer"
+        },
+        "panPct": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "freqStartHz",
+        "freqEndHz",
+        "amp",
+        "waveform",
+        "panPct"
+      ]
+    },
+    "AudioFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "AudioFile"
+        },
+        "start": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "trim": {
+          "type": "integer"
+        },
+        "volumePct": {
+          "type": "integer"
+        },
+        "panPct": {
+          "type": "integer"
+        },
+        "src": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "trim",
+        "volumePct",
+        "panPct",
+        "src"
+      ]
+    },
+    "Score": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Score"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "dur": {
+          "type": "integer"
+        },
+        "bpm": {
+          "type": "integer"
+        },
+        "volumePct": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bpm",
+        "volumePct"
+      ]
+    },
+    "Sequence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Sequence"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "durationInFrames": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "premountFor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "postmountFor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "layout": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "children"
+      ]
+    },
+    "Series": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Series"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/seriesChild"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "children"
+      ]
+    },
+    "SeriesSequence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "SeriesSequence"
+        },
+        "durationInFrames": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "durationInFrames",
+        "children"
+      ]
+    },
+    "Loop": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Loop"
+        },
+        "durationInFrames": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "times": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "durationInFrames",
+        "children"
+      ]
+    },
+    "Freeze": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Freeze"
+        },
+        "frame": {
+          "type": "integer"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "frame",
+        "children"
+      ]
+    },
+    "TransitionSeries": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "TransitionSeries"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tsChild"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "children"
+      ]
+    },
+    "TransitionSeriesSequence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "TransitionSeriesSequence"
+        },
+        "durationInFrames": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "durationInFrames",
+        "children"
+      ]
+    },
+    "TransitionSeriesTransition": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "TransitionSeriesTransition"
+        },
+        "presentation": {
+          "type": "string",
+          "enum": [
+            "fade",
+            "slide",
+            "wipe",
+            "flip",
+            "clockWipe",
+            "iris",
+            "cube",
+            "none"
+          ]
+        },
+        "timing": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "linear",
+                "spring"
+              ]
+            },
+            "durationInFrames": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "type",
+            "durationInFrames"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "presentation",
+        "timing"
+      ]
+    },
+    "AbsoluteFill": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "AbsoluteFill"
+        },
+        "style": {
+          "type": "object"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "children"
+      ]
+    },
+    "node": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Layer"
+        },
+        {
+          "$ref": "#/$defs/Bg"
+        },
+        {
+          "$ref": "#/$defs/Glow"
+        },
+        {
+          "$ref": "#/$defs/Rect"
+        },
+        {
+          "$ref": "#/$defs/Circle"
+        },
+        {
+          "$ref": "#/$defs/Star"
+        },
+        {
+          "$ref": "#/$defs/Ring"
+        },
+        {
+          "$ref": "#/$defs/Bar"
+        },
+        {
+          "$ref": "#/$defs/Blur"
+        },
+        {
+          "$ref": "#/$defs/Img"
+        },
+        {
+          "$ref": "#/$defs/Text"
+        },
+        {
+          "$ref": "#/$defs/VText"
+        },
+        {
+          "$ref": "#/$defs/ImgMask"
+        },
+        {
+          "$ref": "#/$defs/Video"
+        },
+        {
+          "$ref": "#/$defs/Mesh3D"
+        },
+        {
+          "$ref": "#/$defs/Noise"
+        },
+        {
+          "$ref": "#/$defs/Leak"
+        },
+        {
+          "$ref": "#/$defs/Lut"
+        },
+        {
+          "$ref": "#/$defs/Sprite"
+        },
+        {
+          "$ref": "#/$defs/Fade"
+        },
+        {
+          "$ref": "#/$defs/Grain"
+        },
+        {
+          "$ref": "#/$defs/MeshBg"
+        },
+        {
+          "$ref": "#/$defs/Orb"
+        },
+        {
+          "$ref": "#/$defs/HexRadar"
+        },
+        {
+          "$ref": "#/$defs/Waveform"
+        },
+        {
+          "$ref": "#/$defs/Rain"
+        },
+        {
+          "$ref": "#/$defs/Sparkle"
+        },
+        {
+          "$ref": "#/$defs/Caption"
+        },
+        {
+          "$ref": "#/$defs/Audio"
+        },
+        {
+          "$ref": "#/$defs/AudioFile"
+        },
+        {
+          "$ref": "#/$defs/Score"
+        },
+        {
+          "$ref": "#/$defs/Sequence"
+        },
+        {
+          "$ref": "#/$defs/Series"
+        },
+        {
+          "$ref": "#/$defs/SeriesSequence"
+        },
+        {
+          "$ref": "#/$defs/Loop"
+        },
+        {
+          "$ref": "#/$defs/Freeze"
+        },
+        {
+          "$ref": "#/$defs/TransitionSeries"
+        },
+        {
+          "$ref": "#/$defs/TransitionSeriesSequence"
+        },
+        {
+          "$ref": "#/$defs/TransitionSeriesTransition"
+        },
+        {
+          "$ref": "#/$defs/AbsoluteFill"
+        }
+      ]
+    },
+    "leaf": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Layer"
+        },
+        {
+          "$ref": "#/$defs/Bg"
+        },
+        {
+          "$ref": "#/$defs/Glow"
+        },
+        {
+          "$ref": "#/$defs/Rect"
+        },
+        {
+          "$ref": "#/$defs/Circle"
+        },
+        {
+          "$ref": "#/$defs/Star"
+        },
+        {
+          "$ref": "#/$defs/Ring"
+        },
+        {
+          "$ref": "#/$defs/Bar"
+        },
+        {
+          "$ref": "#/$defs/Blur"
+        },
+        {
+          "$ref": "#/$defs/Img"
+        },
+        {
+          "$ref": "#/$defs/Text"
+        },
+        {
+          "$ref": "#/$defs/VText"
+        },
+        {
+          "$ref": "#/$defs/ImgMask"
+        },
+        {
+          "$ref": "#/$defs/Video"
+        },
+        {
+          "$ref": "#/$defs/Mesh3D"
+        },
+        {
+          "$ref": "#/$defs/Noise"
+        },
+        {
+          "$ref": "#/$defs/Leak"
+        },
+        {
+          "$ref": "#/$defs/Lut"
+        },
+        {
+          "$ref": "#/$defs/Sprite"
+        },
+        {
+          "$ref": "#/$defs/Fade"
+        },
+        {
+          "$ref": "#/$defs/Grain"
+        },
+        {
+          "$ref": "#/$defs/MeshBg"
+        },
+        {
+          "$ref": "#/$defs/Orb"
+        },
+        {
+          "$ref": "#/$defs/HexRadar"
+        },
+        {
+          "$ref": "#/$defs/Waveform"
+        },
+        {
+          "$ref": "#/$defs/Rain"
+        },
+        {
+          "$ref": "#/$defs/Sparkle"
+        },
+        {
+          "$ref": "#/$defs/Caption"
+        },
+        {
+          "$ref": "#/$defs/Audio"
+        },
+        {
+          "$ref": "#/$defs/AudioFile"
+        },
+        {
+          "$ref": "#/$defs/Score"
+        }
+      ]
+    },
+    "seriesChild": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/SeriesSequence"
+        },
+        {
+          "$ref": "#/$defs/Sequence"
+        }
+      ]
+    },
+    "tsChild": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/TransitionSeriesSequence"
+        },
+        {
+          "$ref": "#/$defs/TransitionSeriesTransition"
+        }
+      ]
+    }
+  },
+  "required": [
+    "schema",
+    "width",
+    "height",
+    "fps",
+    "durationInFrames"
+  ],
+  "anyOf": [
+    {
+      "required": [
+        "root"
+      ]
+    },
+    {
+      "required": [
+        "layers"
+      ]
+    }
+  ]
+}

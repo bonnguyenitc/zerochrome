@@ -1,0 +1,243 @@
+//! Deterministic Q16.16 fixed-point math, integer square roots and trig for paths.
+//!
+//! Angles are measured in turns, Q16.16 (65536 = one full turn), matching
+//! `remotion_animate::trig`. All routines are pure integer arithmetic so the
+//! crate proves and runs identically on every x86-64 host.
+
+pub const SCALE_Q16: i64 = 65536;
+pub const HALF_Q16: i64 = 32768;
+pub const QTR_Q16: i64 = 16384;
+pub const TURN_Q16: i64 = 65536;
+
+const OCT_Q16: i64 = 8192;
+const PI_QTR_RAD_Q16: i64 = 51472;
+const TAN_PI8_Q16: i64 = 27146;
+const RAD_TO_TURN_NUM: i64 = 2670177;
+const RAD_TO_TURN_SHIFT: i64 = 16777216;
+const TWO_PI_Q16: i64 = 411775;
+
+#[total]
+pub fn abs_i64(x: i64) -> i64 {
+    if x < 0 {
+        -x
+    } else {
+        x
+    }
+}
+
+#[total]
+pub fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+#[total]
+pub fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+#[total]
+pub fn clamp_q16(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// Q16.16 multiply with round-to-nearest (ties away from zero).
+#[total]
+pub fn qmul(a: i64, b: i64) -> i64 {
+    let p = a * b;
+    if p >= 0 {
+        (p + 32768) / 65536
+    } else {
+        -((-p + 32768) / 65536)
+    }
+}
+
+/// Q16.16 divide with round-to-nearest; returns 0 when `b == 0`.
+#[total]
+pub fn qdiv(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return 0;
+    }
+    let neg = if a < 0 {
+        if b > 0 { true } else { false }
+    } else {
+        if b < 0 { true } else { false }
+    };
+    let an = abs_i64(a) * SCALE_Q16;
+    let bd = abs_i64(b);
+    let q = (an + bd / 2) / bd;
+    if neg { -q } else { q }
+}
+
+/// Integer square root floor of a `u64` by overflow-safe Newton iteration.
+/// Satisfies `r*r <= n < (r+1)*(r+1)`.
+#[total]
+pub fn isqrt_u64(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let mut x: u64 = n;
+    let mut y: u64 = x / 2 + (x % 2);
+    while y < x {
+        x = y;
+        let q: u64 = n / x;
+        y = x / 2 + q / 2 + ((x % 2) + (q % 2)) / 2;
+    }
+    x
+}
+
+/// Square root of a non-negative Q16.16 value, returning Q16.16.
+#[total]
+pub fn qsqrt(x: i64) -> i64 {
+    if x <= 0 {
+        return 0;
+    }
+    let n = (x as u64) * 65536u64;
+    isqrt_u64(n) as i64
+}
+
+#[total]
+fn sin_poly(x: i64) -> i64 {
+    let x2 = qmul(x, x);
+    let mut p: i64 = -13;
+    p = 546 + qmul(p, x2);
+    p = -10923 + qmul(p, x2);
+    p = 65536 + qmul(p, x2);
+    qmul(p, x)
+}
+
+#[total]
+fn cos_poly(x: i64) -> i64 {
+    let x2 = qmul(x, x);
+    let mut p: i64 = -91;
+    p = 2731 + qmul(p, x2);
+    p = -32768 + qmul(p, x2);
+    p = 65536 + qmul(p, x2);
+    p
+}
+
+/// Returns `(sin, cos)` of an angle in turns Q16.16 (max error < 2 Q16 units).
+#[total]
+pub fn sincos_turn(angle: i64) -> (i64, i64) {
+    let rem = angle % TURN_Q16;
+    let a = if rem < 0 { rem + TURN_Q16 } else { rem };
+    let q = a / QTR_Q16;
+    let r = a % QTR_Q16;
+    let mut u: i64 = 0;
+    let mut v: i64 = 0;
+    if r <= OCT_Q16 {
+        let x = (r * PI_QTR_RAD_Q16) / OCT_Q16;
+        u = sin_poly(x);
+        v = cos_poly(x);
+    } else {
+        let x = ((QTR_Q16 - r) * PI_QTR_RAD_Q16) / OCT_Q16;
+        u = cos_poly(x);
+        v = sin_poly(x);
+    }
+    if q == 0 {
+        (u, v)
+    } else if q == 1 {
+        (v, -u)
+    } else if q == 2 {
+        (-u, -v)
+    } else {
+        (-v, u)
+    }
+}
+
+#[total]
+pub fn qsin_turn(angle: i64) -> i64 {
+    let (s, _) = sincos_turn(angle);
+    s
+}
+
+#[total]
+pub fn qcos_turn(angle: i64) -> i64 {
+    let (_, c) = sincos_turn(angle);
+    c
+}
+
+/// atan(t) in Q16.16 radians for |t| <= tan(pi/8), Taylor through t^13.
+#[total]
+fn atan_small_rad(r: i64) -> i64 {
+    let r2 = qmul(r, r);
+    let mut p: i64 = 5041;
+    p = -5958 + qmul(p, r2);
+    p = 7282 + qmul(p, r2);
+    p = -9362 + qmul(p, r2);
+    p = 13107 + qmul(p, r2);
+    p = -21845 + qmul(p, r2);
+    p = 65536 + qmul(p, r2);
+    qmul(p, r)
+}
+
+/// atan of a non-negative Q16 ratio in [0, 1], returning Q16.16 radians.
+#[total]
+fn atan_ratio_rad(r: i64) -> i64 {
+    if r > TAN_PI8_Q16 {
+        let s = qdiv(r - SCALE_Q16, r + SCALE_Q16);
+        PI_QTR_RAD_Q16 + atan_small_rad(s)
+    } else {
+        atan_small_rad(r)
+    }
+}
+
+#[total]
+fn rad_to_turn_q16(rad_q16: i64) -> i64 {
+    (rad_q16 * RAD_TO_TURN_NUM) / RAD_TO_TURN_SHIFT
+}
+
+/// atan2(y, x) in signed turns Q16.16, range (-32768, 32768].
+#[total]
+pub fn qatan2_turn(y: i64, x: i64) -> i64 {
+    if x == 0 && y == 0 {
+        return 0;
+    }
+    let ax = abs_i64(x);
+    let ay = abs_i64(y);
+    let a = if ay <= ax {
+        if ax == 0 {
+            QTR_Q16
+        } else {
+            rad_to_turn_q16(atan_ratio_rad(qdiv(ay, ax)))
+        }
+    } else {
+        if ay == 0 {
+            0
+        } else {
+            QTR_Q16 - rad_to_turn_q16(atan_ratio_rad(qdiv(ax, ay)))
+        }
+    };
+    if x >= 0 {
+        if y >= 0 { a } else { -a }
+    } else {
+        if y >= 0 { HALF_Q16 - a } else { -HALF_Q16 + a }
+    }
+}
+
+/// Converts an angle difference in turns Q16.16 to radians Q16.16.
+#[total]
+pub fn turn_to_rad_q16(turns: i64) -> i64 {
+    (turns * TWO_PI_Q16) / 65536
+}
+
+/// Floor division by 65536 for any signed Q16 value.
+#[total]
+pub fn floor_div_q16(x: i64) -> i64 {
+    if x >= 0 {
+        x / SCALE_Q16
+    } else {
+        -((-x + SCALE_Q16 - 1) / SCALE_Q16)
+    }
+}
+
+/// Ceiling division by 65536 for any signed Q16 value.
+#[total]
+pub fn ceil_div_q16(x: i64) -> i64 {
+    -floor_div_q16(-x)
+}

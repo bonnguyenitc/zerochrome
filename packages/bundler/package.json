@@ -1,0 +1,13 @@
+{
+  "name": "@remotion-rattle/bundler",
+  "version": "0.1.0",
+  "description": "Self-contained bundler for Remotion-Rattle .rscene/.json compositions",
+  "main": "index.js",
+  "license": "MIT",
+  "files": [
+    "index.js"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

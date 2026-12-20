@@ -1,0 +1,142 @@
+#![targets("x86_64-linux")]
+
+//! Unified pure-Rattle P1/P3 cross-crate integration harness.
+//! Links all 9 pure-Rattle crates into ONE native ELF and executes kernels from each,
+//! self-checking known exact identities and emitting a deterministic hex checksum line.
+
+use std::io::write;
+use remotion_math4::{spring_default_cfg, spring_q16, bezier_q16, random_remotion_q16};
+use remotion_paths2::seg_len;
+use remotion_rgba2::{px_from_straight, rgba_clear, blend_channel_q16};
+use remotion_dsp4::{sample_boundary, isqrt_u64};
+use remotion_imgcodec::{crc32_ieee, adler32};
+use remotion_img2::{jpeg_extend, zigzag_at};
+use remotion_fonts::{read_be_u16, read_be_u32};
+use remotion_layout::{utf8_codepoint_count, count_lines};
+use remotion_3d_v2::{q16_mul, vec3, vec3_dot};
+
+fn mix_acc(acc: u64, v: u64) -> u64 {
+    acc.wrapping_mul(0x9E3779B97F4A7C15u64).wrapping_add(v.wrapping_add(0x517CC1B727220A95u64))
+}
+
+fn main() -> u8 {
+    let crc_v = crc32_ieee(b"123456789");
+    if (crc_v as u64) != 3421780262 {
+        return 2;
+    }
+    let adl_v = adler32(b"Wikipedia");
+    if adl_v == 0 {
+        return 2;
+    }
+
+    let b2 = [18u8, 52u8];
+    let bu16 = read_be_u16(&b2, 0);
+    if bu16 != 4660 {
+        return 3;
+    }
+    let b4 = [1u8, 2u8, 3u8, 4u8];
+    let bu32 = read_be_u32(&b4, 0);
+    if bu32 != 16909060 {
+        return 3;
+    }
+
+    let s_len = seg_len(0, 0, 131072, 0);
+    if s_len != 131072 {
+        return 4;
+    }
+
+    let cp_count = utf8_codepoint_count(b"hello world");
+    if cp_count != 11 {
+        return 5;
+    }
+    let n_lines = count_lines(b"line1\nline2");
+    if n_lines != 2 {
+        return 5;
+    }
+
+    let cfg = spring_default_cfg();
+    let sv = spring_q16(32768, 30, cfg);
+    let bz = bezier_q16(32768, 10923, 0, 54613, 65536);
+    if bz < 0 || bz > 65536 {
+        return 6;
+    }
+    let rnd = random_remotion_q16(b"unified");
+
+    let px = px_from_straight(200u8, 100u8, 50u8, 128u8);
+    let mut pix = [0u8; 16];
+    rgba_clear(&mut pix, 2, 2, px);
+    if pix[0] > pix[3] || pix[1] > pix[3] || pix[2] > pix[3] {
+        return 7;
+    }
+    let blend_v = blend_channel_q16(0u8, 32768, 49152);
+
+    let sb = sample_boundary(17982, 48000, 30000, 1001);
+    if sb == 0 || sb < 28790000u64 || sb > 28810000u64 {
+        return 8;
+    }
+    let sq = isqrt_u64(65536u64);
+    if sq != 256u64 {
+        return 8;
+    }
+
+    let je = jpeg_extend(2i32, 3u32);
+    if je != -5 {
+        return 9;
+    }
+    let je_pos = jpeg_extend(5i32, 3u32);
+    if je_pos != 5 {
+        return 9;
+    }
+    let zz = zigzag_at(0);
+
+    let qm = q16_mul(65536, 32768);
+    if qm != 32768 {
+        return 10;
+    }
+    let vd = vec3_dot(vec3(65536, 0, 0), vec3(0, 65536, 0));
+    if vd != 0 {
+        return 10;
+    }
+
+    let mut acc: u64 = 0x123456789ABCDEF0u64;
+    acc = mix_acc(acc, crc_v as u64);
+    acc = mix_acc(acc, adl_v as u64);
+    acc = mix_acc(acc, bu16 as u64);
+    acc = mix_acc(acc, bu32 as u64);
+    acc = mix_acc(acc, s_len as u64);
+    acc = mix_acc(acc, cp_count as u64);
+    acc = mix_acc(acc, n_lines as u64);
+    acc = mix_acc(acc, sv as u64);
+    acc = mix_acc(acc, bz as u64);
+    acc = mix_acc(acc, rnd as u64);
+    acc = mix_acc(acc, pix[0] as u64);
+    acc = mix_acc(acc, blend_v as u64);
+    acc = mix_acc(acc, sb);
+    acc = mix_acc(acc, sq);
+    acc = mix_acc(acc, (je as i64) as u64);
+    acc = mix_acc(acc, je_pos as u64);
+    acc = mix_acc(acc, zz as u64);
+    acc = mix_acc(acc, qm as u64);
+    acc = mix_acc(acc, vd as u64);
+
+    // Format 16 hex digits via pure u64 div/mod (no variable shift type ambiguity)
+    let mut outb = [48u8; 25];
+    outb[0] = 85u8; outb[1] = 78u8; outb[2] = 73u8; outb[3] = 70u8;
+    outb[4] = 73u8; outb[5] = 69u8; outb[6] = 68u8; outb[7] = 58u8;
+    let mut rem = acc;
+    let mut i: usize = 0;
+    while i < 16 {
+        let nib = (rem % 16u64) as u8;
+        let ch = if nib < 10u8 { 48u8 + nib } else { 87u8 + nib };
+        outb[23 - i] = ch;
+        rem = rem / 16u64;
+        i += 1;
+    }
+    outb[24] = 10u8;
+    match write(1, &outb) {
+        Ok(n_written) => {
+            if n_written == 25 { 0 } else { 11 }
+        }
+        Err(e_code) => 12,
+    }
+}

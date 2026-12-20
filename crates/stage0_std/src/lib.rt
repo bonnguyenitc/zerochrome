@@ -1,0 +1,50 @@
+//! Minimal stage0 `std` I/O shim exposing `std::io::write` via Linux syscall.
+//!
+//! Used by `scripts/build-stage0.sh` so `remotion_cli` compiles cleanly through
+//! Rattle's stage0 compiler without loading the 17 GiB full `std` crate.
+//! Under Bazel (`BUILD.bazel`), `remotion_cli` links `@rattle//library/std` directly.
+//!
+//! P0 extensions:
+//! - `std::arena`: non-moving slab arena over proved `map_pages` / `unmap_pages`.
+//! - `std::env`: `argc` / `argv` from loader `inputs()` intrinsic.
+//! - `std::fs`: dirfd-confined (`RESOLVE_IN_ROOT` / `RESOLVE_BENEATH` equivalent)
+//!   `openat` + `O_NOFOLLOW` + `fstat` + `pread64` asset I/O with path-escape codes.
+
+#![targets("x86_64-linux")]
+
+pub mod arena;
+pub mod env;
+pub mod fs;
+pub mod sys;
+
+pub mod io {
+    #[derive(Copy, Clone)]
+    pub struct Errno {
+        pub code: i32,
+    }
+
+    #[system_call = "write"]
+    unsafe fn sys_write(fd: u32, bytes: *const u8, size: usize) -> isize;
+
+    #[system_call = "read"]
+    unsafe fn sys_read(fd: u32, buf: *mut u8, size: usize) -> isize;
+
+    pub fn write(fd: u32, bytes: &[u8]) -> Result<usize, Errno> {
+        let res = unsafe { sys_write(fd, bytes.as_ptr(), bytes.len()) };
+        if res < 0 {
+            Err(Errno { code: (-res) as i32 })
+        } else {
+            Ok(res as usize)
+        }
+    }
+
+    pub fn read(fd: u32, buf: &mut [u8]) -> Result<usize, Errno> {
+        let len = buf.len();
+        let res = unsafe { sys_read(fd, buf.as_mut_ptr(), len) };
+        if res < 0 {
+            Err(Errno { code: (-res) as i32 })
+        } else {
+            Ok(res as usize)
+        }
+    }
+}

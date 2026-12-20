@@ -1,0 +1,290 @@
+//! Chroma upsampling (libjpeg-compatible h2v1/h1v2/h2v2 triangle filters)
+//! and integer color conversion (gray, YCbCr Q16.16, CMYK/YCCK) to RGBA32.
+
+use crate::jmeta::{G_ADOBE, G_H, G_HMAX, G_NCOMP, G_VMAX, G_W, M_CH, M_CW, M_H, M_POFF, M_STRIDE,
+    M_V};
+
+#[total]
+fn clamp_u8_value(v: i32) -> u8 {
+    if v <= 0 {
+        0
+    } else if v >= 255 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+#[total]
+fn clamp_idx(v: usize, lim: usize) -> usize {
+    if lim == 0 {
+        0
+    } else if v >= lim {
+        lim - 1
+    } else {
+        v
+    }
+}
+
+#[total]
+fn plane_at(planes: &[u8], poff: usize, cw: usize, ch: usize, xx: usize, yy: usize) -> i32 {
+    if cw == 0 || ch == 0 || xx >= cw || yy >= ch {
+        return 0;
+    }
+    let idx = poff + yy * cw + xx;
+    if idx < planes.len() {
+        planes[idx] as i32
+    } else {
+        0
+    }
+}
+
+#[total]
+fn classify_kind(hs: usize, vs: usize, hmax: usize, vmax: usize) -> i32 {
+    if hs == hmax && vs == vmax {
+        0
+    } else if hmax == 2 * hs && vs == vmax {
+        1
+    } else if hs == hmax && vmax == 2 * vs {
+        2
+    } else if hmax == 2 * hs && vmax == 2 * vs {
+        3
+    } else {
+        4
+    }
+}
+
+#[total]
+fn sample_h2v1(planes: &[u8], poff: usize, cw: usize, ch: usize, x: usize, y: usize) -> i32 {
+    if cw <= 2 || x >= 2 * cw {
+        let j = clamp_idx(x / 2, cw);
+        return plane_at(planes, poff, cw, ch, j, clamp_idx(y, ch));
+    }
+    let r = clamp_idx(y, ch);
+    if x == 0 {
+        return plane_at(planes, poff, cw, ch, 0, r);
+    }
+    if x == 2 * cw - 1 {
+        return plane_at(planes, poff, cw, ch, cw - 1, r);
+    }
+    if x == 1 {
+        return (3 * plane_at(planes, poff, cw, ch, 0, r) + plane_at(planes, poff, cw, ch, 1, r) + 2) >> 2;
+    }
+    if x == 2 * cw - 2 {
+        return (3 * plane_at(planes, poff, cw, ch, cw - 1, r) + plane_at(planes, poff, cw, ch, cw - 2, r) + 1) >> 2;
+    }
+    let j = x >> 1;
+    if (x & 1) == 0 {
+        (3 * plane_at(planes, poff, cw, ch, j, r) + plane_at(planes, poff, cw, ch, j - 1, r) + 1) >> 2
+    } else {
+        (3 * plane_at(planes, poff, cw, ch, j, r) + plane_at(planes, poff, cw, ch, j + 1, r) + 2) >> 2
+    }
+}
+
+#[total]
+fn sample_h1v2(planes: &[u8], poff: usize, cw: usize, ch: usize, x: usize, y: usize) -> i32 {
+    let r = clamp_idx(y >> 1, ch);
+    let rb: usize;
+    let bias: i32;
+    if (y & 1) == 0 {
+        rb = if r > 0 { r - 1 } else { r };
+        bias = 1;
+    } else {
+        rb = if r + 1 < ch { r + 1 } else { r };
+        bias = 2;
+    }
+    let xx = clamp_idx(x, cw);
+    (3 * plane_at(planes, poff, cw, ch, xx, r) + plane_at(planes, poff, cw, ch, xx, rb) + bias) >> 2
+}
+
+#[total]
+fn h2v2_sum(planes: &[u8], poff: usize, cw: usize, ch: usize, i: usize, r: usize, rb: usize) -> i32 {
+    let ii = clamp_idx(i, cw);
+    3 * plane_at(planes, poff, cw, ch, ii, r) + plane_at(planes, poff, cw, ch, ii, rb)
+}
+
+#[total]
+fn sample_h2v2(planes: &[u8], poff: usize, cw: usize, ch: usize, x: usize, y: usize) -> i32 {
+    let r = clamp_idx(y >> 1, ch);
+    let rb: usize;
+    if (y & 1) == 0 {
+        rb = if r > 0 { r - 1 } else { r };
+    } else {
+        rb = if r + 1 < ch { r + 1 } else { r };
+    }
+    if cw <= 2 || x >= 2 * cw {
+        let j = clamp_idx(x / 2, cw);
+        let c0 = 3 * plane_at(planes, poff, cw, ch, j, r) + plane_at(planes, poff, cw, ch, j, rb);
+        return (c0 + 2) >> 2;
+    }
+    if x == 0 {
+        return (h2v2_sum(planes, poff, cw, ch, 0, r, rb) * 4 + 8) >> 4;
+    }
+    if x == 2 * cw - 1 {
+        return (h2v2_sum(planes, poff, cw, ch, cw - 1, r, rb) * 4 + 7) >> 4;
+    }
+    if x == 1 {
+        return (h2v2_sum(planes, poff, cw, ch, 0, r, rb) * 3 + h2v2_sum(planes, poff, cw, ch, 1, r, rb) + 7) >> 4;
+    }
+    if x == 2 * cw - 2 {
+        return (h2v2_sum(planes, poff, cw, ch, cw - 1, r, rb) * 3 + h2v2_sum(planes, poff, cw, ch, cw - 2, r, rb) + 8) >> 4;
+    }
+    let j = x >> 1;
+    if (x & 1) == 0 {
+        (h2v2_sum(planes, poff, cw, ch, j, r, rb) * 3 + h2v2_sum(planes, poff, cw, ch, j - 1, r, rb) + 8) >> 4
+    } else {
+        (h2v2_sum(planes, poff, cw, ch, j, r, rb) * 3 + h2v2_sum(planes, poff, cw, ch, j + 1, r, rb) + 7) >> 4
+    }
+}
+
+#[total]
+fn sample_plane(planes: &[u8], poff: usize, cw: usize, ch: usize, kind: i32, hs: usize, vs: usize, hmax: usize, vmax: usize, x: usize, y: usize) -> i32 {
+    if kind == 0 {
+        return plane_at(planes, poff, cw, ch, clamp_idx(x, cw), clamp_idx(y, ch));
+    }
+    if kind == 1 {
+        return sample_h2v1(planes, poff, cw, ch, x, y);
+    }
+    if kind == 2 {
+        return sample_h1v2(planes, poff, cw, ch, x, y);
+    }
+    if kind == 3 {
+        return sample_h2v2(planes, poff, cw, ch, x, y);
+    }
+    if hmax == 0 || vmax == 0 {
+        return 0;
+    }
+    let sx = clamp_idx((x * hs) / hmax, cw);
+    let sy = clamp_idx((y * vs) / vmax, ch);
+    plane_at(planes, poff, cw, ch, sx, sy)
+}
+
+#[total]
+fn sample_comp(meta: &[i32], planes: &[u8], ci: usize, x: usize, y: usize) -> i32 {
+    let base = ci * M_STRIDE;
+    let hs = meta[base + M_H] as usize;
+    let vs = meta[base + M_V] as usize;
+    let hmax = meta[G_HMAX] as usize;
+    let vmax = meta[G_VMAX] as usize;
+    let cw = meta[base + M_CW] as usize;
+    let ch = meta[base + M_CH] as usize;
+    let poff = meta[base + M_POFF] as usize;
+    let kind = classify_kind(hs, vs, hmax, vmax);
+    sample_plane(planes, poff, cw, ch, kind, hs, vs, hmax, vmax, x, y)
+}
+
+#[total]
+fn write_px(out_rgba: &mut [u8], off: usize, r: u8, g: u8, b: u8, a: u8) {
+    if off + 3 < out_rgba.len() {
+        out_rgba[off] = r;
+        out_rgba[off + 1] = g;
+        out_rgba[off + 2] = b;
+        out_rgba[off + 3] = a;
+    }
+}
+
+#[total]
+fn convert_gray(meta: &[i32], planes: &[u8], out_rgba: &mut [u8], w: usize, h: usize) {
+    let mut y: usize = 0;
+    while y < h {
+        let mut x: usize = 0;
+        while x < w {
+            let g = climb_sample(meta, planes, x, y);
+            write_px(out_rgba, (y * w + x) * 4, g, g, g, 255);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[total]
+fn climb_sample(meta: &[i32], planes: &[u8], x: usize, y: usize) -> u8 {
+    clamp_u8_value(sample_comp(meta, planes, 0, x, y))
+}
+
+#[total]
+fn ycbcr_pixel(yv: i32, cbv: i32, crv: i32) -> (u8, u8, u8) {
+    let cb = cbv - 128;
+    let cr = crv - 128;
+    let r = yv + ((91881 * cr + 32768) >> 16);
+    let g = yv + ((-22553 * cb - 46801 * cr + 32768) >> 16);
+    let b = yv + ((116130 * cb + 32768) >> 16);
+    (clamp_u8_value(r), clamp_u8_value(g), clamp_u8_value(b))
+}
+
+#[total]
+fn convert_ycbcr(meta: &[i32], planes: &[u8], out_rgba: &mut [u8], w: usize, h: usize) {
+    let mut y: usize = 0;
+    while y < h {
+        let mut x: usize = 0;
+        while x < w {
+            let yv = sample_comp(meta, planes, 0, x, y);
+            let cbv = sample_comp(meta, planes, 1, x, y);
+            let crv = sample_comp(meta, planes, 2, x, y);
+            let (r, g, b) = ycbcr_pixel(yv, cbv, crv);
+            write_px(out_rgba, (y * w + x) * 4, r, g, b, 255);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[total]
+fn cmyk_to_rgb(cv: i32, mv: i32, yv: i32, kv: i32, adobe: i32) -> (u8, u8, u8) {
+    let mut c = cv;
+    let mut m = mv;
+    let mut ych = yv;
+    if adobe == 2 {
+        let (rr, gg, bb) = ycbcr_pixel(cv, mv, yv);
+        c = 255 - (rr as i32);
+        m = 255 - (gg as i32);
+        ych = 255 - (bb as i32);
+    }
+    let r = (c * kv + 127) / 255;
+    let g = (m * kv + 127) / 255;
+    let b = (ych * kv + 127) / 255;
+    (clamp_u8_value(r), clamp_u8_value(g), clamp_u8_value(b))
+}
+
+#[total]
+fn convert_cmyk(meta: &[i32], planes: &[u8], out_rgba: &mut [u8], w: usize, h: usize) {
+    let adobe = meta[G_ADOBE];
+    let mut y: usize = 0;
+    while y < h {
+        let mut x: usize = 0;
+        while x < w {
+            let a = sample_comp(meta, planes, 0, x, y);
+            let b = sample_comp(meta, planes, 1, x, y);
+            let c = sample_comp(meta, planes, 2, x, y);
+            let k = sample_comp(meta, planes, 3, x, y);
+            let (r, g, bl) = cmyk_to_rgb(a, b, c, k, adobe);
+            write_px(out_rgba, (y * w + x) * 4, r, g, bl, 255);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+/// Convert decoded component planes to interleaved RGBA32 bytes.
+#[total]
+pub fn convert_planes_rgba(meta: &[i32], planes: &[u8], out_rgba: &mut [u8]) -> bool {
+    let w = meta[G_W] as usize;
+    let h = meta[G_H] as usize;
+    let nf = meta[G_NCOMP] as usize;
+    if w == 0 || h == 0 || nf < 1 || nf > 4 {
+        return false;
+    }
+    if (w as u64) * (h as u64) * 4 > out_rgba.len() as u64 {
+        return false;
+    }
+    if nf == 1 {
+        convert_gray(meta, planes, out_rgba, w, h);
+    } else if nf == 3 {
+        convert_ycbcr(meta, planes, out_rgba, w, h);
+    } else if nf == 4 {
+        convert_cmyk(meta, planes, out_rgba, w, h);
+    } else {
+        return false;
+    }
+    true
+}

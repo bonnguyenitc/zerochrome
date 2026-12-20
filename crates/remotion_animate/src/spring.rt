@@ -1,0 +1,153 @@
+//! Deterministic damped harmonic oscillator spring physics in Q16.16 fixed-point.
+
+use crate::fixed::{SCALE, div_q16, mul_q16};
+
+const SUBSTEPS: i64 = 4;
+// Settling thresholds: ~0.002 of SCALE in position, ~0.02/s in velocity.
+const POS_EPSILON: i64 = 131;
+const VEL_EPSILON: i64 = 1310;
+
+#[derive(Copy, Clone)]
+pub struct SpringConfig {
+    pub damping_q16: i64,
+    pub stiffness_q16: i64,
+    pub mass_q16: i64,
+    pub overshoot_clamping: bool,
+}
+
+impl SpringConfig {
+    #[total]
+    pub fn default_config() -> SpringConfig {
+        SpringConfig {
+            damping_q16: 10 * SCALE,
+            stiffness_q16: 100 * SCALE,
+            mass_q16: SCALE,
+            overshoot_clamping: false,
+        }
+    }
+
+    #[total]
+    pub fn snappy() -> SpringConfig {
+        SpringConfig {
+            damping_q16: 14 * SCALE,
+            stiffness_q16: 180 * SCALE,
+            mass_q16: SCALE,
+            overshoot_clamping: false,
+        }
+    }
+
+    #[total]
+    pub fn bouncy() -> SpringConfig {
+        SpringConfig {
+            damping_q16: 8 * SCALE,
+            stiffness_q16: 140 * SCALE,
+            mass_q16: SCALE,
+            overshoot_clamping: false,
+        }
+    }
+
+    #[total]
+    pub fn smooth() -> SpringConfig {
+        SpringConfig {
+            damping_q16: 20 * SCALE,
+            stiffness_q16: 100 * SCALE,
+            mass_q16: SCALE,
+            overshoot_clamping: true,
+        }
+    }
+}
+
+#[total]
+fn abs_i64(x: i64) -> i64 {
+    if x < 0 {
+        -x
+    } else {
+        x
+    }
+}
+
+#[total]
+fn spring_dt(fps: u32) -> i64 {
+    let denom = (fps as i64) * SUBSTEPS;
+    if denom <= 0 {
+        0
+    } else {
+        let dt = SCALE / denom;
+        if dt == 0 {
+            1
+        } else {
+            dt
+        }
+    }
+}
+
+#[total]
+fn spring_substep(x: i64, v: i64, dt: i64, config: SpringConfig) -> (i64, i64) {
+    let force_spring = mul_q16(-config.stiffness_q16, x - SCALE);
+    let force_damp = mul_q16(-config.damping_q16, v);
+    let accel = div_q16(force_spring + force_damp, config.mass_q16);
+    let nv = v + mul_q16(accel, dt);
+    let nx = x + mul_q16(nv, dt);
+    if config.overshoot_clamping && nx > SCALE {
+        (SCALE, 0)
+    } else {
+        (nx, nv)
+    }
+}
+
+#[total]
+fn spring_frame(x: i64, v: i64, dt: i64, config: SpringConfig) -> (i64, i64) {
+    let (x1, v1) = spring_substep(x, v, dt, config);
+    let (x2, v2) = spring_substep(x1, v1, dt, config);
+    let (x3, v3) = spring_substep(x2, v2, dt, config);
+    spring_substep(x3, v3, dt, config)
+}
+
+#[total]
+pub fn spring(frame: u32, fps: u32, config: SpringConfig) -> i64
+    ensures at_zero { frame ≡ 0 → result ≡ pos 0 }
+{
+    if frame == 0 || fps == 0 || config.mass_q16 <= 0 {
+        return 0;
+    }
+    let dt = spring_dt(fps);
+    let mut x: i64 = 0;
+    let mut v: i64 = 0;
+    let mut f: u32 = 0;
+    while f < frame {
+        let (nx, nv) = spring_frame(x, v, dt, config);
+        x = nx;
+        v = nv;
+        f += 1;
+    }
+    x
+}
+
+#[total]
+pub fn measure_spring(fps: u32, config: SpringConfig, max_frames: u32) -> u32
+    ensures bounded { result ≤ max_frames }
+{
+    if fps == 0 || config.mass_q16 <= 0 || max_frames == 0 {
+        return 0;
+    }
+    let dt = spring_dt(fps);
+    let mut x: i64 = 0;
+    let mut v: i64 = 0;
+    let mut stable: u32 = 0;
+    let mut f: u32 = 0;
+    while f < max_frames {
+        let (nx, nv) = spring_frame(x, v, dt, config);
+        x = nx;
+        v = nv;
+        f += 1;
+        if abs_i64(x - SCALE) <= POS_EPSILON && abs_i64(v) <= VEL_EPSILON {
+            stable += 1;
+            if stable >= 2 {
+                return f;
+            }
+        } else {
+            stable = 0;
+        }
+    }
+    max_frames
+}

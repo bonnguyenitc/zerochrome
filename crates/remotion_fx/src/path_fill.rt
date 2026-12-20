@@ -1,0 +1,175 @@
+//! Filled SVG path rasterizer flattening Bezier commands into scanline polygons.
+
+use remotion_animate::fixed::{SCALE, mul_q16};
+use remotion_render::canvas::Canvas;
+use remotion_render::color::Rgba;
+use remotion_render::paths::PathCmd;
+use remotion_render::shapes::draw_polygon;
+
+const QUAD_FILL_STEPS: i64 = 3;
+const CUBIC_FILL_STEPS: i64 = 4;
+
+#[derive(Copy, Clone)]
+struct PolyBuf {
+    xs: [i32; 16],
+    ys: [i32; 16],
+    count: usize,
+    cur_x: i32,
+    cur_y: i32,
+    start_x: i32,
+    start_y: i32,
+    active: bool,
+}
+
+#[total]
+fn push_pt(buf: &mut PolyBuf, x: i32, y: i32) {
+    if buf.count < 16 {
+        buf.xs[buf.count] = x;
+        buf.ys[buf.count] = y;
+        buf.count += 1;
+    }
+}
+
+#[total]
+fn flush_poly(canvas: &mut Canvas<'_>, buf: &mut PolyBuf, color: Rgba) {
+    if buf.count >= 3 && buf.count <= 16 {
+        let last_x = buf.xs[buf.count - 1];
+        let last_y = buf.ys[buf.count - 1];
+        let mut k = buf.count;
+        while k < 16 {
+            buf.xs[k] = last_x;
+            buf.ys[k] = last_y;
+            k += 1;
+        }
+        draw_polygon(canvas, &buf.xs, &buf.ys, color);
+    }
+    buf.count = 0;
+}
+
+#[total]
+fn eval_quad_1d(p0: i32, p1: i32, p2: i32, t: i64) -> i32 {
+    let u = SCALE - t;
+    let w0 = mul_q16(u, u);
+    let w1 = 2 * mul_q16(u, t);
+    let w2 = mul_q16(t, t);
+    ((w0 * (p0 as i64) + w1 * (p1 as i64) + w2 * (p2 as i64)) / SCALE) as i32
+}
+
+#[total]
+fn eval_cubic_1d(p0: i32, p1: i32, p2: i32, p3: i32, t: i64) -> i32 {
+    let u = SCALE - t;
+    let u2 = mul_q16(u, u);
+    let t2 = mul_q16(t, t);
+    let w0 = mul_q16(u2, u);
+    let w1 = 3 * mul_q16(u2, t);
+    let w2 = 3 * mul_q16(u, t2);
+    let w3 = mul_q16(t2, t);
+    let sum = w0 * (p0 as i64) + w1 * (p1 as i64) + w2 * (p2 as i64) + w3 * (p3 as i64);
+    (sum / SCALE) as i32
+}
+
+#[total]
+fn flatten_quad(buf: &mut PolyBuf, cx: i32, cy: i32, x2: i32, y2: i32) {
+    let x0 = buf.cur_x;
+    let y0 = buf.cur_y;
+    let mut k: i64 = 1;
+    while k <= QUAD_FILL_STEPS {
+        let t = (k * SCALE) / QUAD_FILL_STEPS;
+        let nx = if k == QUAD_FILL_STEPS { x2 } else { eval_quad_1d(x0, cx, x2, t) };
+        let ny = if k == QUAD_FILL_STEPS { y2 } else { eval_quad_1d(y0, cy, y2, t) };
+        push_pt(buf, nx, ny);
+        k += 1;
+    }
+    buf.cur_x = x2;
+    buf.cur_y = y2;
+}
+
+#[total]
+fn flatten_cubic(
+    buf: &mut PolyBuf,
+    c1x: i32,
+    c1y: i32,
+    c2x: i32,
+    c2y: i32,
+    x3: i32,
+    y3: i32,
+) {
+    let x0 = buf.cur_x;
+    let y0 = buf.cur_y;
+    let mut k: i64 = 1;
+    while k <= CUBIC_FILL_STEPS {
+        let t = (k * SCALE) / CUBIC_FILL_STEPS;
+        let nx = if k == CUBIC_FILL_STEPS { x3 } else { eval_cubic_1d(x0, c1x, c2x, x3, t) };
+        let ny = if k == CUBIC_FILL_STEPS { y3 } else { eval_cubic_1d(y0, c1y, c2y, y3, t) };
+        push_pt(buf, nx, ny);
+        k += 1;
+    }
+    buf.cur_x = x3;
+    buf.cur_y = y3;
+}
+
+#[total]
+fn step_fill_cmd(canvas: &mut Canvas<'_>, buf: &mut PolyBuf, cmd: PathCmd, color: Rgba) {
+    match cmd {
+        PathCmd::MoveTo(x, y) => {
+            if buf.count >= 3 {
+                flush_poly(canvas, buf, color);
+            }
+            buf.count = 0;
+            buf.cur_x = x;
+            buf.cur_y = y;
+            buf.start_x = x;
+            buf.start_y = y;
+            buf.active = true;
+            push_pt(buf, x, y);
+        }
+        PathCmd::LineTo(x, y) => {
+            if buf.active {
+                push_pt(buf, x, y);
+                buf.cur_x = x;
+                buf.cur_y = y;
+            }
+        }
+        PathCmd::QuadTo(cx, cy, x, y) => {
+            if buf.active {
+                flatten_quad(buf, cx, cy, x, y);
+            }
+        }
+        PathCmd::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+            if buf.active {
+                flatten_cubic(buf, c1x, c1y, c2x, c2y, x, y);
+            }
+        }
+        PathCmd::Close => {
+            if buf.active {
+                flush_poly(canvas, buf, color);
+                buf.cur_x = buf.start_x;
+                buf.cur_y = buf.start_y;
+                buf.active = false;
+            }
+        }
+    }
+}
+
+#[total]
+pub fn draw_path_fill(canvas: &mut Canvas<'_>, cmds: &[PathCmd], color: Rgba) {
+    if color.a == 0 || cmds.len() == 0 {
+        return;
+    }
+    let mut buf = PolyBuf {
+        xs: [0; 16],
+        ys: [0; 16],
+        count: 0,
+        cur_x: 0,
+        cur_y: 0,
+        start_x: 0,
+        start_y: 0,
+        active: false,
+    };
+    let mut i: usize = 0;
+    while i < cmds.len() {
+        step_fill_cmd(canvas, &mut buf, cmds[i], color);
+        i += 1;
+    }
+    flush_poly(canvas, &mut buf, color);
+}

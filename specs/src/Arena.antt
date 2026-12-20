@@ -1,0 +1,157 @@
+-- P0 formal proofs: checked frame arithmetic, page-arena bounds, path confinement, cache keys.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.Nat use add-mul, mod-lt, mul-add, mul-le-mul_left, mul-le-mul_right, mul_comm
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- 1. Checked RGBA32 / RGB24 frame byte arithmetic (w * h * 4 < 2^64)
+-- ============================================================================
+
+abbrev pub rgba32_frame_bytes : ℕ → ℕ → ℕ
+rgba32_frame_bytes w h = w * h * 4
+
+abbrev pub rgba32_pixel_offset : ℕ → ℕ → ℕ → ℕ
+rgba32_pixel_offset w x y = (y * w + x) * 4
+
+pub rgba32_frame_bytes_under_cap :
+    (w h max_px : ℕ) → w * h ≤ max_px → max_px * 4 < 18446744073709551616 → rgba32_frame_bytes w h < 18446744073709551616
+rgba32_frame_bytes_under_cap w h max_px hp hm = omega
+
+pub rgba32_frame_bytes_i31_bound :
+    (w h : ℕ) → w ≤ 2147483647 → h ≤ 2147483647 → rgba32_frame_bytes w h < 18446744073709551616
+rgba32_frame_bytes_i31_bound w h hw hh =
+    let p1 : w * h ≤ 2147483647 * h = mul-le-mul_right h hw in
+    let p2 : 2147483647 * h ≤ 2147483647 * 2147483647 = mul-le-mul_left 2147483647 hh in
+    omega (p1, p2)
+
+pub rgba32_pixel_offset_in_bounds :
+    (w h x y : ℕ) → x < w → y < h → rgba32_pixel_offset w x y + 3 < rgba32_frame_bytes w h
+rgba32_pixel_offset_in_bounds w h x y hx hy =
+    let hy1 : y + 1 ≤ h = omega in
+    let step1 : (y + 1) * w ≤ h * w = mul-le-mul_right w hy1 in
+    let step2 : (y + 1) * w ≡ y * w + w = add-mul y 1 w ∙ omega in
+    let step3 : h * w ≡ w * h = mul_comm h w in
+    omega (step1, step2, step3)
+
+-- ============================================================================
+-- 2. PageArena slab header & bump cursor invariants (non-moving, non-overlapping)
+-- ============================================================================
+
+abbrev pub arena_slab_header_bytes : ℕ
+arena_slab_header_bytes = 64
+
+abbrev pub arena_page_bytes : ℕ
+arena_page_bytes = 4096
+
+abbrev pub slab_payload_offset : ℕ → ℕ
+slab_payload_offset base = base + arena_slab_header_bytes
+
+abbrev pub bump_alloc_end : ℕ → ℕ → ℕ
+bump_alloc_end off size = off + size
+
+pub slab_header_inside_mapping :
+    (base mapped : ℕ) → 4096 ≤ mapped → slab_payload_offset base < base + mapped
+slab_header_inside_mapping base mapped hm = omega
+
+pub slab_payload_64_aligned :
+    (base : ℕ) → base % 64 ≡ 0 → slab_payload_offset base % 64 ≡ 0
+slab_payload_64_aligned base hb = omega
+
+pub bump_alloc_end_le_cap :
+    (off size cap : ℕ) → off + size ≤ cap → bump_alloc_end off size ≤ cap
+bump_alloc_end_le_cap off size cap h = omega
+
+pub bump_slices_disjoint_left_before_right :
+    (off1 len1 off2 i : ℕ) → off1 + len1 ≤ off2 → off1 ≤ i → i < off1 + len1 → i < off2
+bump_slices_disjoint_left_before_right off1 len1 off2 i h _ hi = omega
+
+pub bump_slices_disjoint_right_before_left :
+    (off1 off2 len2 i : ℕ) → off2 + len2 ≤ off1 → off2 ≤ i → i < off2 + len2 → i < off1
+bump_slices_disjoint_right_before_left off1 off2 len2 i h _ hi = omega
+
+pub bump_cursor_monotone : (used size : ℕ) → used ≤ bump_alloc_end used size
+bump_cursor_monotone used size = omega
+
+pub slab_grow_capacity_monotone :
+    (need cap1 cap2 : ℕ) → cap1 ≤ cap2 → need ≤ cap1 → need ≤ cap2
+slab_grow_capacity_monotone need cap1 cap2 hc hn = omega
+
+-- ============================================================================
+-- 3. Confined path traversal model (RESOLVE_BENEATH depth & `..` escape rejection)
+-- ============================================================================
+
+abbrev pub confine_step : ℕ → Bool → Option ℕ
+confine_step d is_parent =
+    cond is_parent (cond (eqb d 0) None (Some (d - 1))) (Some (d + 1))
+
+pub confine_step_root_parent_none : confine_step 0 true ≡ None
+confine_step_root_parent_none = refl
+
+pub confine_step_normal_increment : (d : ℕ) → confine_step d false ≡ Some (d + 1)
+confine_step_normal_increment d = refl
+
+pub confine_step_parent_exact : (d out : ℕ) → confine_step d true ≡ Some out → out + 1 ≡ d
+confine_step_parent_exact zero out h = grind
+confine_step_parent_exact (suc k) out h = grind h
+
+-- Bool steps: true = parent (`..`), false = ordinary child segment.
+abbrev pub confine_walk : List Bool → ℕ → Option ℕ
+confine_walk [] d = Some d
+confine_walk (false ∷ rest) d = confine_walk rest (d + 1)
+confine_walk (true ∷ rest) zero = None
+confine_walk (true ∷ rest) (suc k) = confine_walk rest k
+
+abbrev pub walk_step_count : List Bool → ℕ
+walk_step_count [] = 0
+walk_step_count (_ ∷ rest) = 1 + walk_step_count rest
+
+pub confine_walk_root_parent_rejected : (rest : List Bool) → confine_walk (true ∷ rest) zero ≡ None
+confine_walk_root_parent_rejected rest = refl
+
+pub confine_walk_depth_bound :
+    (steps : List Bool) (d out : ℕ) → confine_walk steps d ≡ Some out → out ≤ d + walk_step_count steps
+confine_walk_depth_bound [] d out h = grind h
+confine_walk_depth_bound (false ∷ rest) d out h =
+    omega (confine_walk_depth_bound rest (d + 1) out h)
+confine_walk_depth_bound (true ∷ rest) zero out h = grind
+confine_walk_depth_bound (true ∷ rest) (suc k) out h =
+    omega (confine_walk_depth_bound rest k out h)
+
+-- ============================================================================
+-- 4. Content-addressed `--resume` cache validation binding
+-- ============================================================================
+
+abbrev pub resume_cache_hit :
+    ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → Bool → Bool
+resume_cache_hit cur_b cur_s cur_a cur_r prev_b prev_s prev_a prev_r size_ok sha_ok =
+    (eqb cur_b prev_b) && (eqb cur_s prev_s) && (eqb cur_a prev_a) && (eqb cur_r prev_r) && size_ok && sha_ok
+
+pub resume_hit_binary_unchanged :
+    (cb cs ca cr pb ps pa pr : ℕ) (sz sh : Bool) →
+    resume_cache_hit cb cs ca cr pb ps pa pr sz sh ≡ true → cb ≡ pb
+resume_hit_binary_unchanged cb cs ca cr pb ps pa pr sz sh h = grind
+
+pub resume_hit_scene_unchanged :
+    (cb cs ca cr pb ps pa pr : ℕ) (sz sh : Bool) →
+    resume_cache_hit cb cs ca cr pb ps pa pr sz sh ≡ true → cs ≡ ps
+resume_hit_scene_unchanged cb cs ca cr pb ps pa pr sz sh h = grind
+
+pub resume_hit_assets_unchanged :
+    (cb cs ca cr pb ps pa pr : ℕ) (sz sh : Bool) →
+    resume_cache_hit cb cs ca cr pb ps pa pr sz sh ≡ true → ca ≡ pa
+resume_hit_assets_unchanged cb cs ca cr pb ps pa pr sz sh h = grind
+
+pub resume_hit_range_unchanged :
+    (cb cs ca cr pb ps pa pr : ℕ) (sz sh : Bool) →
+    resume_cache_hit cb cs ca cr pb ps pa pr sz sh ≡ true → cr ≡ pr
+resume_hit_range_unchanged cb cs ca cr pb ps pa pr sz sh h = grind
+
+pub resume_hit_sha_verified :
+    (cb cs ca cr pb ps pa pr : ℕ) (sz sh : Bool) →
+    resume_cache_hit cb cs ca cr pb ps pa pr sz sh ≡ true → (sz ≡ true) × (sh ≡ true)
+resume_hit_sha_verified cb cs ca cr pb ps pa pr sz sh h = grind

@@ -1,0 +1,524 @@
+//! Pure native Rattle cinema shaders: 4x4-interpolated organic mesh gradients
+//! and physically-inspired glossy/feathered iridescent pinwheel voice orbs.
+//! Zero external libraries, zero floats, 100% deterministic Q16.16/Q8.8 fixed-point.
+
+use remotion_animate::fixed::{SCALE, clamp_i64};
+use remotion_animate::trig::{TURN_Q16, sin_q16, cos_q16};
+use remotion_render::canvas::Canvas;
+use remotion_render::color::{Rgba, BlendMode, blend_u8};
+
+#[total]
+pub fn isqrt_u64(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = n;
+    let mut shift: u32 = 0;
+    while x > 0 {
+        x >>= 2;
+        shift += 1;
+    }
+    let mut r: u64 = 1u64 << shift;
+    let mut it: u32 = 0;
+    while it < 8 {
+        if r == 0 {
+            return 0;
+        }
+        let next = (r + n / r) >> 1;
+        if next >= r {
+            return r;
+        }
+        r = next;
+        it += 1;
+    }
+    r
+}
+
+#[total]
+pub fn smoothstep_256(e0: i64, e1: i64, x: i64) -> i64 {
+    if e1 <= e0 {
+        return if x >= e1 { 256 } else { 0 };
+    }
+    if x <= e0 {
+        return 0;
+    }
+    if x >= e1 {
+        return 256;
+    }
+    let t = ((x - e0) * 256) / (e1 - e0);
+    let t2 = (t * t) / 256;
+    let res = (t2 * (768 - 2 * t)) / 256;
+    clamp_i64(res, 0, 256)
+}
+
+#[total]
+fn atan_octant_q16(min_v: i64, max_v: i64) -> i64 {
+    if max_v <= 0 {
+        return 0;
+    }
+    let t = (min_v * 1024) / max_v;
+    let lin = t * 8;
+    let corr = (2848 * t * (1024 - t)) / 1048576;
+    clamp_i64(lin + corr, 0, 8192)
+}
+
+#[total]
+pub fn atan2_q16(dy: i64, dx: i64) -> i64 {
+    if dx == 0 && dy == 0 {
+        return 0;
+    }
+    let ax = if dx < 0 { -dx } else { dx };
+    let ay = if dy < 0 { -dy } else { dy };
+    let base = if ax >= ay {
+        atan_octant_q16(ay, ax)
+    } else {
+        16384 - atan_octant_q16(ax, ay)
+    };
+    let ang = if dx >= 0 && dy >= 0 {
+        base
+    } else if dx < 0 && dy >= 0 {
+        32768 - base
+    } else if dx < 0 && dy < 0 {
+        32768 + base
+    } else {
+        65536 - base
+    };
+    ((ang % TURN_Q16) + TURN_Q16) % TURN_Q16
+}
+
+#[total]
+fn c_u8(v: i64) -> u8 {
+    clamp_i64(v, 0, 255) as u8
+}
+
+#[total]
+fn lerp_rgb(a: Rgba, b: Rgba, t256: i64) -> Rgba {
+    let t = clamp_i64(t256, 0, 256);
+    let inv = 256 - t;
+    Rgba::rgb(
+        (((a.r as i64) * inv + (b.r as i64) * t) >> 8) as u8,
+        (((a.g as i64) * inv + (b.g as i64) * t) >> 8) as u8,
+        (((a.b as i64) * inv + (b.b as i64) * t) >> 8) as u8,
+    )
+}
+
+#[total]
+fn add_rgb_glow(base: Rgba, glow: Rgba, w256: i64) -> Rgba {
+    let w = clamp_i64(w256, 0, 512);
+    Rgba::rgb(
+        c_u8((base.r as i64) + (((glow.r as i64) * w) >> 8)),
+        c_u8((base.g as i64) + (((glow.g as i64) * w) >> 8)),
+        c_u8((base.b as i64) + (((glow.b as i64) * w) >> 8)),
+    )
+}
+
+#[total]
+fn radial_w256(u: i64, v: i64, cx: i64, cy: i64, inv_r2: i64) -> i64 {
+    let dx = u - cx;
+    let dy = v - cy;
+    let d2 = (dx * dx + dy * dy) >> 8;
+    let q = (d2 * inv_r2) >> 8;
+    if q >= 256 {
+        0
+    } else {
+        let f = 256 - q;
+        let f2 = (f * f) >> 8;
+        (f2 * (512 - q)) >> 9
+    }
+}
+
+#[total]
+fn eval_mesh_v3_hero(u: i64, v: i64, ph: i64) -> Rgba {
+    let sx = (sin_q16(ph) * 20) / SCALE;
+    let cy = (cos_q16(ph + 12000) * 16) / SCALE;
+    // Diagonal transition shifted slightly right like maxresdefault.jpg
+    let diag = u + ((v - 512) * 22) / 100;
+    let t_x = smoothstep_256(210 + sx, 760 + sx, diag);
+    let c_left = lerp_rgb(Rgba::rgb(255, 20, 38), Rgba::rgb(138, 12, 28), v >> 2);
+    let c_right = lerp_rgb(Rgba::rgb(14, 200, 250), Rgba::rgb(52, 184, 248), v >> 2);
+    let mut col = lerp_rgb(c_left, c_right, t_x);
+    // Rich hot-magenta -> indigo-violet bridge behind V right arm & left of 3
+    let w_mag = radial_w256(u, v, 370 + sx, 160 + cy, 105);
+    col = lerp_rgb(col, Rgba::rgb(232, 40, 152), (w_mag * 165) >> 8);
+    let w_vio = radial_w256(u, v, 535 + sx, 290 + cy, 100);
+    col = lerp_rgb(col, Rgba::rgb(112, 92, 236), (w_vio * 185) >> 8);
+    // Broad soft ice-white bloom sweeping up from bottom-right corner
+    let w_ice = radial_w256(u, v, 1020 - sx / 2, 1000 + cy / 2, 58);
+    col = lerp_rgb(col, Rgba::rgb(234, 250, 255), (w_ice * 238) >> 8);
+    // Punchy scarlet top-left hotspot
+    let w_scar = radial_w256(u, v, 100 + sx / 2, 130 - cy / 2, 95);
+    lerp_rgb(col, Rgba::rgb(255, 26, 36), (w_scar * 180) >> 8)
+}
+
+#[total]
+fn eval_mesh_purple(u: i64, v: i64, ph: i64, dark_stage: bool) -> Rgba {
+    let sx = (sin_q16(ph) * 65) / SCALE;
+    let sy = (cos_q16(ph * 2 / 3 + 9000) * 45) / SCALE;
+    let base = if dark_stage { Rgba::rgb(3, 1, 7) } else { Rgba::rgb(7, 4, 15) };
+    // Very wide soft atmospheric plum-violet washes (zero hard oval edges!)
+    let w1 = radial_w256(u, v, 160 + sx, 160 + sy, if dark_stage { 52 } else { 42 });
+    let w2 = radial_w256(u, v, 860 - sx, 860 - sy, if dark_stage { 48 } else { 40 });
+    let w3 = radial_w256(u, v, 512 + sy / 2, 480 - sx / 2, 54);
+    let g1 = if dark_stage { Rgba::rgb(62, 18, 108) } else { Rgba::rgb(82, 30, 148) };
+    let g2 = if dark_stage { Rgba::rgb(48, 14, 92) } else { Rgba::rgb(64, 22, 128) };
+    let g3 = if dark_stage { Rgba::rgb(18, 6, 40) } else { Rgba::rgb(42, 16, 86) };
+    let c1 = add_rgb_glow(base, g1, (w1 * 185) >> 8);
+    let c2 = add_rgb_glow(c1, g2, (w2 * 175) >> 8);
+    add_rgb_glow(c2, g3, (w3 * 135) >> 8)
+}
+
+#[total]
+fn eval_mesh_pearl_outro(u: i64, v: i64, ph: i64, lockoff: bool) -> Rgba {
+    if lockoff {
+        let base = Rgba::rgb(248, 249, 252);
+        let w = radial_w256(u, v, 512, 512, 95);
+        let fade = clamp_i64(256 - (ph * 256) / 16000, 42, 230);
+        return lerp_rgb(base, Rgba::rgb(214, 236, 255), (w * fade) >> 8);
+    }
+    let sx = (sin_q16(ph) * 32) / SCALE;
+    let sy = (cos_q16(ph + 15000) * 24) / SCALE;
+    let mut col = Rgba::rgb(244, 245, 252);
+    // Subtle pastel cyan (top-left) and lavender-pink (bottom-left) atmospheric mist
+    let w_cy = radial_w256(u, v, 210 + sx, 190 + sy, 48);
+    let w_pk = radial_w256(u, v, 260 - sx, 830 - sy, 52);
+    col = lerp_rgb(col, Rgba::rgb(220, 240, 255), (w_cy * 155) >> 8);
+    col = lerp_rgb(col, Rgba::rgb(244, 224, 248), (w_pk * 145) >> 8);
+    // Soft dusty-lilac studio corner vignette matching ref/3.jpg
+    let du = u - 512;
+    let dv = v - 512;
+    let r2 = ((du * du + dv * dv) >> 8) / 18;
+    let vig = smoothstep_256(65, 225, r2);
+    lerp_rgb(col, Rgba::rgb(196, 194, 214), (vig * 175) >> 8)
+}
+
+#[total]
+fn eval_mesh_pixel(u: i64, v: i64, preset: u8, ph: i64, tint: Rgba, intensity: u8) -> Rgba {
+    if preset == 1 {
+        eval_mesh_v3_hero(u, v, ph)
+    } else if preset == 2 {
+        eval_mesh_purple(u, v, ph, false)
+    } else if preset == 3 {
+        eval_mesh_purple(u, v, ph, true)
+    } else if preset == 4 {
+        let w = radial_w256(u, v, 512, 512, 55);
+        add_rgb_glow(Rgba::rgb(5, 6, 16), Rgba::rgb(54, 22, 108), (w * 205) >> 8)
+    } else if preset == 5 {
+        eval_mesh_pearl_outro(u, v, ph, false)
+    } else if preset == 6 {
+        eval_mesh_pearl_outro(u, v, ph, true)
+    } else {
+        let w = radial_w256(u, v, 512, 512, 46);
+        let gain = (w * (intensity as i64)) >> 8;
+        add_rgb_glow(Rgba::rgb(3, 2, 6), tint, gain)
+    }
+}
+
+#[total]
+fn fill_block_8x8(
+    canvas: &mut Canvas<'_>,
+    bx: u32,
+    by: u32,
+    c00: Rgba,
+    c10: Rgba,
+    c01: Rgba,
+    c11: Rgba,
+) {
+    let w = canvas.width as usize;
+    let len = canvas.pixels.len();
+    let r00 = (c00.r as i32) << 6;
+    let g00 = (c00.g as i32) << 6;
+    let b00 = (c00.b as i32) << 6;
+    let dr_l = ((c01.r as i32) - (c00.r as i32)) << 3;
+    let dg_l = ((c01.g as i32) - (c00.g as i32)) << 3;
+    let db_l = ((c01.b as i32) - (c00.b as i32)) << 3;
+    let r10 = (c10.r as i32) << 6;
+    let g10 = (c10.g as i32) << 6;
+    let b10 = (c10.b as i32) << 6;
+    let dr_r = ((c11.r as i32) - (c10.r as i32)) << 3;
+    let dg_r = ((c11.g as i32) - (c10.g as i32)) << 3;
+    let db_r = ((c11.b as i32) - (c10.b as i32)) << 3;
+    let mut rl = r00;
+    let mut gl = g00;
+    let mut bl = b00;
+    let mut rr = r10;
+    let mut gr = g10;
+    let mut br = b10;
+    let mut dy: u32 = 0;
+    while dy < 8 && by + dy < canvas.height {
+        let mut r = rl << 3;
+        let mut g = gl << 3;
+        let mut b = bl << 3;
+        let dr = rr - rl;
+        let dg = gr - gl;
+        let db = br - bl;
+        let mut idx = (((by + dy) as usize) * w + (bx as usize)) * 3;
+        let mut dx: u32 = 0;
+        while dx < 8 && bx + dx < canvas.width && idx + 2 < len {
+            canvas.pixels[idx] = (r >> 9) as u8;
+            canvas.pixels[idx + 1] = (g >> 9) as u8;
+            canvas.pixels[idx + 2] = (b >> 9) as u8;
+            r += dr;
+            g += dg;
+            b += db;
+            idx += 3;
+            dx += 1;
+        }
+        rl += dr_l;
+        gl += dg_l;
+        bl += db_l;
+        rr += dr_r;
+        gr += dg_r;
+        br += db_r;
+        dy += 1;
+    }
+}
+
+#[total]
+pub fn draw_mesh_bg(
+    canvas: &mut Canvas<'_>,
+    preset: u8,
+    local: u32,
+    tint: Rgba,
+    intensity: u8,
+) {
+    if canvas.width == 0 || canvas.height == 0 {
+        return;
+    }
+    let w = canvas.width as i64;
+    let h = canvas.height as i64;
+    let ph = (local as i64) * 820;
+    let mut by: u32 = 0;
+    while by < canvas.height {
+        let v0 = ((by as i64) * 1024) / h;
+        let by1 = if by + 8 < canvas.height { by + 8 } else { canvas.height - 1 };
+        let v1 = ((by1 as i64) * 1024) / h;
+        let mut bx: u32 = 0;
+        let mut c00 = eval_mesh_pixel(0, v0, preset, ph, tint, intensity);
+        let mut c01 = eval_mesh_pixel(0, v1, preset, ph, tint, intensity);
+        while bx < canvas.width {
+            let bx1 = if bx + 8 < canvas.width { bx + 8 } else { canvas.width - 1 };
+            let u1 = ((bx1 as i64) * 1024) / w;
+            let c10 = eval_mesh_pixel(u1, v0, preset, ph, tint, intensity);
+            let c11 = eval_mesh_pixel(u1, v1, preset, ph, tint, intensity);
+            fill_block_8x8(canvas, bx, by, c00, c10, c01, c11);
+            c00 = c10;
+            c01 = c11;
+            bx += 8;
+        }
+        by += 8;
+    }
+}
+
+#[total]
+fn orb_palette_stops(palette: u8) -> (Rgba, Rgba, Rgba, Rgba) {
+    if palette == 0 {
+        // Cobalt glossy orb (ref/2.jpg bottom)
+        (Rgba::rgb(10, 42, 198), Rgba::rgb(68, 186, 255), Rgba::rgb(242, 252, 255), Rgba::rgb(16, 108, 252))
+    } else if palette == 1 {
+        // Vivid apple-green & coral-peach orb (ref/2.jpg left)
+        (Rgba::rgb(82, 192, 22), Rgba::rgb(252, 128, 86), Rgba::rgb(255, 248, 238), Rgba::rgb(242, 178, 112))
+    } else if palette == 2 {
+        // Deep wine-ruby & coral-rose orb (ref/2.jpg upper-right)
+        (Rgba::rgb(112, 8, 36), Rgba::rgb(252, 102, 106), Rgba::rgb(255, 234, 226), Rgba::rgb(228, 52, 78))
+    } else if palette == 3 {
+        // Royal amethyst emotion-wheel orb
+        (Rgba::rgb(96, 36, 182), Rgba::rgb(226, 124, 248), Rgba::rgb(252, 236, 252), Rgba::rgb(168, 86, 238))
+    } else {
+        // Feathered dreamy pearl orb (ref/3.jpg Scene 27)
+        (Rgba::rgb(78, 182, 255), Rgba::rgb(255, 96, 242), Rgba::rgb(206, 250, 255), Rgba::rgb(138, 152, 255))
+    }
+}
+
+#[total]
+fn eval_orb_pearl_soft(ang: i64, rn: i64) -> Rgba {
+    let a = ((ang % TURN_Q16) + TURN_Q16) % TURN_Q16;
+    // Silky low-frequency pastel quadrants matching ref/3.jpg:
+    // magenta-pink lower-left, sky-periwinkle upper-left/bottom, luminous aqua-mint right
+    let w_pink = smoothstep_256(40, 240, ((sin_q16(a - 14000) + SCALE) >> 9));
+    let w_aqua = smoothstep_256(60, 245, ((cos_q16(a + 2000) + SCALE) >> 9));
+    let w_satin = (sin_q16(a * 3 + (rn * 12)) + SCALE) >> 9;
+    let w_pleat = (cos_q16(a * 5 - (rn * 18)) + SCALE) >> 9;
+    let base = Rgba::rgb(76, 168, 255);
+    let c1 = lerp_rgb(base, Rgba::rgb(255, 88, 242), (w_pink * 228) >> 8);
+    let c2 = lerp_rgb(c1, Rgba::rgb(186, 248, 255), (w_aqua * 220) >> 8);
+    let hl = ((w_satin * w_satin) >> 8) * 90 + (w_pleat * 45);
+    let c3 = lerp_rgb(c2, Rgba::rgb(248, 250, 255), clamp_i64(hl >> 8, 0, 150));
+    let veil = smoothstep_256(188, 256, rn);
+    lerp_rgb(c3, Rgba::rgb(240, 242, 252), (veil * 165) >> 8)
+}
+
+#[total]
+fn eval_orb_core_color(ang: i64, rn: i64, palette: u8, soft_edge: u8) -> Rgba {
+    if soft_edge != 0 {
+        return eval_orb_pearl_soft(ang, rn);
+    }
+    let (c0, c1, c2, c3) = orb_palette_stops(palette);
+    let a = ang + (rn * 9);
+    // Asymmetric high-contrast pleated metallic sectors (matching ref/2.jpg)
+    let w1 = (sin_q16(a * 2 + 6000) + SCALE) >> 9;
+    let w2 = (cos_q16(a * 3 - 9000) + SCALE) >> 9;
+    let ridge = (sin_q16(a * 5 + 3000) + SCALE) >> 9;
+    let sharp = (ridge * ridge) >> 8;
+    let valley = (cos_q16(a * 7 - 5000) + SCALE) >> 9;
+    let base_ab = lerp_rgb(c0, c1, w1);
+    let base_cd = lerp_rgb(base_ab, c3, (w2 * 145) >> 8);
+    // Crisp dark metallic shadow notch on deep folds
+    let notch = smoothstep_256(175, 245, valley);
+    let shadowed = lerp_rgb(base_cd, Rgba::rgb(c0.r / 2, c0.g / 2, c0.b / 2), (notch * 115) >> 8);
+    // Bright specular white-silver pleated ribbons
+    let spec = clamp_i64(((sharp * 215) >> 8) + ((w2 * 48) >> 8), 0, 240);
+    let mut col = lerp_rgb(shadowed, c2, spec);
+    // Crisp luminous pearl-white bezel ring right at the outer silhouette
+    let rim = smoothstep_256(216, 248, rn);
+    col = lerp_rgb(col, Rgba::rgb(255, 253, 255), (rim * 195) >> 8);
+    col
+}
+
+#[total]
+fn orb_glow_tint(palette: u8) -> Rgba {
+    if palette == 0 {
+        Rgba::rgb(48, 162, 255)
+    } else if palette == 1 {
+        Rgba::rgb(176, 206, 92)
+    } else if palette == 2 {
+        Rgba::rgb(232, 68, 92)
+    } else if palette == 3 {
+        Rgba::rgb(192, 112, 248)
+    } else {
+        Rgba::rgb(218, 224, 248)
+    }
+}
+
+#[total]
+fn clamp_box(v: i64, limit: u32) -> i32 {
+    let lim = limit as i64;
+    if v < 0 { 0 } else if v > lim { lim as i32 } else { v as i32 }
+}
+
+#[total]
+fn write_orb_px(pixels: &mut [u8], idx: usize, col: Rgba, a: u32, screen_mode: bool) {
+    if idx + 2 >= pixels.len() || a == 0 {
+        return;
+    }
+    let dr = pixels[idx] as u32;
+    let dg = pixels[idx + 1] as u32;
+    let db = pixels[idx + 2] as u32;
+    let sr = if screen_mode { 255 - (((255 - dr) * (255 - (col.r as u32))) >> 8) } else { col.r as u32 };
+    let sg = if screen_mode { 255 - (((255 - dg) * (255 - (col.g as u32))) >> 8) } else { col.g as u32 };
+    let sb = if screen_mode { 255 - (((255 - db) * (255 - (col.b as u32))) >> 8) } else { col.b as u32 };
+    if a >= 255 {
+        pixels[idx] = sr as u8;
+        pixels[idx + 1] = sg as u8;
+        pixels[idx + 2] = sb as u8;
+    } else {
+        let inv = 255 - a;
+        pixels[idx] = ((dr * inv + sr * a + 127) >> 8) as u8;
+        pixels[idx + 1] = ((dg * inv + sg * a + 127) >> 8) as u8;
+        pixels[idx + 2] = ((db * inv + sb * a + 127) >> 8) as u8;
+    }
+}
+
+#[total]
+fn draw_orb_pixel(
+    canvas: &mut Canvas<'_>,
+    px: i32,
+    py: i32,
+    dx: i64,
+    dy: i64,
+    rn: i64,
+    rot_q16: i64,
+    palette: u8,
+    alpha: u8,
+    soft_edge: u8,
+) {
+    let outer_lim = if soft_edge != 0 { 290 } else { 365 };
+    if rn >= outer_lim {
+        return;
+    }
+    let idx = ((py as usize) * (canvas.width as usize) + (px as usize)) * 3;
+    if rn <= 262 {
+        let ang = atan2_q16(dy, dx) + rot_q16;
+        let col = eval_orb_core_color(ang, clamp_i64(rn, 0, 256), palette, soft_edge);
+        let edge_a = if soft_edge != 0 {
+            256 - smoothstep_256(212, 262, rn)
+        } else {
+            256 - smoothstep_256(248, 258, rn)
+        };
+        let fa = clamp_i64(((alpha as i64) * edge_a) >> 8, 0, 255) as u32;
+        write_orb_px(canvas.pixels, idx, col, fa, false);
+    }
+    if soft_edge == 0 && rn > 218 {
+        let inv = outer_lim - rn;
+        let norm = (inv * 256) / (outer_lim - 218);
+        let fall = (norm * norm) >> 8;
+        let ga = clamp_i64((((alpha as i64) * fall) >> 8) * 96 / 256, 0, 255) as u32;
+        write_orb_px(canvas.pixels, idx, orb_glow_tint(palette), ga, true);
+    }
+}
+
+#[total]
+pub fn draw_pinwheel_orb(
+    canvas: &mut Canvas<'_>,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    rot_q16: i64,
+    palette: u8,
+    alpha: u8,
+    soft_edge: u8,
+) {
+    if radius <= 2 || alpha == 0 {
+        return;
+    }
+    let r64 = radius as i64;
+    let outer_r = if soft_edge != 0 { (r64 * 116) / 100 + 2 } else { (r64 * 144) / 100 + 2 };
+    let outer_r2 = (outer_r as u64) * (outer_r as u64);
+    let x0 = clamp_box((cx as i64) - outer_r, canvas.width);
+    let x1 = clamp_box((cx as i64) + outer_r + 1, canvas.width);
+    let y0 = clamp_box((cy as i64) - outer_r, canvas.height);
+    let y1 = clamp_box((cy as i64) + outer_r + 1, canvas.height);
+    let mut py = y0;
+    while py < y1 {
+        let dy = (py - cy) as i64;
+        let dy2 = (dy * dy) as u64;
+        let mut px = x0;
+        while px < x1 {
+            let dx = (px - cx) as i64;
+            let d2 = (dx * dx) as u64 + dy2;
+            if d2 <= outer_r2 {
+                let dist = isqrt_u64(d2 << 16) as i64;
+                let rn = dist / r64;
+                draw_orb_pixel(canvas, px, py, dx, dy, rn, rot_q16, palette, alpha, soft_edge);
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+#[total]
+pub fn blend_pixel_additive_fast(canvas: &mut Canvas<'_>, x: i32, y: i32, col: Rgba) {
+    if col.a == 0 || x < 0 || y < 0 {
+        return;
+    }
+    let ux = x as u32;
+    let uy = y as u32;
+    if ux >= canvas.width || uy >= canvas.height {
+        return;
+    }
+    let idx = ((uy as usize) * (canvas.width as usize) + (ux as usize)) * 3;
+    if idx + 2 < canvas.pixels.len() {
+        let a = col.a as u32;
+        let r = (canvas.pixels[idx] as u32) + (((col.r as u32) * a) >> 8);
+        let g = (canvas.pixels[idx + 1] as u32) + (((col.g as u32) * a) >> 8);
+        let b = (canvas.pixels[idx + 2] as u32) + (((col.b as u32) * a) >> 8);
+        canvas.pixels[idx] = if r > 255 { 255 } else { r as u8 };
+        canvas.pixels[idx + 1] = if g > 255 { 255 } else { g as u8 };
+        canvas.pixels[idx + 2] = if b > 255 { 255 } else { b as u8 };
+    }
+}
+
+#[total]
+pub fn blend_u8_linear(dst: u8, src: u8, alpha: u8) -> u8 {
+    blend_u8(dst, src, alpha)
+}

@@ -1,0 +1,79 @@
+-- Formally verified specifications and machine-checked proofs for remotion_3d.
+-- Covers Q16.16 channel shading bounds/identities, perspective projection denominator
+-- positivity, 2-element painter's sort ordering, and Lambertian diffuse clamping.
+
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use leb
+from native.Nat use mul-div_cancel, mul-zero, zero-div
+from std.Bool use cond
+from std.Path use refl, ◌≡◌
+
+-- ============================================================================
+-- 1. 8-bit Shaded Channel (Ambient + Diffuse + Specular, clamped to 0..=255)
+-- ============================================================================
+
+abbrev pub shade_u8 : ℕ → ℕ → ℕ → ℕ
+shade_u8 base intensity spec = min ((base * intensity) / 65536 + spec) 255
+
+pub shade_u8_in_bounds : (base intensity spec : ℕ) → shade_u8 base intensity spec ≤ 255
+shade_u8_in_bounds base intensity spec = omega
+
+pub shade_u8_zero : (base : ℕ) → shade_u8 base 0 0 ≡ 0
+shade_u8_zero base =
+    let z1 : base * 0 ≡ 0 = mul-zero base in
+    let z2 : 0 / 65536 ≡ 0 = zero-div 65536 in
+    grind only (z1, z2)
+
+pub shade_u8_identity : (base : ℕ) → base ≤ 255 → shade_u8 base 65536 0 ≡ base
+shade_u8_identity base hb =
+    let c : (base * 65536) / 65536 ≡ base = mul-div_cancel base omega in
+    omega c
+
+pub shade_u8_spec_saturate : (base intensity : ℕ) → shade_u8 base intensity 255 ≡ 255
+shade_u8_spec_saturate base intensity = omega
+
+-- ============================================================================
+-- 2. Perspective Projection Denominator Positivity
+-- ============================================================================
+
+abbrev pub persp_denom : ℕ → ℕ → ℕ
+persp_denom z cam_z = z + cam_z
+
+pub persp_denom_pos : (z cam_z : ℕ) → 0 < cam_z → 0 < persp_denom z cam_z
+persp_denom_pos z cam_z hc = omega
+
+pub persp_denom_ge_cam : (z cam_z : ℕ) → cam_z ≤ persp_denom z cam_z
+persp_denom_ge_cam z cam_z = omega
+
+-- ============================================================================
+-- 3. Two-Element Painter's Sort Ordering
+-- ============================================================================
+
+abbrev pub depth_swap : ℕ → ℕ → ℕ × ℕ
+depth_swap a b = cond (leb a b) (a, b) (b, a)
+
+pub depth_swap_ordered : (a b : ℕ) → (depth_swap a b).0 ≤ (depth_swap a b).1
+depth_swap_ordered a b = grind
+
+pub depth_swap_sum : (a b : ℕ) → (depth_swap a b).0 + (depth_swap a b).1 ≡ a + b
+depth_swap_sum a b = grind
+
+pub depth_swap_idempotent :
+    (a b : ℕ) → depth_swap (depth_swap a b).0 (depth_swap a b).1 ≡ depth_swap a b
+depth_swap_idempotent a b = grind
+
+-- ============================================================================
+-- 4. Lambertian Diffuse Clamping (Q16.16 unit interval [0, 65536])
+-- ============================================================================
+
+abbrev pub lambert_clamp : ℕ → ℕ
+lambert_clamp d = min d 65536
+
+pub lambert_in_bounds : (d : ℕ) → lambert_clamp d ≤ 65536
+lambert_in_bounds d = omega
+
+pub lambert_clamp_zero : lambert_clamp 0 ≡ 0
+lambert_clamp_zero = refl
+
+pub lambert_clamp_id : (d : ℕ) → d ≤ 65536 → lambert_clamp d ≡ d
+lambert_clamp_id d hd = omega

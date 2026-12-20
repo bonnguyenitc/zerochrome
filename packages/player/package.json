@@ -1,0 +1,39 @@
+{
+  "name": "@remotion-rattle/player",
+  "version": "0.1.0",
+  "description": "Rattle WASM32 composition player: <rattle-player> Web Component + React <Player>/<Thumbnail>",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "module": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./react": "./src/react.mjs",
+    "./element": "./src/rattle-player.mjs",
+    "./core": "./src/PlayerCore.mjs",
+    "./math": "./src/math.mjs",
+    "./timeline": "./src/timeline.mjs"
+  },
+  "files": [
+    "src",
+    "build",
+    "csrc",
+    "test-app"
+  ],
+  "scripts": {
+    "build:wasm": "clang --target=wasm32-unknown-unknown -O3 -nostdlib -ffreestanding -fno-builtin -Wl,--no-entry -Wl,--export-memory -Wl,--initial-memory=100663296 -Wl,--max-memory=134217728 -Wl,-z,stack-size=1048576 -o build/engine.wasm csrc/core_engine.c",
+    "build:native": "gcc -O3 -shared -fPIC -o build/libcore_native.so csrc/core_engine.c",
+    "test": "node test_player_p2.mjs"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "playwright-core": "^1.49.0"
+  },
+  "license": "MIT"
+}

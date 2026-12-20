@@ -1,0 +1,181 @@
+use crate::canvas::Canvas;
+use crate::color::{BlendMode, Rgba};
+
+#[derive(Copy, Clone)]
+pub struct PpmInfo {
+    pub width: u32,
+    pub height: u32,
+    pub data_offset: usize,
+}
+
+#[total]
+fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+#[total]
+fn skip_ws_and_comments(bytes: &[u8], start: usize) -> usize {
+    let mut pos = start;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if is_ascii_ws(b) {
+            pos += 1;
+        } else if b == b'#' {
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            if pos < bytes.len() {
+                pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+#[total]
+fn parse_u32_token(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+    let mut pos = skip_ws_and_comments(bytes, start);
+    if pos >= bytes.len() {
+        return None;
+    }
+    let mut val: u64 = 0;
+    let mut digits: usize = 0;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b < b'0' || b > b'9' {
+            break;
+        }
+        val = val * 10 + ((b - b'0') as u64);
+        if val > 0xFFFF_FFFF {
+            return None;
+        }
+        digits += 1;
+        pos += 1;
+    }
+    if digits == 0 {
+        None
+    } else {
+        Some((val as u32, pos))
+    }
+}
+
+#[total]
+pub fn parse_ppm(bytes: &[u8]) -> Option<PpmInfo> {
+    if bytes.len() < 3 || bytes[0] != b'P' || bytes[1] != b'6' {
+        return None;
+    }
+    if !is_ascii_ws(bytes[2]) && bytes[2] != b'#' {
+        return None;
+    }
+    let (width, p1) = match parse_u32_token(bytes, 2) {
+        Some(v) => v,
+        None => return None,
+    };
+    if width == 0 || p1 >= bytes.len() || (!is_ascii_ws(bytes[p1]) && bytes[p1] != b'#') {
+        return None;
+    }
+    let (height, p2) = match parse_u32_token(bytes, p1) {
+        Some(v) => v,
+        None => return None,
+    };
+    if height == 0 || p2 >= bytes.len() || (!is_ascii_ws(bytes[p2]) && bytes[p2] != b'#') {
+        return None;
+    }
+    let (maxval, p3) = match parse_u32_token(bytes, p2) {
+        Some(v) => v,
+        None => return None,
+    };
+    if maxval != 255 || p3 >= bytes.len() || !is_ascii_ws(bytes[p3]) {
+        return None;
+    }
+    let data_offset = p3 + 1;
+    let avail = bytes.len() - data_offset;
+    let pixels = (width as u64) * (height as u64);
+    if pixels > (avail as u64) / 3 {
+        return None;
+    }
+    Some(PpmInfo { width, height, data_offset })
+}
+
+#[total]
+fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+#[total]
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+#[total]
+fn draw_ppm_row(
+    canvas: &mut Canvas<'_>,
+    ppm_bytes: &[u8],
+    row_off: usize,
+    src_w: i64,
+    dst_x: i64,
+    py: i32,
+    x_start: i64,
+    x_end: i64,
+    dst_w: i64,
+    alpha: u8,
+    mode: BlendMode,
+) {
+    let mut dx = x_start;
+    while dx < x_end {
+        let sx = (dx * src_w) / dst_w;
+        if sx >= 0 && sx < src_w {
+            let idx = row_off + (sx as usize) * 3;
+            if idx + 2 < ppm_bytes.len() {
+                let c = Rgba::rgba(ppm_bytes[idx], ppm_bytes[idx + 1], ppm_bytes[idx + 2], alpha);
+                canvas.blend_pixel_mode((dst_x + dx) as i32, py, c, mode);
+            }
+        }
+        dx += 1;
+    }
+}
+
+#[total]
+pub fn draw_ppm_scaled(
+    canvas: &mut Canvas<'_>,
+    ppm_bytes: &[u8],
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    alpha: u8,
+    mode: BlendMode,
+) -> bool {
+    let info = match parse_ppm(ppm_bytes) {
+        Some(v) => v,
+        None => return false,
+    };
+    if dst_w <= 0 || dst_h <= 0 {
+        return false;
+    }
+    if alpha == 0 || canvas.width == 0 || canvas.height == 0 {
+        return true;
+    }
+    let dw = dst_w as i64;
+    let dh = dst_h as i64;
+    let x_start = max_i64(0, -(dst_x as i64));
+    let x_end = min_i64(dw, (canvas.width as i64) - (dst_x as i64));
+    let y_start = max_i64(0, -(dst_y as i64));
+    let y_end = min_i64(dh, (canvas.height as i64) - (dst_y as i64));
+    let mut dy = y_start;
+    while dy < y_end {
+        let sy = (dy * (info.height as i64)) / dh;
+        if sy >= 0 && (sy as u32) < info.height {
+            let row_off = info.data_offset + (sy as usize) * (info.width as usize) * 3;
+            draw_ppm_row(
+                canvas, ppm_bytes, row_off, info.width as i64,
+                dst_x as i64, ((dst_y as i64) + dy) as i32,
+                x_start, x_end, dw, alpha, mode,
+            );
+        }
+        dy += 1;
+    }
+    true
+}

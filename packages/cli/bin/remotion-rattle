@@ -1,0 +1,1031 @@
+#!/usr/bin/env python3
+"""remotion-rattle unified CLI.
+
+Subcommands:
+  studio        Launch Remotion Studio server
+  render        Render a .rscene/.json/.tsx composition to video
+  still         Render a single frame to PNG/JPEG/WebP via the C bridge
+  compositions  List composition descriptors as JSON
+  benchmark     Measure cold-start frame latency and multi-frame throughput
+  transcribe    Transcribe audio/video to SRT (honest engine detection)
+  export-otio   Export .rscene to OpenTimelineIO (or --from-otio)
+  verify        Run proofs + engine self-test + deterministic repeat check
+  test          Run engine self-test (and optional P0 suite)
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def _find_root() -> Path:
+    env = os.environ.get("REMOTION_RATTLE_ROOT")
+    cands = []
+    if env:
+        cands.append(Path(env).resolve())
+    here = Path(__file__).resolve()
+    cands.extend(here.parents)
+    cands.append(Path("/home/antigravity/remotion-rattle"))
+    for c in cands:
+        if (c / "sdk" / "python" / "remotion_rattle" / "__init__.py").exists() and (
+            c / "build" / "remotion-rattle"
+        ).exists():
+            return c
+    return Path("/home/antigravity/remotion-rattle")
+
+
+ROOT = _find_root()
+sys.path.insert(0, str(ROOT / "sdk" / "python"))
+
+import remotion_rattle as rr  # noqa: E402
+
+BINARY = os.environ.get("REMOTION_RATTLE_BIN") or str(ROOT / "build" / "remotion-rattle")
+EXAMPLES_SCENE = ROOT / "examples" / "product_launch.rscene"
+
+
+def _die(msg: str, code: int = 1) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def _load_json_arg(raw: str | None) -> dict:
+    if not raw:
+        return {}
+    try:
+        val = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        _die(f"--props is not valid JSON: {exc}", 2)
+    if not isinstance(val, dict):
+        _die("--props must be a JSON object", 2)
+    return val
+
+
+def _parse_frames_arg(raw: str | None) -> tuple[int, int] | None:
+    if raw is None:
+        return None
+    m = re.match(r"^(\d+)-(\d+)$", raw.strip())
+    if not m:
+        _die(f"--frames must be START-END (got {raw!r})", 2)
+    s, e = int(m.group(1)), int(m.group(2))
+    if e <= s:
+        _die(f"--frames end must be greater than start (got {raw!r})", 2)
+    return s, e
+
+
+def _resolve_rscene_input(input_path: str) -> Path:
+    p = Path(input_path)
+    if not p.exists():
+        _die(f"input not found: {input_path}")
+    if p.suffix.lower() in (".tsx", ".jsx", ".ts"):
+        converter = ROOT / "tools" / "tsx2rscene.py"
+        if not converter.exists():
+            _die("TSX input requires tools/tsx2rscene.py or tools/tsx_compiler")
+        tmp = Path(tempfile.mkdtemp(prefix="rr_cli_tsx_"))
+        out = tmp / "scene.rscene"
+        res = subprocess.run(
+            [sys.executable, str(converter), str(p), "--out", str(out)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if res.returncode != 0 or not out.exists():
+            _die(f"TSX conversion failed: {res.stderr.strip() or res.stdout.strip()}")
+        return out
+    return p
+
+
+def _is_tsx_input(path_like) -> bool:
+    return Path(str(path_like)).suffix.lower() in (".tsx", ".jsx", ".ts")
+
+
+def _tsx_bridge_path() -> Path:
+    env = os.environ.get("REMOTION_TSX_BRIDGE_CLI")
+    if env and env.strip():
+        return Path(env.strip()).resolve()
+    return ROOT / "tools" / "tsx_compiler" / "src" / "sdk_bridge_cli.mjs"
+
+
+def _tsx_bridge_available() -> bool:
+    env = os.environ.get("REMOTION_TSX_BRIDGE_CLI")
+    if env and env.strip():
+        return True
+    return _tsx_bridge_path().exists()
+
+
+def _node_bin() -> str:
+    return shutil.which("node") or "node"
+
+
+def _delegate_tsx(
+    argv: list[str],
+    *,
+    engine_bin: str | None = None,
+    o3: bool = False,
+) -> int:
+    helper = ROOT / "packages" / "renderer" / "tsx_cli.js"
+    if not helper.exists():
+        _die(f"TSX CLI helper missing: {helper}")
+    env = os.environ.copy()
+    if engine_bin or o3:
+        env["REMOTION_RATTLE_BIN"] = rr._resolve_binary(engine_bin=engine_bin, o3=o3)
+    return subprocess.run([_node_bin(), str(helper)] + argv, env=env).returncode
+
+
+def _gl_note(gl: str | None) -> None:
+    if gl:
+        print(
+            f"[remotion-rattle] --gl {gl} accepted for Remotion CLI compatibility "
+            f"(native engine renders procedurally without OpenGL)",
+            file=sys.stderr,
+        )
+
+
+def _convert_image(png_bytes: bytes, width: int, height: int, fmt: str, scale: float, out_path: Path) -> None:
+    fmt = (fmt or "png").lower()
+    if fmt == "jpg":
+        fmt = "jpeg"
+    if fmt == "png" and (scale is None or float(scale) == 1.0):
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(png_bytes)
+        return
+    args = [
+        "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+        "-f", "image2pipe", "-vcodec", "png", "-i", "-",
+    ]
+    if scale is not None and float(scale) != 1.0:
+        sw = max(1, round(width * float(scale)))
+        sh = max(1, round(height * float(scale)))
+        args += ["-vf", f"scale={sw}:{sh}"]
+    args += ["-frames:v", "1"]
+    if fmt == "jpeg":
+        args += ["-q:v", "2"]
+    elif fmt == "webp":
+        args += ["-q:v", "85"]
+    elif fmt != "png":
+        _die(f"unsupported image format: {fmt}", 2)
+    args.append(str(out_path))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(args, input=png_bytes, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if res.returncode != 0:
+        _die(f"ffmpeg image conversion failed: {res.stderr.decode('utf-8', 'replace').strip()}")
+
+
+def _png_dims(png: bytes) -> tuple[int, int]:
+    if len(png) >= 24 and png[:8] == b"\x89PNG\r\n\x1a\n":
+        return int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
+    return 0, 0
+
+
+def _props_frame_json(props: dict, frame: int) -> tuple[bytes, int, int]:
+    merged = dict(props)
+    merged["mode"] = "raw"
+    merged["frame_start"] = frame
+    merged["frame_end"] = frame + 1
+    w = int(merged.get("width", 640))
+    h = int(merged.get("height", 360))
+    merged["width"] = w
+    merged["height"] = h
+    return json.dumps(merged).encode(), w, h
+
+
+def _render_still_props(props: dict, frame: int) -> tuple[bytes, int, int]:
+    payload, w, h = _props_frame_json(props, frame)
+    res = subprocess.run([BINARY], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if res.returncode != 0:
+        _die(f"renderer failed: {res.stderr.decode('utf-8', 'replace').strip()}")
+    raw = res.stdout
+    if len(raw) != w * h * 3:
+        _die(f"renderer returned {len(raw)} bytes, expected {w * h * 3}")
+    return rr.encode_png(raw, w, h), w, h
+
+
+def cmd_studio(args: argparse.Namespace) -> int:
+    server = ROOT / "studio" / "server.py"
+    if not server.exists():
+        _die(f"studio server not found: {server}")
+    cmd = [sys.executable, str(server), "--port", str(args.port), "--host", args.host]
+    if args.auth_token:
+        cmd += ["--auth-token", args.auth_token]
+    if getattr(args, "extra", None):
+        cmd += list(args.extra)
+    os.execv(sys.executable, cmd)
+    return 0  # unreachable
+
+
+def cmd_render(args: argparse.Namespace) -> int:
+    inp = Path(args.input)
+    if not inp.exists():
+        _die(f"input not found: {args.input}")
+    eff_backend = rr._resolve_backend(
+        gpu=bool(getattr(args, "gpu", False)),
+        backend=str(getattr(args, "backend", "cpu") or "cpu"),
+    )
+    use_gpu = eff_backend == "gpu"
+    if _is_tsx_input(inp) and _tsx_bridge_available() and not use_gpu:
+        _gl_note(args.gl)
+        tcmd = ["render", str(inp.resolve()), str(Path(args.output).resolve())]
+        if args.comp:
+            tcmd += ["--comp", args.comp]
+        if args.frames:
+            tcmd += ["--frames", args.frames]
+        if args.codec:
+            tcmd += ["--codec", args.codec]
+        if args.crf is not None:
+            tcmd += ["--crf", str(args.crf)]
+        if args.muted:
+            tcmd += ["--muted"]
+        if args.props:
+            tcmd += ["--props", args.props]
+        if args.gl:
+            tcmd += ["--gl", args.gl]
+        if args.concurrency and args.concurrency != 1:
+            tcmd += ["--concurrency", str(args.concurrency)]
+        return _delegate_tsx(
+            tcmd,
+            engine_bin=getattr(args, "engine_bin", None),
+            o3=bool(getattr(args, "o3", False)),
+        )
+
+    _gl_note(args.gl)
+    out = Path(args.output).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    frame_range = _parse_frames_arg(args.frames)
+    props_json = _load_json_arg(args.props)
+
+    if inp.suffix.lower() == ".json":
+        try:
+            base_props = json.loads(inp.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            _die(f"invalid JSON input: {exc}")
+        if not isinstance(base_props, dict):
+            _die("JSON input must be an object")
+        merged = dict(base_props)
+        merged.update(props_json)
+        merged["mode"] = "raw"
+        w = int(merged.get("width", 640))
+        h = int(merged.get("height", 360))
+        fps = int(merged.get("fps", 30))
+        dur = int(merged.get("duration", 120))
+        start, end = frame_range if frame_range else (0, dur)
+        merged["frame_start"] = start
+        merged["frame_end"] = end
+        total = end - start
+        payload = json.dumps(merged).encode()
+        encoder, pixfmt = rr._pick_encoder(args.codec)
+        ff_args = [
+            "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "pipe:0",
+        ]
+        if encoder == "prores_ks":
+            ff_args += ["-c:v", "prores_ks", "-profile:v", "422", "-pix_fmt", args.pixel_format or "yuva444p10le"]
+        else:
+            ff_args += ["-c:v", encoder]
+            if args.crf is not None:
+                ff_args += ["-crf", str(args.crf)]
+                if encoder in ("libvpx-vp9", "libvpx"):
+                    ff_args += ["-b:v", "0"]
+            ff_args += ["-pix_fmt", args.pixel_format or pixfmt]
+        if args.scale and float(args.scale) != 1.0:
+            ff_args += ["-vf", f"scale={max(1, round(w*args.scale))}:{max(1, round(h*args.scale))}"]
+        ff_args += ["-r", str(fps), "-frames:v", str(total), "-an", str(out)]
+        eng_bin = rr._resolve_binary(
+            engine_bin=getattr(args, "engine_bin", None),
+            o3=bool(getattr(args, "o3", False)),
+        )
+        eng = subprocess.Popen([eng_bin], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ff = subprocess.Popen(ff_args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert eng.stdin and eng.stdout and ff.stdin
+        eng.stdin.write(payload)
+        eng.stdin.close()
+        frame_bytes = w * h * 3
+        got = 0
+        last = -1
+        while True:
+            chunk = eng.stdout.read(65536)
+            if not chunk:
+                break
+            got += len(chunk)
+            try:
+                ff.stdin.write(chunk)
+            except BrokenPipeError:
+                break
+            rf = min(total, got // frame_bytes)
+            if rf != last:
+                last = rf
+                print(f"rendered {rf}/{total} frames")
+        eng.stdout.close()
+        erc = eng.wait()
+        eerr = eng.stderr.read().decode("utf-8", "replace") if eng.stderr else ""
+        if erc != 0:
+            ff.kill()
+            _die(f"renderer failed: {eerr.strip()}")
+        try:
+            ff.stdin.close()
+        except BrokenPipeError:
+            pass
+        frc = ff.wait()
+        ferr = ff.stderr.read().decode("utf-8", "replace") if ff.stderr else ""
+        if frc != 0:
+            _die(f"ffmpeg failed: {ferr.strip()}")
+        print(f"rendered {total}/{total} frames")
+        gl_part = f", gl={args.gl}" if getattr(args, "gl", None) else ""
+        print(f"Rendered {total} frames to {out} ({out.stat().st_size} bytes{gl_part})")
+        return 0
+
+    scene_file = inp.resolve() if (use_gpu and _is_tsx_input(inp)) else _resolve_rscene_input(str(inp))
+    asset_root = args.asset_root
+    last_frame = -1
+
+    def on_progress(ev: dict) -> None:
+        nonlocal last_frame
+        rf = int(ev.get("renderedFrames", 0))
+        total = int(ev.get("totalFrames", 0)) or (frame_range[1] - frame_range[0] if frame_range else 0)
+        if rf != last_frame:
+            last_frame = rf
+            print(f"rendered {rf}/{total} frames")
+
+    res = rr.render_media(
+        str(scene_file),
+        str(out),
+        codec=args.codec,
+        frame_range=frame_range,
+        muted=args.muted,
+        on_progress=on_progress,
+        asset_root=asset_root,
+        crf=args.crf,
+        pixel_format=args.pixel_format,
+        scale=args.scale,
+        concurrency=args.concurrency,
+        engine_bin=getattr(args, "engine_bin", None),
+        o3=bool(getattr(args, "o3", False)),
+        shutter_angle=float(getattr(args, "shutter_angle", 0.0) or 0.0),
+        motion_blur_samples=int(getattr(args, "motion_blur_samples", 4) or 4),
+        motion_blur_filter=str(getattr(args, "motion_blur_filter", "box") or "box"),
+        gpu=use_gpu,
+        backend=eff_backend,
+        comp=args.comp,
+        props=props_json or None,
+    )
+    total = res["frames"]
+    gl_part = f", gl={args.gl}" if getattr(args, "gl", None) else ""
+    mb_part = (
+        f", shutter={res['shutterAngle']}deg/{res['motionBlurSamples']}x"
+        if res.get("shutterAngle", 0.0) > 0.0
+        else ""
+    )
+    conc_part = f", concurrency={res['concurrency']}" if res.get("concurrency", 1) > 1 else ""
+    gpu_part = f", backend=gpu ({res.get('avgGpuMs', 0.0)} ms/f)" if use_gpu else ""
+    print(f"Rendered {total} frames to {out} ({res['sizeInBytes']} bytes, codec={res['codec']}{gpu_part}{conc_part}{mb_part}{gl_part})")
+    return 0
+
+
+def cmd_still(args: argparse.Namespace) -> int:
+    inp = Path(args.input)
+    if not inp.exists():
+        _die(f"input not found: {args.input}")
+    eff_backend = rr._resolve_backend(
+        gpu=bool(getattr(args, "gpu", False)),
+        backend=str(getattr(args, "backend", "cpu") or "cpu"),
+    )
+    use_gpu = eff_backend == "gpu"
+    if _is_tsx_input(inp) and _tsx_bridge_available() and not use_gpu:
+        _gl_note(args.gl)
+        tcmd = ["still", str(inp.resolve()), str(Path(args.output).resolve())]
+        if args.comp:
+            tcmd += ["--comp", args.comp]
+        if args.frame is not None:
+            tcmd += ["--frame", str(args.frame)]
+        if args.props:
+            tcmd += ["--props", args.props]
+        if args.image_format:
+            tcmd += ["--image-format", args.image_format]
+        if args.scale is not None:
+            tcmd += ["--scale", str(args.scale)]
+        if args.gl:
+            tcmd += ["--gl", args.gl]
+        return _delegate_tsx(
+            tcmd,
+            engine_bin=getattr(args, "engine_bin", None),
+            o3=bool(getattr(args, "o3", False)),
+        )
+
+    _gl_note(args.gl)
+    out = Path(args.output).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fmt = args.image_format.lower()
+    props_json = _load_json_arg(args.props)
+    shutter = float(getattr(args, "shutter_angle", 0.0) or 0.0)
+    mb_samples = int(getattr(args, "motion_blur_samples", 4) or 4)
+    mb_filter = str(getattr(args, "motion_blur_filter", "box") or "box")
+    eng_bin = getattr(args, "engine_bin", None)
+    use_o3 = bool(getattr(args, "o3", False))
+
+    if inp.suffix.lower() == ".json":
+        try:
+            data = json.loads(inp.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            _die(f"invalid JSON input: {exc}")
+        if isinstance(data, dict) and isinstance(data.get("scene"), str):
+            scene_text = data["scene"]
+            png = rr.render_still(
+                scene_text,
+                frame=args.frame,
+                asset_root=args.asset_root,
+                shutter_angle=shutter,
+                motion_blur_samples=mb_samples,
+                motion_blur_filter=mb_filter,
+                engine_bin=eng_bin,
+                o3=use_o3,
+                gpu=use_gpu,
+                backend=eff_backend,
+            )
+            w, h = _png_dims(png)
+        else:
+            props = dict(data) if isinstance(data, dict) else {}
+            props.update(props_json)
+            png, w, h = _render_still_props(props, args.frame)
+    else:
+        scene_file = inp.resolve() if (use_gpu and _is_tsx_input(inp)) else _resolve_rscene_input(str(inp))
+        png = rr.render_still(
+            str(scene_file),
+            frame=args.frame,
+            asset_root=args.asset_root,
+            shutter_angle=shutter,
+            motion_blur_samples=mb_samples,
+            motion_blur_filter=mb_filter,
+            engine_bin=eng_bin,
+            o3=use_o3,
+            gpu=use_gpu,
+            backend=eff_backend,
+            comp=args.comp,
+            props=props_json or None,
+        )
+        w, h = _png_dims(png)
+
+    if fmt == "png" and (args.scale is None or float(args.scale) == 1.0):
+        out.write_bytes(png)
+    else:
+        _convert_image(png, w, h, fmt, args.scale, out)
+    gl_part = f", gl={args.gl}" if getattr(args, "gl", None) else ""
+    mb_part = f", shutter={shutter}deg/{mb_samples}x" if shutter > 0.0 and mb_samples > 1 else ""
+    gpu_part = ", backend=gpu" if use_gpu else ""
+    print(f"Wrote {out} ({w}x{h}, {out.stat().st_size} bytes{gpu_part}{mb_part}{gl_part})")
+    return 0
+
+
+def cmd_compositions(args: argparse.Namespace) -> int:
+    inp = Path(args.input)
+    if not inp.exists():
+        _die(f"input not found: {args.input}")
+    suffix = inp.suffix.lower()
+    if suffix in (".tsx", ".jsx", ".ts"):
+        if _tsx_bridge_available():
+            props_json = _load_json_arg(args.props)
+            ccmd = ["compositions", str(inp.resolve())]
+            if props_json:
+                ccmd += ["--props", json.dumps(props_json)]
+            return _delegate_tsx(ccmd)
+        compiler_dir = ROOT / "tools" / "tsx_compiler"
+        candidates = []
+        if compiler_dir.exists():
+            for name in ("cli.js", "cli.mjs", "cli.cjs", "cli.py"):
+                if (compiler_dir / name).exists():
+                    candidates.append(compiler_dir / name)
+        if candidates:
+            cli = candidates[0]
+            cmd = ["node", str(cli), "compositions", str(inp)] if cli.suffix != ".py" else [
+                sys.executable, str(cli), "compositions", str(inp)
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if res.returncode == 0:
+                try:
+                    parsed = json.loads(res.stdout)
+                    print(json.dumps(parsed))
+                    return 0
+                except json.JSONDecodeError:
+                    pass
+            err = {
+                "ok": False,
+                "error": {
+                    "code": "ERR_TSX_COMPILER",
+                    "message": "tools/tsx_compiler failed to list compositions",
+                    "detail": (res.stderr or res.stdout).strip(),
+                },
+            }
+            print(json.dumps(err), file=sys.stderr)
+            return 2
+        converter = ROOT / "tools" / "tsx2rscene.py"
+        if converter.exists():
+            res = subprocess.run([sys.executable, str(converter), str(inp)], capture_output=True, text=True, timeout=120)
+            if res.returncode == 0 and res.stdout.strip():
+                comps = rr.get_compositions(res.stdout)
+                stem = inp.stem
+                for c in comps:
+                    c["id"] = stem
+                print(json.dumps(comps))
+                return 0
+        err = {
+            "ok": False,
+            "error": {
+                "code": "ERR_TSX_COMPILER",
+                "message": "tools/tsx_compiler (or a working tools/tsx2rscene.py) is required for TSX compositions",
+            },
+        }
+        print(json.dumps(err), file=sys.stderr)
+        return 2
+    try:
+        comps = rr.get_compositions(str(inp))
+    except Exception as exc:
+        err = {"ok": False, "error": {"code": "ERR_COMPOSITIONS", "message": str(exc)}}
+        print(json.dumps(err), file=sys.stderr)
+        return 1
+    print(json.dumps(comps))
+    return 0
+
+
+def cmd_benchmark(args: argparse.Namespace) -> int:
+    inp = Path(args.input)
+    if not inp.exists():
+        _die(f"input not found: {args.input}")
+    if getattr(args, "gl", None):
+        _gl_note(args.gl)
+    scene_file = _resolve_rscene_input(str(inp))
+    scene_text = scene_file.read_text(encoding="utf-8")
+    cfg = rr.parse_rscene_config(scene_text)
+    frames = int(args.frames)
+    runs = int(args.runs)
+    if frames < 1 or runs < 1:
+        _die("--frames and --runs must be positive", 2)
+    if frames > cfg["duration"]:
+        frames = cfg["duration"]
+    cold_times = []
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        rr.render_still(scene_file, frame=0, asset_root=args.asset_root)
+        cold_times.append((time.perf_counter() - t0) * 1000.0)
+    # Throughput: time one streaming invocation of `frames` frames (raw stdout discarded)
+    eng_bin = rr._resolve_binary(
+        engine_bin=getattr(args, "engine_bin", None),
+        o3=bool(getattr(args, "o3", False)),
+    )
+    input_bytes = rr._build_scene_input(scene_text, 0, frames)
+    t0 = time.perf_counter()
+    res = subprocess.run(
+        [eng_bin],
+        input=input_bytes,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    elapsed = time.perf_counter() - t0
+    if res.returncode != 0:
+        _die(f"benchmark render failed: {res.stderr.decode('utf-8', 'replace').strip()}")
+    fps = frames / elapsed if elapsed > 0 else 0.0
+    payload = {
+        "fps": round(fps, 3),
+        "cold_ms_median": round(statistics.median(cold_times), 3),
+        "cold_ms_min": round(min(cold_times), 3),
+        "runs": runs,
+        "frames": frames,
+        "width": cfg["width"],
+        "height": cfg["height"],
+        "throughput_ms": round(elapsed * 1000.0, 3),
+    }
+    if getattr(args, "gl", None):
+        payload["gl"] = args.gl
+    print(json.dumps(payload))
+    return 0
+
+
+def _extract_wav_16k_mono(src: Path, out_wav: Path) -> None:
+    res = subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+            "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(out_wav),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if res.returncode != 0 or not out_wav.exists() or out_wav.stat().st_size < 44:
+        _die(f"ffmpeg audio extraction failed: {res.stderr.strip()}")
+
+
+def _srt_timestamp(seconds: float) -> str:
+    ms_total = int(round(max(0.0, seconds) * 1000.0))
+    h = ms_total // 3600000
+    ms_total %= 3600000
+    m = ms_total // 60000
+    ms_total %= 60000
+    s = ms_total // 1000
+    ms = ms_total % 1000
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _write_srt(segments: list[tuple[float, float, str]], out: Path) -> None:
+    lines = []
+    for i, (start, end, text) in enumerate(segments, 1):
+        lines.append(str(i))
+        lines.append(f"{_srt_timestamp(start)} --> {_srt_timestamp(end)}")
+        lines.append(text.strip() or "[speech]")
+        lines.append("")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+
+def cmd_transcribe(args: argparse.Namespace) -> int:
+    out_arg = Path(args.out) if args.out else None
+
+    if args.srt_input:
+        src = Path(args.srt_input)
+        if not src.exists():
+            _die(f"SRT input not found: {src}")
+        raw = src.read_text(encoding="utf-8")
+        # lightweight canonicalization: normalize CRLF and ensure trailing newline
+        normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+        if not normalized.endswith("\n"):
+            normalized += "\n"
+        if not re.search(r"\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}", normalized):
+            _die(f"SRT input has no valid timestamp cues: {src}")
+        out = out_arg or (Path(args.input).with_suffix(".srt") if args.input else src)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(normalized, encoding="utf-8")
+        print(json.dumps({
+            "output": str(out),
+            "engine": "srt-input-passthrough",
+            "cues": len(re.findall(r"-->\s*\d{2}:\d{2}:\d{2}", normalized)),
+        }))
+        return 0
+
+    if not args.input:
+        _die("transcribe requires an input audio/video file (or --srt-input)")
+    src = Path(args.input)
+    if not src.exists():
+        _die(f"input not found: {args.input}")
+    engine = args.engine
+    out = out_arg or src.with_suffix(".srt")
+
+    whisper_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
+    model = args.model or os.environ.get("WHISPER_MODEL")
+    openai_key = os.environ.get("OPENAI_API_KEY")
+
+    if engine in ("auto", "whisper-cpp"):
+        if whisper_bin and model:
+            with tempfile.TemporaryDirectory(prefix="rr_whisper_") as td:
+                wav = Path(td) / "audio.wav"
+                _extract_wav_16k_mono(src, wav)
+                base = out.with_suffix("")
+                cmd = [whisper_bin, "-m", model, "-f", str(wav), "-osrt", "-of", str(base)]
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+                if res.returncode != 0:
+                    _die(f"whisper-cpp failed: {res.stderr.strip() or res.stdout.strip()}")
+                produced = Path(str(base) + ".srt")
+                if produced != out and produced.exists():
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(produced), str(out))
+                if not out.exists():
+                    _die("whisper-cpp did not produce an SRT file")
+            print(json.dumps({"output": str(out), "engine": "whisper-cpp"}))
+            return 0
+        if engine == "whisper-cpp":
+            _die(
+                "whisper-cpp engine unavailable: install whisper-cli/whisper-cpp and set WHISPER_MODEL "
+                "(or pass --model /path/to/ggml-model.bin)"
+            )
+
+    if engine in ("auto", "openai"):
+        if openai_key:
+            with tempfile.TemporaryDirectory(prefix="rr_openai_") as td:
+                wav = Path(td) / "audio.wav"
+                _extract_wav_16k_mono(src, wav)
+                boundary = "----remotionrattle" + hashlib.sha256(os.urandom(16)).hexdigest()[:16]
+                wav_bytes = wav.read_bytes()
+                parts = []
+                parts.append(
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n".encode()
+                )
+                parts.append(
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nsrt\r\n".encode()
+                )
+                parts.append(
+                    (
+                        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n"
+                        "Content-Type: audio/wav\r\n\r\n"
+                    ).encode()
+                    + wav_bytes + b"\r\n"
+                )
+                parts.append(f"--{boundary}--\r\n".encode())
+                body = b"".join(parts)
+                import urllib.request
+                req = urllib.request.Request(
+                    "https://api.openai.com/v1/audio/transcriptions",
+                    data=body,
+                    headers={
+                        "Authorization": f"Bearer {openai_key}",
+                        "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    },
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=300) as resp:
+                        srt_text = resp.read().decode("utf-8", "replace")
+                except Exception as exc:
+                    _die(f"OpenAI transcription API request failed: {exc}")
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(srt_text, encoding="utf-8")
+            print(json.dumps({"output": str(out), "engine": "openai"}))
+            return 0
+        if engine == "openai":
+            _die("openai engine unavailable: set OPENAI_API_KEY environment variable")
+
+    if engine == "local":
+        # Honest energy/silence-based segmentation fallback (NOT speech recognition).
+        with tempfile.TemporaryDirectory(prefix="rr_local_") as td:
+            wav = Path(td) / "audio.wav"
+            _extract_wav_16k_mono(src, wav)
+            res = subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-i", str(wav), "-af",
+                    "silencedetect=noise=-35dB:d=0.25", "-f", "null", "-",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            text = res.stderr
+            duration = 0.0
+            m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+            if m:
+                duration = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+            silences = []
+            for sm in re.finditer(r"silence_start:\s*([0-9.]+)", text):
+                silences.append(float(sm.group(1)))
+            silence_ends = [float(x.group(1)) for x in re.finditer(r"silence_end:\s*([0-9.]+)", text)]
+            segments = []
+            cursor = 0.0
+            for idx, sstart in enumerate(silences):
+                send = silence_ends[idx] if idx < len(silence_ends) else duration
+                if sstart > cursor + 0.05:
+                    segments.append((cursor, sstart, "[speech]"))
+                cursor = max(cursor, send)
+            if duration > cursor + 0.05:
+                segments.append((cursor, duration, "[speech]"))
+            if not segments:
+                segments = [(0.0, max(duration, 1.0), "[speech]")]
+            _write_srt(segments, out)
+            print(json.dumps({
+                "output": str(out),
+                "engine": "energy-segments-fallback",
+                "note": "No speech recognition was performed; segments are silence/energy based placeholders.",
+                "segments": len(segments),
+                "duration": duration,
+            }), file=sys.stderr)
+            print(str(out))
+            return 0
+
+    _die(
+        "No transcription engine available. Install whisper.cpp (whisper-cli/whisper-cpp + set WHISPER_MODEL), "
+        "set OPENAI_API_KEY for the OpenAI API, use --engine local for honest energy segmentation, "
+        "or pass --srt-input existing.srt.",
+        2,
+    )
+    return 2
+
+
+def cmd_export_otio(args: argparse.Namespace) -> int:
+    script = ROOT / "tools" / "export_otio.py"
+    if not script.exists():
+        _die(f"export_otio.py not found: {script}")
+    cmd = [sys.executable, str(script), args.input]
+    if args.out:
+        cmd += ["--out", args.out]
+    if args.from_otio:
+        cmd += ["--from-otio"]
+    if args.rscene_out:
+        cmd += ["--rscene-out", args.rscene_out]
+    if getattr(args, "name", None):
+        cmd += ["--name", args.name]
+    res = subprocess.run(cmd)
+    return res.returncode
+
+
+def _tiny_scene() -> str:
+    return (
+        "CONFIG 64 48 30 4\n"
+        "BG 0 4 10 20 30 40 50 60\n"
+        "RECT 0 4 4 4 4 4 56 40 6 220 80 40 255 1\n"
+    )
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    proofs_ok = False
+    self_test_ok = False
+    deterministic = False
+    details = {}
+
+    proofs_script = ROOT / "scripts" / "check-proofs.sh"
+    if proofs_script.exists():
+        res = subprocess.run(["bash", str(proofs_script)], capture_output=True, text=True, timeout=600)
+        proofs_ok = res.returncode == 0
+        details["proofs_rc"] = res.returncode
+        if not proofs_ok:
+            details["proofs_stderr"] = res.stderr[-1000:]
+    else:
+        details["proofs_error"] = "scripts/check-proofs.sh missing"
+
+    res = subprocess.run([BINARY, "--self-test"], capture_output=True, timeout=300)
+    self_test_ok = res.returncode == 0
+    details["self_test_rc"] = res.returncode
+
+    try:
+        scene = _tiny_scene()
+        hashes = []
+        for _ in range(2):
+            raw, w, h = rr.render_still_raw(scene, frame=1)
+            hashes.append(hashlib.sha256(raw).hexdigest())
+        deterministic = hashes[0] == hashes[1]
+        details["sha256"] = hashes[0]
+    except Exception as exc:
+        details["deterministic_error"] = str(exc)
+
+    ok = bool(proofs_ok and self_test_ok and deterministic)
+    print(json.dumps({
+        "proofs_ok": proofs_ok,
+        "self_test_ok": self_test_ok,
+        "deterministic": deterministic,
+        "ok": ok,
+        "details": details,
+    }))
+    return 0 if ok else 1
+
+
+def cmd_test(args: argparse.Namespace) -> int:
+    res = subprocess.run([BINARY, "--self-test"], capture_output=True, timeout=300)
+    print(f"engine self-test: {'ok' if res.returncode == 0 else 'failed'} (rc={res.returncode})")
+    rc = res.returncode
+    if args.suite == "p0":
+        p0 = ROOT / "tests" / "p0"
+        if not p0.exists():
+            _die(f"P0 test suite not found: {p0}")
+        scripts = sorted([p for p in p0.iterdir() if p.is_file() and os.access(p, os.X_OK)])
+        print(f"P0 suite: {len(scripts)} executable scripts in {p0}")
+        for s in scripts:
+            r = subprocess.run([str(s)] if os.access(s, os.X_OK) else ["bash", str(s)], capture_output=True)
+            print(f"  {s.name}: rc={r.returncode}")
+            if r.returncode != 0:
+                rc = r.returncode
+    return rc
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="remotion-rattle",
+        description="Unified CLI for the native remotion-rattle video engine",
+        epilog=(
+            "Subcommands: studio, render, still, compositions, benchmark, "
+            "transcribe, export-otio, verify, test"
+        ),
+    )
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    p = sub.add_parser("studio", help="Launch Remotion Studio server")
+    p.add_argument("--port", type=int, default=8765, help="Listen port (default 8765)")
+    p.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    p.add_argument("--auth-token", default=None, help="Bearer auth token for /api/*")
+    p.add_argument("extra", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_studio)
+
+    p = sub.add_parser("render", help="Render a .rscene/.json/.tsx composition to video")
+    p.add_argument("input", help="Input .rscene, .json, or .tsx")
+    p.add_argument("output", help="Output video path (e.g. out.mp4)")
+    p.add_argument("--codec", default="h264", choices=["h264", "h265", "vp9", "vp8", "prores", "av1"],
+                   help="Output codec (default h264)")
+    p.add_argument("--crf", type=int, default=None, help="Constant rate factor / quality")
+    p.add_argument("--frames", default=None, metavar="START-END", help="Frame range [start, end)")
+    p.add_argument("--scale", type=float, default=None, help="Output scale factor")
+    p.add_argument("--pixel-format", default=None, help="Output pixel format")
+    p.add_argument("--muted", action="store_true", help="Disable audio (-an)")
+    p.add_argument("--props", default=None, help="JSON input props")
+    p.add_argument("--asset-root", default=None, help="Asset root directory for .rscene assets")
+    p.add_argument("--concurrency", type=int, default=1,
+                   help="Parallel multi-core worker processes (default 1)")
+    p.add_argument("--engine-bin", default=None, metavar="PATH",
+                   help="Explicit native remotion-rattle engine binary path")
+    p.add_argument("--o3", action="store_true",
+                   help="Use build/remotion-rattle-o3 if available (falls back cleanly to build/remotion-rattle)")
+    p.add_argument("--shutter-angle", type=float, default=0.0, metavar="DEG",
+                   help="Cinema shutter angle in degrees (e.g. 180 for film 180-deg motion blur; 0 disables)")
+    p.add_argument("--motion-blur-samples", type=int, default=4, metavar="N",
+                   help="Sub-frame temporal samples per frame when --shutter-angle > 0 (default 4)")
+    p.add_argument("--motion-blur-filter", default="box", choices=["box", "tent", "cosine"],
+                   help="Shutter temporal filter kernel: box, tent, cosine (default box)")
+    p.add_argument("--gpu", action="store_true",
+                   help="Render using the Vulkan WGSL GPU compositor (ui_compositor.wgsl)")
+    p.add_argument("--backend", default="cpu", choices=["cpu", "gpu", "auto"],
+                   help="Rendering backend: cpu, gpu, or auto (default cpu)")
+    p.add_argument("--comp", "--composition", dest="comp", default=None, help="Composition id (TSX inputs)")
+    p.add_argument("--gl", default=None, metavar="BACKEND",
+                   help="Remotion-compatible GL backend hint (angle, swangle, egl, ...); accepted, native engine renders without OpenGL")
+    p.set_defaults(func=cmd_render)
+
+    p = sub.add_parser("still", help="Render a single frame via the C bridge")
+    p.add_argument("input", help="Input .rscene/.json/.tsx")
+    p.add_argument("output", help="Output image path")
+    p.add_argument("--frame", type=int, default=0, help="Frame index (default 0)")
+    p.add_argument("--props", default=None, help="JSON input props")
+    p.add_argument("--asset-root", default=None, help="Asset root directory")
+    p.add_argument("--image-format", default="png", choices=["png", "jpeg", "jpg", "webp"],
+                   help="Output image format (default png)")
+    p.add_argument("--scale", type=float, default=None, help="Output scale factor")
+    p.add_argument("--engine-bin", default=None, metavar="PATH",
+                   help="Explicit native remotion-rattle engine binary path")
+    p.add_argument("--o3", action="store_true",
+                   help="Use build/remotion-rattle-o3 if available (falls back cleanly to build/remotion-rattle)")
+    p.add_argument("--shutter-angle", type=float, default=0.0, metavar="DEG",
+                   help="Cinema shutter angle in degrees (e.g. 180 for film motion blur; 0 disables)")
+    p.add_argument("--motion-blur-samples", type=int, default=4, metavar="N",
+                   help="Sub-frame temporal samples per frame when --shutter-angle > 0 (default 4)")
+    p.add_argument("--motion-blur-filter", default="box", choices=["box", "tent", "cosine"],
+                   help="Shutter temporal filter kernel: box, tent, cosine (default box)")
+    p.add_argument("--gpu", action="store_true",
+                   help="Render using the Vulkan WGSL GPU compositor (ui_compositor.wgsl)")
+    p.add_argument("--backend", default="cpu", choices=["cpu", "gpu", "auto"],
+                   help="Rendering backend: cpu, gpu, or auto (default cpu)")
+    p.add_argument("--comp", "--composition", dest="comp", default=None, help="Composition id (TSX inputs)")
+    p.add_argument("--gl", default=None, metavar="BACKEND",
+                   help="Remotion-compatible GL backend hint (angle, swangle, egl, ...); accepted, native engine renders without OpenGL")
+    p.set_defaults(func=cmd_still)
+
+    p = sub.add_parser("compositions", help="List composition descriptors as JSON")
+    p.add_argument("input", help="Input .rscene/.json/.tsx")
+    p.add_argument("--props", default=None, help="JSON input props")
+    p.set_defaults(func=cmd_compositions)
+
+    p = sub.add_parser("benchmark", help="Measure cold-start and throughput timings")
+    p.add_argument("input", help="Input .rscene")
+    p.add_argument("--frames", type=int, default=10, help="Frames for throughput run (default 10)")
+    p.add_argument("--runs", type=int, default=5, help="Cold-start timing runs (default 5)")
+    p.add_argument("--asset-root", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--engine-bin", default=None, metavar="PATH",
+                   help="Explicit native remotion-rattle engine binary path")
+    p.add_argument("--o3", action="store_true",
+                   help="Use build/remotion-rattle-o3 if available (falls back cleanly to build/remotion-rattle)")
+    p.add_argument("--gl", default=None, metavar="BACKEND", help="Optional GL backend metadata hint")
+    p.set_defaults(func=cmd_benchmark)
+
+    p = sub.add_parser("transcribe", help="Transcribe audio/video to SRT")
+    p.add_argument("input", nargs="?", default=None, help="Input audio or video file")
+    p.add_argument("--engine", default="auto", choices=["auto", "whisper-cpp", "openai", "local"],
+                   help="Transcription engine (default auto)")
+    p.add_argument("--out", default=None, help="Output SRT path")
+    p.add_argument("--srt-input", default=None, help="Validate/normalize an existing SRT sidecar")
+    p.add_argument("--model", default=None, help="whisper.cpp model path (or WHISPER_MODEL)")
+    p.set_defaults(func=cmd_transcribe)
+
+    p = sub.add_parser("export-otio", help="Export .rscene to OpenTimelineIO (or reconstruct)")
+    p.add_argument("input", help="Input .rscene (or .otio with --from-otio)")
+    p.add_argument("--out", default=None, help="Output .otio/.rscene path")
+    p.add_argument("--from-otio", action="store_true", help="Reconstruct .rscene from .otio")
+    p.add_argument("--rscene-out", default=None, help="Also write reconstructed .rscene during export")
+    p.add_argument("--name", default=None, help="Override timeline name")
+    p.set_defaults(func=cmd_export_otio)
+
+    p = sub.add_parser("verify", help="Run proofs, engine self-test, deterministic check")
+    p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("test", help="Run engine self-test (and optional P0 suite)")
+    p.add_argument("--suite", default=None, choices=["p0"], help="Optional extra test suite")
+    p.set_defaults(func=cmd_test)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        parser.print_help()
+        return 2
+    try:
+        return int(args.func(args))
+    except rr.RenderCancelledError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 130
+    except rr.RemotionRattleError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

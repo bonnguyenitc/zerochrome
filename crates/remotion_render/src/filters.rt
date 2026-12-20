@@ -1,0 +1,221 @@
+use crate::canvas::Canvas;
+use crate::color::Rgba;
+use crate::shapes::draw_rect;
+
+const FALLBACK_LINE_BYTES: usize = 65536;
+
+#[total]
+fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+#[total]
+fn clamp_range(
+    start: i32,
+    len: i32,
+    clip_lo: i32,
+    clip_hi: i32,
+    limit: u32,
+    max_span: usize,
+) -> (usize, usize) {
+    let lo64 = if (start as i64) > (clip_lo as i64) { start as i64 } else { clip_lo as i64 };
+    let lo = if lo64 < 0 { 0 } else { lo64 };
+    let end64 = (start as i64) + (len as i64);
+    let hi64 = min_i64(end64, min_i64(clip_hi as i64, limit as i64));
+    if hi64 <= lo {
+        return (0, 0);
+    }
+    let span = (hi64 - lo) as usize;
+    let clamped = if span > max_span { max_span } else { span };
+    (lo as usize, clamped)
+}
+
+#[total]
+fn init_window_sum(line: &[u8], len: usize, r: usize) -> (u64, u64, u64, u64) {
+    if len == 0 {
+        return (0, 0, 0, 0);
+    }
+    let hi = if r < len { r } else { len - 1 };
+    let mut sr: u64 = 0;
+    let mut sg: u64 = 0;
+    let mut sb: u64 = 0;
+    let mut k: usize = 0;
+    while k <= hi {
+        let idx = k * 3;
+        if idx + 2 < line.len() {
+            sr += line[idx] as u64;
+            sg += line[idx + 1] as u64;
+            sb += line[idx + 2] as u64;
+        }
+        k += 1;
+    }
+    (sr, sg, sb, (hi + 1) as u64)
+}
+
+#[total]
+fn copy_horiz_row(canvas: &Canvas<'_>, py: usize, x0: usize, rw: usize, line: &mut [u8]) {
+    let row_base = py * (canvas.width as usize) * 3;
+    let plen = canvas.pixels.len();
+    let mut i: usize = 0;
+    while i < rw && i * 3 + 2 < line.len() {
+        let src = row_base + (x0 + i) * 3;
+        if src + 2 < plen {
+            line[i * 3] = canvas.pixels[src];
+            line[i * 3 + 1] = canvas.pixels[src + 1];
+            line[i * 3 + 2] = canvas.pixels[src + 2];
+        }
+        i += 1;
+    }
+}
+
+#[total]
+fn blur_horiz_row(
+    canvas: &mut Canvas<'_>,
+    py: usize,
+    x0: usize,
+    rw: usize,
+    r: usize,
+    line: &mut [u8],
+) {
+    copy_horiz_row(canvas, py, x0, rw, line);
+    let row_base = py * (canvas.width as usize) * 3;
+    let plen = canvas.pixels.len();
+    let (mut sr, mut sg, mut sb, mut count) = init_window_sum(line, rw, r);
+    let mut x: usize = 0;
+    while x < rw {
+        let dst = row_base + (x0 + x) * 3;
+        if count > 0 && dst + 2 < plen {
+            canvas.pixels[dst] = (sr / count) as u8;
+            canvas.pixels[dst + 1] = (sg / count) as u8;
+            canvas.pixels[dst + 2] = (sb / count) as u8;
+        }
+        let add_i = x + 1 + r;
+        if add_i < rw && add_i * 3 + 2 < line.len() {
+            sr += line[add_i * 3] as u64;
+            sg += line[add_i * 3 + 1] as u64;
+            sb += line[add_i * 3 + 2] as u64;
+            count += 1;
+        }
+        if x >= r && count > 1 && (x - r) * 3 + 2 < line.len() {
+            let sub = (x - r) * 3;
+            sr -= line[sub] as u64;
+            sg -= line[sub + 1] as u64;
+            sb -= line[sub + 2] as u64;
+            count -= 1;
+        }
+        x += 1;
+    }
+}
+
+#[total]
+fn copy_vert_col(canvas: &Canvas<'_>, px: usize, y0: usize, rh: usize, line: &mut [u8]) {
+    let stride = (canvas.width as usize) * 3;
+    let col_off = px * 3;
+    let plen = canvas.pixels.len();
+    let mut i: usize = 0;
+    while i < rh && i * 3 + 2 < line.len() {
+        let src = (y0 + i) * stride + col_off;
+        if src + 2 < plen {
+            line[i * 3] = canvas.pixels[src];
+            line[i * 3 + 1] = canvas.pixels[src + 1];
+            line[i * 3 + 2] = canvas.pixels[src + 2];
+        }
+        i += 1;
+    }
+}
+
+#[total]
+fn blur_vert_col(
+    canvas: &mut Canvas<'_>,
+    px: usize,
+    y0: usize,
+    rh: usize,
+    r: usize,
+    line: &mut [u8],
+) {
+    copy_vert_col(canvas, px, y0, rh, line);
+    let stride = (canvas.width as usize) * 3;
+    let col_off = px * 3;
+    let plen = canvas.pixels.len();
+    let (mut sr, mut sg, mut sb, mut count) = init_window_sum(line, rh, r);
+    let mut y: usize = 0;
+    while y < rh {
+        let dst = (y0 + y) * stride + col_off;
+        if count > 0 && dst + 2 < plen {
+            canvas.pixels[dst] = (sr / count) as u8;
+            canvas.pixels[dst + 1] = (sg / count) as u8;
+            canvas.pixels[dst + 2] = (sb / count) as u8;
+        }
+        let add_i = y + 1 + r;
+        if add_i < rh && add_i * 3 + 2 < line.len() {
+            sr += line[add_i * 3] as u64;
+            sg += line[add_i * 3 + 1] as u64;
+            sb += line[add_i * 3 + 2] as u64;
+            count += 1;
+        }
+        if y >= r && count > 1 && (y - r) * 3 + 2 < line.len() {
+            let sub = (y - r) * 3;
+            sr -= line[sub] as u64;
+            sg -= line[sub + 1] as u64;
+            sb -= line[sub + 2] as u64;
+            count -= 1;
+        }
+        y += 1;
+    }
+}
+
+/// Arena-backed separable box blur with caller-owned scratch slice.
+///
+/// Requires `scratch.len() >= max(rw, rh) * 3` where `(rw, rh)` are the blur
+/// rect dimensions clipped to the canvas clip rect. Returns `false` without
+/// modifying `canvas` if scratch is too small. No `640x360` or radius-8 cap.
+#[total]
+pub fn box_blur_rect_scratch(
+    canvas: &mut Canvas<'_>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    scratch: &mut [u8],
+) -> bool {
+    if w <= 0 || h <= 0 || radius <= 0 || canvas.width == 0 || canvas.height == 0 {
+        return true;
+    }
+    let r = radius as usize;
+    let (x0, rw) = clamp_range(x, w, canvas.clip.x, canvas.clip.right(), canvas.width, canvas.width as usize);
+    let (y0, rh) = clamp_range(y, h, canvas.clip.y, canvas.clip.bottom(), canvas.height, canvas.height as usize);
+    if rw == 0 || rh == 0 {
+        return true;
+    }
+    let max_span = if rw > rh { rw } else { rh };
+    if scratch.len() < max_span * 3 {
+        return false;
+    }
+    let mut py = y0;
+    while py < y0 + rh {
+        let line = scratch.split_at_mut(rw * 3).0;
+        blur_horiz_row(canvas, py, x0, rw, r, line);
+        py += 1;
+    }
+    let mut px = x0;
+    while px < x0 + rw {
+        let line = scratch.split_at_mut(rh * 3).0;
+        blur_vert_col(canvas, px, y0, rh, r, line);
+        px += 1;
+    }
+    true
+}
+
+/// Back-compatible wrapper using a small bounded stack line buffer.
+/// Use `box_blur_rect_scratch` with arena scratch for arbitrary dimensions.
+#[total]
+pub fn box_blur_rect(canvas: &mut Canvas<'_>, x: i32, y: i32, w: i32, h: i32, radius: i32) {
+    let mut line = [0u8; FALLBACK_LINE_BYTES];
+    let _ = box_blur_rect_scratch(canvas, x, y, w, h, radius, &mut line);
+}
+
+#[total]
+pub fn tint_rect(canvas: &mut Canvas<'_>, x: i32, y: i32, w: i32, h: i32, tint: Rgba) {
+    draw_rect(canvas, x, y, w, h, tint);
+}

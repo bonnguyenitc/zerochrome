@@ -1,0 +1,85 @@
+//! Deterministic Q16.16 polynomial easing curves and cubic Bezier evaluation.
+
+use crate::fixed::{SCALE, clamp_i64, lerp_q16, mul_q16};
+
+const HALF_SCALE: i64 = 32768;
+// Penner BackOut constants in Q16.16: c1 = 1.70158 * 65536 = 111515, c3 = c1 + SCALE = 177051.
+const BACK_C1: i64 = 111515;
+const BACK_C3: i64 = 177051;
+
+#[derive(Copy, Clone)]
+pub enum Easing {
+    Linear,
+    QuadIn,
+    QuadOut,
+    QuadInOut,
+    CubicIn,
+    CubicOut,
+    CubicInOut,
+    Smoothstep,
+    BackOut,
+}
+
+#[total]
+fn ease_quad_in_out(t: i64) -> i64 {
+    if t < HALF_SCALE {
+        2 * mul_q16(t, t)
+    } else {
+        let u = SCALE - t;
+        SCALE - 2 * mul_q16(u, u)
+    }
+}
+
+#[total]
+fn ease_cubic_in_out(t: i64) -> i64 {
+    if t < HALF_SCALE {
+        4 * mul_q16(mul_q16(t, t), t)
+    } else {
+        let u = SCALE - t;
+        SCALE - 4 * mul_q16(mul_q16(u, u), u)
+    }
+}
+
+#[total]
+fn ease_back_out(t: i64) -> i64 {
+    let u = t - SCALE;
+    let u2 = mul_q16(u, u);
+    let u3 = mul_q16(u2, u);
+    SCALE + mul_q16(BACK_C3, u3) + mul_q16(BACK_C1, u2)
+}
+
+#[total]
+pub fn ease(kind: Easing, t_q16: i64) -> i64 {
+    let t = clamp_i64(t_q16, 0, SCALE);
+    match kind {
+        Easing::Linear => t,
+        Easing::QuadIn => mul_q16(t, t),
+        Easing::QuadOut => {
+            let u = SCALE - t;
+            SCALE - mul_q16(u, u)
+        }
+        Easing::QuadInOut => ease_quad_in_out(t),
+        Easing::CubicIn => mul_q16(mul_q16(t, t), t),
+        Easing::CubicOut => {
+            let u = SCALE - t;
+            SCALE - mul_q16(mul_q16(u, u), u)
+        }
+        Easing::CubicInOut => ease_cubic_in_out(t),
+        Easing::Smoothstep => {
+            let t2 = mul_q16(t, t);
+            mul_q16(t2, 3 * SCALE - 2 * t)
+        }
+        Easing::BackOut => ease_back_out(t),
+    }
+}
+
+#[total]
+pub fn cubic_bezier(t_q16: i64, p1y: i64, p2y: i64) -> i64 {
+    let t = clamp_i64(t_q16, 0, SCALE);
+    let a = lerp_q16(0, p1y, t);
+    let b = lerp_q16(p1y, p2y, t);
+    let c = lerp_q16(p2y, SCALE, t);
+    let d = lerp_q16(a, b, t);
+    let e = lerp_q16(b, c, t);
+    lerp_q16(d, e, t)
+}

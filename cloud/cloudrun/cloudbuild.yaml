@@ -1,0 +1,55 @@
+# Cloud Build pipeline template for @remotion-rattle/cloudrun.
+# Real GCP builds are opt-in (`gcloud builds submit --config cloud/cloudrun/cloudbuild.yaml .`)
+# and require authenticated gcloud; tests never invoke this.
+substitutions:
+  _REGION: us-central1
+  _SERVICE_NAME: remotion-rattle-cloudrun
+  _IMAGE: us-central1-docker.pkg.dev/$PROJECT_ID/remotion-rattle/remotion-rattle-cloudrun:latest
+
+steps:
+  - id: build-renderer-image
+    name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'build'
+      - '-f'
+      - 'cloud/cloudrun/Dockerfile'
+      - '-t'
+      - '${_IMAGE}'
+      - '.'
+  - id: push-renderer-image
+    name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'push'
+      - '${_IMAGE}'
+  - id: deploy-cloud-run-service
+    name: 'gcr.io/google.com/cloudsdktool/cloud-sdk:slim'
+    entrypoint: gcloud
+    args:
+      - 'run'
+      - 'deploy'
+      - '${_SERVICE_NAME}'
+      - '--image'
+      - '${_IMAGE}'
+      - '--region'
+      - '${_REGION}'
+      - '--platform'
+      - 'managed'
+      - '--port'
+      - '8080'
+      - '--allow-unauthenticated=false'
+      - '--no-cpu-throttling'
+      - '--cpu'
+      - '2'
+      - '--memory'
+      - '4Gi'
+      - '--concurrency'
+      - '1'
+      - '--timeout'
+      - '300'
+
+images:
+  - '${_IMAGE}'
+
+options:
+  machineType: 'E2_HIGHCPU_8'
+  logging: CLOUD_LOGGING_ONLY

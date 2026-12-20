@@ -1,0 +1,66 @@
+//! Shared fixed-point integer helpers for premultiplied RGBA32 kernels.
+
+pub const Q16_ONE: i64 = 65536;
+
+#[total]
+pub fn clamp_q16(v: i64) -> i64 {
+    if v <= 0 {
+        0
+    } else if v >= 65536 {
+        65536
+    } else {
+        v
+    }
+}
+
+#[total]
+pub fn clamp_u8_i64(v: i64) -> u8 {
+    if v <= 0 {
+        0
+    } else if v >= 255 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+#[total]
+pub fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+#[total]
+pub fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+#[total]
+pub fn isqrt_u64(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let mut rem = n;
+    let mut res: u64 = 0;
+    let mut bit: u64 = 1u64 << 62;
+    while bit > rem {
+        bit = bit >> 2;
+    }
+    while bit != 0 {
+        if rem >= res + bit {
+            rem = rem - (res + bit);
+            res = (res >> 1) + bit;
+        } else {
+            res = res >> 1;
+        }
+        bit = bit >> 2;
+    }
+    res
+}

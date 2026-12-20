@@ -1,0 +1,191 @@
+//! Offscreen layer stack with per-layer opacity and W3C blend compositing.
+
+use crate::premul2::{px_scale_alpha, source_over, Px};
+use crate::util2::clamp_q16;
+
+#[derive(Copy, Clone)]
+pub struct LayerSlot {
+    pub offset: usize,
+    pub w: u32,
+    pub h: u32,
+    pub opacity_q16: i64,
+    pub blend: u8,
+    pub used: bool,
+}
+
+/// Checked `w * h * 4` stride; returns 0 when the size overflows `usize`.
+#[total]
+pub fn layer_stride_checked(w: u32, h: u32) -> usize {
+    let total = (w as u64) * (h as u64);
+    if total > 4611686018427387903 {
+        return 0;
+    }
+    if total == 0 {
+        return 0;
+    }
+    (total * 4) as usize
+}
+
+/// Checks that `used + stride <= cap` without overflow.
+#[total]
+pub fn layer_offset_ok(used: usize, stride: usize, cap: usize) -> bool {
+    if stride == 0 || used > cap {
+        return false;
+    }
+    stride <= cap - used
+}
+
+#[derive(Drop)]
+pub struct LayerStack<'a> {
+    pub mem: &'a mut [u8],
+    pub slots: &'a mut [LayerSlot],
+    pub used_bytes: usize,
+    pub depth: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl<'a> LayerStack<'a> {
+    #[total]
+    pub fn new(mem: &'a mut [u8], slots: &'a mut [LayerSlot], w: u32, h: u32) -> LayerStack<'a> {
+        LayerStack { mem, slots, used_bytes: 0, depth: 0, w, h }
+    }
+
+    /// Allocates a new transparent offscreen layer; returns false if out of slots/arena.
+    #[total]
+    pub fn push(&mut self, opacity_q16: i64, blend: u8) -> bool {
+        let stride = layer_stride_checked(self.w, self.h);
+        let depth_idx = self.depth as usize;
+        if stride == 0 || depth_idx >= self.slots.len() {
+            return false;
+        }
+        if !layer_offset_ok(self.used_bytes, stride, self.mem.len()) {
+            return false;
+        }
+        let off = self.used_bytes;
+        let end = off + stride;
+        let mut i = off;
+        while i < end {
+            if i < self.mem.len() {
+                self.mem[i] = 0;
+            }
+            i += 1;
+        }
+        self.slots[depth_idx] = LayerSlot {
+            offset: off,
+            w: self.w,
+            h: self.h,
+            opacity_q16: clamp_q16(opacity_q16),
+            blend,
+            used: true,
+        };
+        self.used_bytes = end;
+        self.depth += 1;
+        true
+    }
+
+    /// Returns the current top layer's pixel slice. Empty when no layer is open.
+    #[total]
+    pub fn current_buf(&mut self) -> &mut [u8] {
+        if self.depth == 0 {
+            return self.mem.split_at_mut(0).0;
+        }
+        let slot = self.slots[(self.depth - 1) as usize];
+        let stride = layer_stride_checked(slot.w, slot.h);
+        if stride == 0 || slot.offset > self.mem.len() {
+            return self.mem.split_at_mut(0).0;
+        }
+        if stride > self.mem.len() - slot.offset {
+            return self.mem.split_at_mut(0).0;
+        }
+        let (_, rest) = self.mem.split_at_mut(slot.offset);
+        let (want, _) = rest.split_at_mut(stride);
+        want
+    }
+
+    /// Composites top layer onto the layer below, then closes the top layer.
+    #[total]
+    pub fn pop_layer(&mut self) -> bool {
+        if self.depth < 2 {
+            return false;
+        }
+        let ci = (self.depth - 1) as usize;
+        let pi = (self.depth - 2) as usize;
+        let child = self.slots[ci];
+        let parent = self.slots[pi];
+        if !child.used || !parent.used {
+            return false;
+        }
+        let stride = layer_stride_checked(self.w, self.h);
+        if stride == 0 || child.w != self.w || child.h != self.h {
+            return false;
+        }
+        if child.offset + stride > self.mem.len() || parent.offset + stride > self.mem.len() {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < stride {
+            let si = child.offset + i;
+            let di = parent.offset + i;
+            let sp = Px {
+                r: self.mem[si], g: self.mem[si + 1], b: self.mem[si + 2], a: self.mem[si + 3],
+            };
+            let dp = Px {
+                r: self.mem[di], g: self.mem[di + 1], b: self.mem[di + 2], a: self.mem[di + 3],
+            };
+            let scaled = px_scale_alpha(sp, child.opacity_q16);
+            let out = source_over(dp, scaled, child.blend);
+            self.mem[di] = out.r;
+            self.mem[di + 1] = out.g;
+            self.mem[di + 2] = out.b;
+            self.mem[di + 3] = out.a;
+            i += 4;
+        }
+        let mut freed = child;
+        freed.used = false;
+        self.slots[ci] = freed;
+        self.used_bytes = child.offset;
+        self.depth -= 1;
+        true
+    }
+
+    /// Composites top layer onto an external parent canvas, then closes the layer.
+    #[total]
+    pub fn pop_layer_onto(&mut self, canvas: &mut [u8]) -> bool {
+        if self.depth == 0 {
+            return false;
+        }
+        let ci = (self.depth - 1) as usize;
+        let child = self.slots[ci];
+        let stride = layer_stride_checked(self.w, self.h);
+        if !child.used || stride == 0 || child.w != self.w || child.h != self.h {
+            return false;
+        }
+        if child.offset + stride > self.mem.len() || canvas.len() < stride {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < stride {
+            let si = child.offset + i;
+            let sp = Px {
+                r: self.mem[si], g: self.mem[si + 1], b: self.mem[si + 2], a: self.mem[si + 3],
+            };
+            let dp = Px {
+                r: canvas[i], g: canvas[i + 1], b: canvas[i + 2], a: canvas[i + 3],
+            };
+            let scaled = px_scale_alpha(sp, child.opacity_q16);
+            let out = source_over(dp, scaled, child.blend);
+            canvas[i] = out.r;
+            canvas[i + 1] = out.g;
+            canvas[i + 2] = out.b;
+            canvas[i + 3] = out.a;
+            i += 4;
+        }
+        let mut freed = child;
+        freed.used = false;
+        self.slots[ci] = freed;
+        self.used_bytes = child.offset;
+        self.depth -= 1;
+        true
+    }
+}

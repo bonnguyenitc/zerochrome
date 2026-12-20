@@ -1,0 +1,208 @@
+use crate::canvas::Canvas;
+use crate::color::Rgba;
+use crate::shapes::draw_line;
+use remotion_animate::fixed::{SCALE, clamp_i64, mul_q16};
+
+const QUAD_STEPS: i64 = 8;
+const CUBIC_STEPS: i64 = 12;
+
+#[derive(Copy, Clone)]
+pub enum PathCmd {
+    MoveTo(i32, i32),
+    LineTo(i32, i32),
+    QuadTo(i32, i32, i32, i32),
+    CubicTo(i32, i32, i32, i32, i32, i32),
+    Close,
+}
+
+#[derive(Copy, Clone)]
+struct StrokeCfg {
+    thickness: i32,
+    color: Rgba,
+    full_segs: usize,
+    frac_q16: i64,
+}
+
+#[derive(Copy, Clone)]
+struct PathCursor {
+    cur_x: i32,
+    cur_y: i32,
+    start_x: i32,
+    start_y: i32,
+    has_subpath: bool,
+    idx: usize,
+}
+
+#[total]
+fn eval_quad_1d(p0: i32, p1: i32, p2: i32, t: i64) -> i32 {
+    let u = SCALE - t;
+    let w0 = mul_q16(u, u);
+    let w1 = 2 * mul_q16(u, t);
+    let w2 = mul_q16(t, t);
+    ((w0 * (p0 as i64) + w1 * (p1 as i64) + w2 * (p2 as i64)) / SCALE) as i32
+}
+
+#[total]
+fn eval_cubic_1d(p0: i32, p1: i32, p2: i32, p3: i32, t: i64) -> i32 {
+    let u = SCALE - t;
+    let u2 = mul_q16(u, u);
+    let t2 = mul_q16(t, t);
+    let w0 = mul_q16(u2, u);
+    let w1 = 3 * mul_q16(u2, t);
+    let w2 = 3 * mul_q16(u, t2);
+    let w3 = mul_q16(t2, t);
+    let sum = w0 * (p0 as i64) + w1 * (p1 as i64) + w2 * (p2 as i64) + w3 * (p3 as i64);
+    (sum / SCALE) as i32
+}
+
+#[total]
+fn count_path_segments(cmds: &[PathCmd]) -> usize {
+    let mut total: usize = 0;
+    let mut has_subpath = false;
+    let mut i: usize = 0;
+    while i < cmds.len() {
+        match cmds[i] {
+            PathCmd::MoveTo(_, _) => { has_subpath = true; }
+            PathCmd::LineTo(_, _) => { if has_subpath { total += 1; } }
+            PathCmd::QuadTo(_, _, _, _) => { if has_subpath { total += QUAD_STEPS as usize; } }
+            PathCmd::CubicTo(_, _, _, _, _, _) => { if has_subpath { total += CUBIC_STEPS as usize; } }
+            PathCmd::Close => { if has_subpath { total += 1; } }
+        }
+        i += 1;
+    }
+    total
+}
+
+#[total]
+fn emit_segment(canvas: &mut Canvas<'_>, x0: i32, y0: i32, x1: i32, y1: i32, seg_idx: usize, cfg: StrokeCfg) {
+    if seg_idx < cfg.full_segs {
+        draw_line(canvas, x0, y0, x1, y1, cfg.thickness, cfg.color);
+    } else if seg_idx == cfg.full_segs && cfg.frac_q16 > 0 {
+        let ex = x0 + (((x1 - x0) as i64) * cfg.frac_q16 / SCALE) as i32;
+        let ey = y0 + (((y1 - y0) as i64) * cfg.frac_q16 / SCALE) as i32;
+        draw_line(canvas, x0, y0, ex, ey, cfg.thickness, cfg.color);
+    }
+}
+
+#[total]
+fn draw_quad_segs(
+    canvas: &mut Canvas<'_>,
+    x0: i32,
+    y0: i32,
+    cx: i32,
+    cy: i32,
+    x2: i32,
+    y2: i32,
+    start_idx: usize,
+    cfg: StrokeCfg,
+) -> usize {
+    let mut px = x0;
+    let mut py = y0;
+    let mut idx = start_idx;
+    let mut k: i64 = 1;
+    while k <= QUAD_STEPS {
+        let t = (k * SCALE) / QUAD_STEPS;
+        let nx = if k == QUAD_STEPS { x2 } else { eval_quad_1d(x0, cx, x2, t) };
+        let ny = if k == QUAD_STEPS { y2 } else { eval_quad_1d(y0, cy, y2, t) };
+        emit_segment(canvas, px, py, nx, ny, idx, cfg);
+        px = nx;
+        py = ny;
+        idx += 1;
+        k += 1;
+    }
+    idx
+}
+
+#[total]
+fn draw_cubic_segs(
+    canvas: &mut Canvas<'_>,
+    x0: i32,
+    y0: i32,
+    c1x: i32,
+    c1y: i32,
+    c2x: i32,
+    c2y: i32,
+    x3: i32,
+    y3: i32,
+    start_idx: usize,
+    cfg: StrokeCfg,
+) -> usize {
+    let mut px = x0;
+    let mut py = y0;
+    let mut idx = start_idx;
+    let mut k: i64 = 1;
+    while k <= CUBIC_STEPS {
+        let t = (k * SCALE) / CUBIC_STEPS;
+        let nx = if k == CUBIC_STEPS { x3 } else { eval_cubic_1d(x0, c1x, c2x, x3, t) };
+        let ny = if k == CUBIC_STEPS { y3 } else { eval_cubic_1d(y0, c1y, c2y, y3, t) };
+        emit_segment(canvas, px, py, nx, ny, idx, cfg);
+        px = nx;
+        py = ny;
+        idx += 1;
+        k += 1;
+    }
+    idx
+}
+
+#[total]
+fn step_path_cmd(canvas: &mut Canvas<'_>, mut cur: PathCursor, cmd: PathCmd, cfg: StrokeCfg) -> PathCursor {
+    match cmd {
+        PathCmd::MoveTo(x, y) => {
+            cur.cur_x = x; cur.cur_y = y;
+            cur.start_x = x; cur.start_y = y;
+            cur.has_subpath = true;
+        }
+        PathCmd::LineTo(x, y) => {
+            if cur.has_subpath {
+                emit_segment(canvas, cur.cur_x, cur.cur_y, x, y, cur.idx, cfg);
+                cur.idx += 1; cur.cur_x = x; cur.cur_y = y;
+            }
+        }
+        PathCmd::QuadTo(cx, cy, x, y) => {
+            if cur.has_subpath {
+                cur.idx = draw_quad_segs(canvas, cur.cur_x, cur.cur_y, cx, cy, x, y, cur.idx, cfg);
+                cur.cur_x = x; cur.cur_y = y;
+            }
+        }
+        PathCmd::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+            if cur.has_subpath {
+                cur.idx = draw_cubic_segs(canvas, cur.cur_x, cur.cur_y, c1x, c1y, c2x, c2y, x, y, cur.idx, cfg);
+                cur.cur_x = x; cur.cur_y = y;
+            }
+        }
+        PathCmd::Close => {
+            if cur.has_subpath {
+                emit_segment(canvas, cur.cur_x, cur.cur_y, cur.start_x, cur.start_y, cur.idx, cfg);
+                cur.idx += 1; cur.cur_x = cur.start_x; cur.cur_y = cur.start_y;
+            }
+        }
+    }
+    cur
+}
+
+#[total]
+pub fn draw_path_stroke(
+    canvas: &mut Canvas<'_>,
+    cmds: &[PathCmd],
+    thickness: i32,
+    color: Rgba,
+    progress_q16: i64,
+) {
+    let p = clamp_i64(progress_q16, 0, SCALE);
+    if thickness <= 0 || color.a == 0 || p <= 0 {
+        return;
+    }
+    let total_segs = count_path_segments(cmds);
+    if total_segs == 0 {
+        return;
+    }
+    let scaled = (total_segs as i64) * p;
+    let full_segs = (scaled / SCALE) as usize;
+    let cfg = StrokeCfg { thickness, color, full_segs, frac_q16: scaled - (full_segs as i64) * SCALE };
+    let mut cur = PathCursor { cur_x: 0, cur_y: 0, start_x: 0, start_y: 0, has_subpath: false, idx: 0 };
+    let mut i: usize = 0;
+    while i < cmds.len() {
+        cur = step_path_cmd(canvas, cur, cmds[i], cfg);
+        i += 1;
+    }
+}

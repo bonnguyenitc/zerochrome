@@ -1,0 +1,741 @@
+//! Pure-Rattle integer Q16.16 Flexbox layout solver (row/column, grow/shrink,
+//! wrap, justify-content, align-items/self, min/max clamps, nested nodes).
+//!
+//! `FlexStyle` codes:
+//! - `flex_dir`: 0 row, 1 column
+//! - `flex_wrap`: 0 nowrap, 1 wrap
+//! - `justify`: 0 start, 1 center, 2 end, 3 space-between, 4 space-around,
+//!   5 space-evenly
+//! - align codes: 0 stretch, 1 start, 2 center, 3 end; `align_self = 4`
+//!   (`ALIGN_AUTO`) inherits the container `align_items` value.
+//! - max sizes default to `NO_MAX`; `min_w/h` default 0.
+
+pub const Q16: i64 = 65536;
+pub const NO_MAX: i64 = 4611686018427387904;
+pub const MAX_LAYOUT: i64 = 1099511627776;
+pub const MAX_FACTOR: i64 = 1048576;
+
+pub const DIR_ROW: u8 = 0;
+pub const DIR_COL: u8 = 1;
+pub const WRAP_NOWRAP: u8 = 0;
+pub const WRAP_WRAP: u8 = 1;
+
+pub const JUSTIFY_START: u8 = 0;
+pub const JUSTIFY_CENTER: u8 = 1;
+pub const JUSTIFY_END: u8 = 2;
+pub const JUSTIFY_SPACE_BETWEEN: u8 = 3;
+pub const JUSTIFY_SPACE_AROUND: u8 = 4;
+pub const JUSTIFY_SPACE_EVENLY: u8 = 5;
+
+pub const ALIGN_STRETCH: u8 = 0;
+pub const ALIGN_START: u8 = 1;
+pub const ALIGN_CENTER: u8 = 2;
+pub const ALIGN_END: u8 = 3;
+pub const ALIGN_AUTO: u8 = 4;
+
+#[derive(Copy, Clone)]
+pub struct FlexStyle {
+    pub width_q16: i64,
+    pub height_q16: i64,
+    pub flex_basis_q16: i64,
+    pub flex_grow_q16: i64,
+    pub flex_shrink_q16: i64,
+    pub flex_wrap: u8,
+    pub flex_dir: u8,
+    pub justify: u8,
+    pub align_items: u8,
+    pub align_self: u8,
+    pub margin_l: i64,
+    pub margin_t: i64,
+    pub margin_r: i64,
+    pub margin_b: i64,
+    pub pad_l: i64,
+    pub pad_t: i64,
+    pub pad_r: i64,
+    pub pad_b: i64,
+    pub gap_q16: i64,
+    pub min_w: i64,
+    pub max_w: i64,
+    pub min_h: i64,
+    pub max_h: i64,
+    pub has_w: bool,
+    pub has_h: bool,
+    pub has_basis: bool,
+}
+
+impl FlexStyle {
+    #[total]
+    pub fn new() -> FlexStyle {
+        default_flex_style()
+    }
+}
+
+#[total]
+pub fn default_flex_style() -> FlexStyle {
+    FlexStyle {
+        width_q16: 0,
+        height_q16: 0,
+        flex_basis_q16: 0,
+        flex_grow_q16: 0,
+        flex_shrink_q16: Q16,
+        flex_wrap: WRAP_NOWRAP,
+        flex_dir: DIR_ROW,
+        justify: JUSTIFY_START,
+        align_items: ALIGN_STRETCH,
+        align_self: ALIGN_AUTO,
+        margin_l: 0,
+        margin_t: 0,
+        margin_r: 0,
+        margin_b: 0,
+        pad_l: 0,
+        pad_t: 0,
+        pad_r: 0,
+        pad_b: 0,
+        gap_q16: 0,
+        min_w: 0,
+        max_w: NO_MAX,
+        min_h: 0,
+        max_h: NO_MAX,
+        has_w: false,
+        has_h: false,
+        has_basis: false,
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct NodeBox {
+    pub parent: i32,
+    pub first_child: i32,
+    pub next_sibling: i32,
+    pub style_idx: u32,
+    pub intrinsic_w_q16: i64,
+    pub intrinsic_h_q16: i64,
+}
+
+#[total]
+pub fn node_box_empty() -> NodeBox {
+    NodeBox {
+        parent: -1,
+        first_child: -1,
+        next_sibling: -1,
+        style_idx: 0,
+        intrinsic_w_q16: 0,
+        intrinsic_h_q16: 0,
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct LineSums {
+    pub sum_outer: i64,
+    pub grow_sum: i64,
+    pub weight_sum: i64,
+    pub line_cross: i64,
+}
+
+#[derive(Copy, Clone)]
+pub struct LineCtx {
+    pub row: bool,
+    pub main_size: i64,
+    pub gap: i64,
+    pub free: i64,
+    pub grow_sum: i64,
+    pub weight_sum: i64,
+    pub leftover: i64,
+    pub justify: u8,
+    pub align_items: u8,
+    pub main_start: i64,
+    pub cross_start: i64,
+    pub line_cross: i64,
+    pub extra_gap: i64,
+}
+
+#[total]
+pub fn nonneg(v: i64) -> i64 {
+    if v <= 0 {
+        0
+    } else if v > MAX_LAYOUT {
+        MAX_LAYOUT
+    } else {
+        v
+    }
+}
+
+#[total]
+fn clamp_factor(v: i64) -> i64 {
+    if v <= 0 {
+        0
+    } else if v > MAX_FACTOR {
+        MAX_FACTOR
+    } else {
+        v
+    }
+}
+
+#[total]
+pub fn clamp_max(v: i64) -> i64 {
+    if v <= 0 {
+        0
+    } else if v > MAX_LAYOUT {
+        MAX_LAYOUT
+    } else {
+        v
+    }
+}
+
+/// CSS min-wins-over-max clamp.
+#[total]
+pub fn clamp_size_i64(v: i64, min_v: i64, max_v: i64) -> i64 {
+    if v <= 0 {
+        return 0;
+    }
+    let mut r = v;
+    if max_v >= 0 && r > max_v {
+        r = max_v;
+    }
+    if min_v > 0 && r < min_v {
+        r = min_v;
+    }
+    if r < 0 {
+        0
+    } else {
+        r
+    }
+}
+
+#[total]
+pub fn node_at(nodes: &[NodeBox], idx: i32) -> NodeBox {
+    if idx < 0 {
+        return node_box_empty();
+    }
+    let i = idx as usize;
+    if i >= nodes.len() {
+        return node_box_empty();
+    }
+    nodes[i]
+}
+
+#[total]
+pub fn style_for(styles: &[FlexStyle], nd: NodeBox) -> FlexStyle {
+    let i = nd.style_idx as usize;
+    if i >= styles.len() {
+        return default_flex_style();
+    }
+    styles[i]
+}
+
+#[total]
+fn axis_main_basis(st: FlexStyle, nd: NodeBox, row: bool) -> i64 {
+    let raw: i64 = if st.has_basis {
+        st.flex_basis_q16
+    } else if row {
+        if st.has_w { st.width_q16 } else { nd.intrinsic_w_q16 }
+    } else {
+        if st.has_h { st.height_q16 } else { nd.intrinsic_h_q16 }
+    };
+    nonneg(raw)
+}
+
+#[total]
+fn axis_min_main(st: FlexStyle, row: bool) -> i64 {
+    nonneg(if row { st.min_w } else { st.min_h })
+}
+
+#[total]
+fn axis_max_main(st: FlexStyle, row: bool) -> i64 {
+    clamp_max(if row { st.max_w } else { st.max_h })
+}
+
+#[total]
+fn axis_min_cross(st: FlexStyle, row: bool) -> i64 {
+    nonneg(if row { st.min_h } else { st.min_w })
+}
+
+#[total]
+fn axis_max_cross(st: FlexStyle, row: bool) -> i64 {
+    clamp_max(if row { st.max_h } else { st.max_w })
+}
+
+#[total]
+fn axis_margin_main_start(st: FlexStyle, row: bool) -> i64 {
+    nonneg(if row { st.margin_l } else { st.margin_t })
+}
+
+#[total]
+fn axis_margin_main_end(st: FlexStyle, row: bool) -> i64 {
+    nonneg(if row { st.margin_r } else { st.margin_b })
+}
+
+#[total]
+fn axis_margin_cross_start(st: FlexStyle, row: bool) -> i64 {
+    nonneg(if row { st.margin_t } else { st.margin_l })
+}
+
+#[total]
+fn axis_margin_cross_end(st: FlexStyle, row: bool) -> i64 {
+    nonneg(if row { st.margin_b } else { st.margin_r })
+}
+
+#[total]
+fn has_cross_dim(st: FlexStyle, row: bool) -> bool {
+    if row { st.has_h } else { st.has_w }
+}
+
+#[total]
+fn cross_explicit_dim(st: FlexStyle, row: bool) -> i64 {
+    nonneg(if row { st.height_q16 } else { st.width_q16 })
+}
+
+#[total]
+fn natural_cross(st: FlexStyle, nd: NodeBox, row: bool) -> i64 {
+    if has_cross_dim(st, row) {
+        cross_explicit_dim(st, row)
+    } else {
+        nonneg(if row { nd.intrinsic_h_q16 } else { nd.intrinsic_w_q16 })
+    }
+}
+
+#[total]
+fn child_count(nodes: &[NodeBox], first: i32) -> u32 {
+    let mut count: u32 = 0;
+    let mut cur = first;
+    let mut guard: u32 = 0;
+    let cap = (nodes.len() as u32) + 1;
+    while cur >= 0 && guard < cap {
+        let i = cur as usize;
+        if i >= nodes.len() {
+            return count;
+        }
+        count += 1;
+        cur = nodes[i].next_sibling;
+        guard += 1;
+    }
+    count
+}
+
+#[total]
+fn child_at(nodes: &[NodeBox], first: i32, k: u32) -> i32 {
+    let mut cur = first;
+    let mut i: u32 = 0;
+    let mut guard: u32 = 0;
+    let cap = (nodes.len() as u32) + 1;
+    while cur >= 0 && i < k && guard < cap {
+        let idx = cur as usize;
+        if idx >= nodes.len() {
+            return -1;
+        }
+        cur = nodes[idx].next_sibling;
+        i += 1;
+        guard += 1;
+    }
+    if i == k { cur } else { -1 }
+}
+
+/// Computes `(start_offset, extra_between_gap)` for justify-content modes.
+/// All divisions are guarded; total spacing never exceeds `remaining`.
+#[total]
+pub fn justify_spacing(justify: u8, remaining: i64, count: u32) -> (i64, i64) {
+    if count == 0 || remaining <= 0 {
+        return (0, 0);
+    }
+    let rem = remaining;
+    if justify == JUSTIFY_CENTER {
+        return (rem / 2, 0);
+    }
+    if justify == JUSTIFY_END {
+        return (rem, 0);
+    }
+    if justify == JUSTIFY_SPACE_BETWEEN {
+        if count > 1 {
+            return (0, rem / ((count - 1) as i64));
+        }
+        return (0, 0);
+    }
+    if justify == JUSTIFY_SPACE_AROUND {
+        let c = count as i64;
+        let unit = rem / c;
+        return (unit / 2, unit);
+    }
+    if justify == JUSTIFY_SPACE_EVENLY {
+        let c = count as i64;
+        let unit = rem / (c + 1);
+        return (unit, unit);
+    }
+    (0, 0)
+}
+
+/// Sums outer basis, grow/shrink weights, and natural cross extent of a line.
+#[total]
+fn sum_line(
+    nodes: &[NodeBox], styles: &[FlexStyle], first: i32, ls: u32, le: u32,
+    row: bool, cross_size: i64, wrap: bool,
+) -> LineSums {
+    let mut sum_outer: i64 = 0;
+    let mut grow_sum: i64 = 0;
+    let mut weight_sum: i64 = 0;
+    let mut natural_max: i64 = 0;
+    let mut i = ls;
+    while i < le {
+        let ci = child_at(nodes, first, i);
+        if ci >= 0 {
+            let nd = node_at(nodes, ci);
+            let st = style_for(styles, nd);
+            let basis = axis_main_basis(st, nd, row);
+            sum_outer += basis + axis_margin_main_start(st, row) + axis_margin_main_end(st, row);
+            grow_sum += clamp_factor(st.flex_grow_q16);
+            weight_sum += (clamp_factor(st.flex_shrink_q16) * basis) / Q16;
+            let ext = natural_cross(st, nd, row)
+                + axis_margin_cross_start(st, row) + axis_margin_cross_end(st, row);
+            if ext > natural_max {
+                natural_max = ext;
+            }
+        }
+        i += 1;
+    }
+    let line_cross = if wrap { natural_max } else { nonneg(cross_size) };
+    LineSums { sum_outer, grow_sum, weight_sum, line_cross }
+}
+
+/// Main-axis size after free-space growth/shrink and min/max clamp.
+#[total]
+fn pass1_size(
+    st: FlexStyle, nd: NodeBox, row: bool, free: i64, grow_sum: i64, weight_sum: i64,
+) -> i64 {
+    let basis = axis_main_basis(st, nd, row);
+    let raw: i64 = if free > 0 && grow_sum > 0 {
+        basis + (free * clamp_factor(st.flex_grow_q16)) / grow_sum
+    } else if free < 0 && weight_sum > 0 {
+        let weight = (clamp_factor(st.flex_shrink_q16) * basis) / Q16;
+        let shr = ((-free) * weight) / weight_sum;
+        let t = basis - shr;
+        if t < 0 { 0 } else { t }
+    } else {
+        basis
+    };
+    clamp_size_i64(raw, axis_min_main(st, row), axis_max_main(st, row))
+}
+
+/// Applies the single leftover redistribution pass + clamp.
+#[total]
+fn final_size(
+    st: FlexStyle, nd: NodeBox, row: bool,
+    free: i64, grow_sum: i64, weight_sum: i64, leftover: i64,
+) -> i64 {
+    let base = pass1_size(st, nd, row, free, grow_sum, weight_sum);
+    let mut size = base;
+    if leftover > 0 && grow_sum > 0 {
+        size += (leftover * clamp_factor(st.flex_grow_q16)) / grow_sum;
+    } else if leftover < 0 && weight_sum > 0 {
+        let basis = axis_main_basis(st, nd, row);
+        let weight = (clamp_factor(st.flex_shrink_q16) * basis) / Q16;
+        size -= ((-leftover) * weight) / weight_sum;
+    }
+    clamp_size_i64(size, axis_min_main(st, row), axis_max_main(st, row))
+}
+
+#[total]
+fn sum_clamped_line(
+    nodes: &[NodeBox], styles: &[FlexStyle], first: i32, ls: u32, le: u32,
+    row: bool, free: i64, grow_sum: i64, weight_sum: i64,
+) -> i64 {
+    let mut total: i64 = 0;
+    let mut i = ls;
+    while i < le {
+        let ci = child_at(nodes, first, i);
+        if ci >= 0 {
+            let nd = node_at(nodes, ci);
+            let st = style_for(styles, nd);
+            let s = pass1_size(st, nd, row, free, grow_sum, weight_sum);
+            total += s + axis_margin_main_start(st, row) + axis_margin_main_end(st, row);
+        }
+        i += 1;
+    }
+    total
+}
+
+#[total]
+fn sum_final_line(
+    nodes: &[NodeBox], styles: &[FlexStyle], first: i32, ls: u32, le: u32,
+    row: bool, free: i64, grow_sum: i64, weight_sum: i64, leftover: i64,
+) -> i64 {
+    let mut total: i64 = 0;
+    let mut i = ls;
+    while i < le {
+        let ci = child_at(nodes, first, i);
+        if ci >= 0 {
+            let nd = node_at(nodes, ci);
+            let st = style_for(styles, nd);
+            let s = final_size(st, nd, row, free, grow_sum, weight_sum, leftover);
+            total += s + axis_margin_main_start(st, row) + axis_margin_main_end(st, row);
+        }
+        i += 1;
+    }
+    total
+}
+
+/// Resolves an item's cross size and cross offset inside a line (`line_cross`).
+#[total]
+fn cross_layout(
+    st: FlexStyle, nd: NodeBox, row: bool, align_items: u8, line_cross: i64,
+) -> (i64, i64) {
+    let align = if st.align_self != ALIGN_AUTO { st.align_self } else { align_items };
+    let cs = axis_margin_cross_start(st, row);
+    let ce = axis_margin_cross_end(st, row);
+    let avail = line_cross - cs - ce;
+    let cross_size: i64 = if align == ALIGN_STRETCH && !has_cross_dim(st, row) {
+        if avail > 0 { avail } else { 0 }
+    } else {
+        clamp_size_i64(natural_cross(st, nd, row), axis_min_cross(st, row), axis_max_cross(st, row))
+    };
+    let free_cross = avail - cross_size;
+    let off = if free_cross <= 0 {
+        0
+    } else if align == ALIGN_CENTER {
+        cs + free_cross / 2
+    } else if align == ALIGN_END {
+        cs + free_cross
+    } else {
+        cs
+    };
+    (cross_size, off)
+}
+
+#[total]
+fn store_rect(
+    ox: &mut [i64], oy: &mut [i64], ow: &mut [i64], oh: &mut [i64],
+    idx: i32, x: i64, y: i64, w: i64, h: i64,
+) -> bool {
+    if idx < 0 {
+        return false;
+    }
+    let i = idx as usize;
+    if i >= ox.len() || i >= oy.len() || i >= ow.len() || i >= oh.len() {
+        return false;
+    }
+    ox[i] = x;
+    oy[i] = y;
+    ow[i] = w;
+    oh[i] = h;
+    true
+}
+
+/// Places every item of one flex line (sizes, cross alignment, justify gaps).
+#[total]
+fn place_line(
+    nodes: &[NodeBox], styles: &[FlexStyle], first: i32, ls: u32, le: u32,
+    ctx: LineCtx, ox: &mut [i64], oy: &mut [i64], ow: &mut [i64], oh: &mut [i64],
+) -> bool {
+    let mut main_pos = ctx.main_start;
+    let mut i = ls;
+    while i < le {
+        let ci = child_at(nodes, first, i);
+        if ci < 0 {
+            return false;
+        }
+        let nd = node_at(nodes, ci);
+        let st = style_for(styles, nd);
+        let size = final_size(st, nd, ctx.row, ctx.free, ctx.grow_sum, ctx.weight_sum, ctx.leftover);
+        let ms = axis_margin_main_start(st, ctx.row);
+        let me = axis_margin_main_end(st, ctx.row);
+        let (cross_size, cross_off) = cross_layout(st, nd, ctx.row, ctx.align_items, ctx.line_cross);
+        let box_main = main_pos + ms;
+        let (bx, by, bw, bh) = if ctx.row {
+            (box_main, ctx.cross_start + cross_off, size, cross_size)
+        } else {
+            (ctx.cross_start + cross_off, box_main, cross_size, size)
+        };
+        if !store_rect(ox, oy, ow, oh, ci, bx, by, bw, bh) {
+            return false;
+        }
+        main_pos = box_main + size + me + ctx.gap + ctx.extra_gap;
+        i += 1;
+    }
+    true
+}
+
+/// Lays out one flex line and returns `(ok, line_cross_extent)`.
+#[total]
+fn layout_line(
+    nodes: &[NodeBox], styles: &[FlexStyle], first: i32, ls: u32, le: u32,
+    cst: FlexStyle, row: bool, main_base: i64, cross_base: i64,
+    cw: i64, ch: i64, gap: i64,
+    ox: &mut [i64], oy: &mut [i64], ow: &mut [i64], oh: &mut [i64],
+) -> (bool, i64) {
+    let count = le - ls;
+    if count == 0 {
+        return (true, 0);
+    }
+    let wrap = cst.flex_wrap != WRAP_NOWRAP;
+    let main_size = nonneg(if row { cw } else { ch });
+    let cross_size = nonneg(if row { ch } else { cw });
+    let sums = sum_line(nodes, styles, first, ls, le, row, cross_size, wrap);
+    let gap_total = gap * ((count - 1) as i64);
+    let free = main_size - gap_total - sums.sum_outer;
+    let sum_clamped = sum_clamped_line(nodes, styles, first, ls, le, row, free, sums.grow_sum, sums.weight_sum);
+    let leftover = main_size - gap_total - sum_clamped;
+    let total_final = sum_final_line(
+        nodes, styles, first, ls, le, row, free, sums.grow_sum, sums.weight_sum, leftover,
+    );
+    let remaining = main_size - gap_total - total_final;
+    let (j_off, j_extra) = justify_spacing(cst.justify, remaining, count);
+    let ctx = LineCtx {
+        row,
+        main_size,
+        gap,
+        free,
+        grow_sum: sums.grow_sum,
+        weight_sum: sums.weight_sum,
+        leftover,
+        justify: cst.justify,
+        align_items: cst.align_items,
+        main_start: main_base + j_off,
+        cross_start: cross_base,
+        line_cross: sums.line_cross,
+        extra_gap: j_extra,
+    };
+    let ok = place_line(nodes, styles, first, ls, le, ctx, ox, oy, ow, oh);
+    (ok, sums.line_cross)
+}
+
+/// Finds the exclusive end index of the flex line starting at `ls`.
+#[total]
+fn line_end(
+    nodes: &[NodeBox], styles: &[FlexStyle], first: i32, ls: u32, total: u32,
+    row: bool, main_size: i64, gap: i64, wrap: bool,
+) -> u32 {
+    let mut i = ls;
+    let mut used: i64 = 0;
+    while i < total {
+        let ci = child_at(nodes, first, i);
+        if ci < 0 {
+            return i;
+        }
+        let nd = node_at(nodes, ci);
+        let st = style_for(styles, nd);
+        let basis = axis_main_basis(st, nd, row);
+        let outer = basis + axis_margin_main_start(st, row) + axis_margin_main_end(st, row);
+        let with_gap = if i == ls { outer } else { used + gap + outer };
+        if wrap && i > ls && with_gap > main_size {
+            break;
+        }
+        used = with_gap;
+        i += 1;
+    }
+    i
+}
+
+#[total]
+fn content_box(
+    bw: i64, bh: i64, st: FlexStyle,
+) -> (i64, i64, i64, i64) {
+    let pl = nonneg(st.pad_l);
+    let pr = nonneg(st.pad_r);
+    let pt = nonneg(st.pad_t);
+    let pb = nonneg(st.pad_b);
+    let cw_raw = bw - pl - pr;
+    let ch_raw = bh - pt - pb;
+    (pl, pt, if cw_raw > 0 { cw_raw } else { 0 }, if ch_raw > 0 { ch_raw } else { 0 })
+}
+
+/// Lays out all direct children of one flex container, wrapping into lines.
+#[total]
+fn layout_children(
+    nodes: &[NodeBox], styles: &[FlexStyle], first: i32,
+    cx: i64, cy: i64, cw: i64, ch: i64, row: bool, cst: FlexStyle,
+    ox: &mut [i64], oy: &mut [i64], ow: &mut [i64], oh: &mut [i64],
+) -> bool {
+    let total = child_count(nodes, first);
+    if total == 0 {
+        return true;
+    }
+    let wrap = cst.flex_wrap != WRAP_NOWRAP;
+    let gap = nonneg(cst.gap_q16);
+    let main_size = if row { nonneg(cw) } else { nonneg(ch) };
+    let main_base = if row { cx } else { cy };
+    let mut cross_pos = if row { cy } else { cx };
+    let mut ls: u32 = 0;
+    let mut guard: u32 = 0;
+    while ls < total && guard <= total {
+        let le = line_end(nodes, styles, first, ls, total, row, main_size, gap, wrap);
+        if le <= ls {
+            return false;
+        }
+        let (ok, line_cross) = layout_line(
+            nodes, styles, first, ls, le, cst, row, main_base, cross_pos, cw, ch, gap,
+            ox, oy, ow, oh,
+        );
+        if !ok {
+            return false;
+        }
+        cross_pos += line_cross + gap;
+        ls = le;
+        guard += 1;
+    }
+    ls >= total
+}
+
+/// Recursively lays out node `idx` and its subtree (depth guard `<= 32`).
+#[total]
+fn layout_node(
+    nodes: &[NodeBox], styles: &[FlexStyle], idx: i32, x: i64, y: i64, w: i64, h: i64,
+    depth: u32, ox: &mut [i64], oy: &mut [i64], ow: &mut [i64], oh: &mut [i64],
+) -> bool {
+    if depth > 32 || idx < 0 {
+        return false;
+    }
+    let i = idx as usize;
+    if i >= nodes.len() {
+        return false;
+    }
+    let nd = nodes[i];
+    let st = style_for(styles, nd);
+    let bw = clamp_size_i64(nonneg(w), nonneg(st.min_w), clamp_max(st.max_w));
+    let bh = clamp_size_i64(nonneg(h), nonneg(st.min_h), clamp_max(st.max_h));
+    if !store_rect(ox, oy, ow, oh, idx, x, y, bw, bh) {
+        return false;
+    }
+    if nd.first_child < 0 {
+        return true;
+    }
+    let (ox_off, oy_off, cw, ch) = content_box(bw, bh, st);
+    let row = st.flex_dir != DIR_COL;
+    if !layout_children(nodes, styles, nd.first_child, x + ox_off, y + oy_off, cw, ch, row, st, ox, oy, ow, oh) {
+        return false;
+    }
+    let mut cur = nd.first_child;
+    let mut guard: u32 = 0;
+    let cap = (nodes.len() as u32) + 1;
+    while cur >= 0 && guard < cap {
+        let ci = cur as usize;
+        if ci >= nodes.len() || ci >= ox.len() || ci >= oy.len() || ci >= ow.len() || ci >= oh.len() {
+            return false;
+        }
+        if !layout_node(nodes, styles, cur, ox[ci], oy[ci], ow[ci], oh[ci], depth + 1, ox, oy, ow, oh) {
+            return false;
+        }
+        cur = nodes[ci].next_sibling;
+        guard += 1;
+    }
+    cur < 0
+}
+
+/// Solves a flexbox tree rooted at `nodes[0]` inside a `root_w x root_h`
+/// Q16.16 viewport. Root size uses its own `has_w`/`has_h` dimensions when
+/// set, otherwise the viewport dimensions. Results are written to
+/// `out_x/out_y/out_w/out_h` indexed by node id.
+#[total]
+pub fn flex_layout(
+    styles: &[FlexStyle], nodes: &[NodeBox], root_w_q16: i64, root_h_q16: i64,
+    out_x: &mut [i64], out_y: &mut [i64], out_w: &mut [i64], out_h: &mut [i64],
+) -> bool {
+    let n = nodes.len();
+    if n == 0 || out_x.len() < n || out_y.len() < n || out_w.len() < n || out_h.len() < n {
+        return false;
+    }
+    let root = nodes[0];
+    let rst = style_for(styles, root);
+    let rw_raw = if rst.has_w { rst.width_q16 } else { root_w_q16 };
+    let rh_raw = if rst.has_h { rst.height_q16 } else { root_h_q16 };
+    let rw = clamp_size_i64(nonneg(rw_raw), nonneg(rst.min_w), clamp_max(rst.max_w));
+    let rh = clamp_size_i64(nonneg(rh_raw), nonneg(rst.min_h), clamp_max(rst.max_h));
+    layout_node(nodes, styles, 0, 0, 0, rw, rh, 0, out_x, out_y, out_w, out_h)
+}

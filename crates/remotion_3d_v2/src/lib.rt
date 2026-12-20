@@ -1,0 +1,27 @@
+#![targets("x86_64-linux")]
+
+//! Arena-backed, unclamped, true Z-buffered textured PBR software 3D engine
+//! for remotion_3d_v2 (Q16.16 fixed-point, pure `#[total]` kernels).
+
+pub mod math3d_v2;
+pub mod shadow3d;
+pub mod pbr3d;
+pub mod raster3d_v2;
+
+pub use math3d_v2::{
+    Mat4, Vec3, Vec4, MAT_EPS, PI_Q16, INV_PI_Q16, q16_mul, q16_div,
+    vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross, vec3_len,
+    vec3_normalize, isqrt_u64, mat4_identity, mat4_translate, mat4_scale,
+    mat4_rotate_x, mat4_rotate_y, mat4_rotate_z, mat4_mul, mat4_transform_point4,
+    mat4_normal_matrix, mat4_perspective, mat4_look_at,
+};
+pub use shadow3d::{SHADOW_Z_FAR, shadow_zbuf_clear, sample_shadow};
+pub use pbr3d::{
+    Color4, Rgb3, RgbOut, MatInfo, ShadeCfg, Frag, LightSample, load_mat_info,
+    srgb_encode_byte, shade_frag,
+};
+pub use raster3d_v2::{
+    ZBUF_FAR, NEAR_EPS_Q16, RenderCfg, ClipVert, PVert, TriProj, clip_poly3,
+    transform_vertices_main, transform_vertices_shadow, render_scene, render_shadow_map,
+    downsample2x_rgba, rgba_clear, zbuf_clear,
+};

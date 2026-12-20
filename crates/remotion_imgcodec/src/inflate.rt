@@ -1,0 +1,522 @@
+//! RFC 1950 zlib / RFC 1951 DEFLATE decoder (pure Rattle, bounded slices).
+//!
+//! The bit reader uses a tiny `Copy` struct (`pos`, `bitbuf`, `bitcnt`, `err`)
+//! and always reports truncation through `err` instead of panicking. Huffman
+//! tables are built Puff-style (`counts` + sorted `symbols`) into local stack
+//! tables of at most 320 entries. Every output write and match read is bounded
+//! against the caller slice, and every loop checks `br.err`.
+
+use crate::crc32::adler32_prefix;
+
+const BLK_STORED: u32 = 0;
+const BLK_FIXED: u32 = 1;
+const BLK_DYNAMIC: u32 = 2;
+
+const CL_ORDER: [u8; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
+
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258,
+];
+
+const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+    13, 13,
+];
+
+/// Result of an inflate call. `consumed` counts stream bytes from the start.
+#[derive(Copy, Clone)]
+pub struct InflateResult {
+    pub written: usize,
+    pub ok: bool,
+    pub consumed: usize,
+}
+
+/// LSB-first bit reader state for DEFLATE streams.
+#[derive(Copy, Clone)]
+pub struct BitReader {
+    pub pos: usize,
+    pub bitbuf: u64,
+    pub bitcnt: u32,
+    pub err: bool,
+}
+
+#[derive(Copy, Clone)]
+struct InflateOut {
+    wpos: usize,
+    ok: bool,
+}
+
+#[total]
+fn br_fill(br: &mut BitReader, data: &[u8], dlen: usize) {
+    let limit = if dlen < data.len() { dlen } else { data.len() };
+    while br.bitcnt <= 56 && br.pos < limit && !br.err {
+        let byte = data[br.pos] as u64;
+        br.bitbuf = br.bitbuf | (byte << (br.bitcnt as u64));
+        br.pos += 1;
+        br.bitcnt += 8;
+    }
+}
+
+#[total]
+fn br_align(br: &mut BitReader) {
+    let drop = br.bitcnt % 8;
+    br.bitbuf = br.bitbuf >> (drop as u64);
+    br.bitcnt -= drop;
+}
+
+#[total]
+fn read_bits(br: &mut BitReader, n: u32, data: &[u8], dlen: usize) -> u32 {
+    if br.err {
+        return 0;
+    }
+    if n > 32 {
+        br.err = true;
+        return 0;
+    }
+    if n == 0 {
+        return 0;
+    }
+    br_fill(br, data, dlen);
+    if br.bitcnt < n {
+        br.err = true;
+        return 0;
+    }
+    let mask: u64 = (1u64 << (n as u64)) - 1;
+    let val: u32 = (br.bitbuf & mask) as u32;
+    br.bitbuf = br.bitbuf >> (n as u64);
+    br.bitcnt -= n;
+    val
+}
+
+/// Build a canonical Huffman table: `counts[len]` and symbols sorted by
+/// `(length, symbol)`. `offs` is scratch (length 16) mutated during fill.
+#[total]
+fn huff_build(lengths: &mut [u8], start: usize, n: usize, counts: &mut [u16], offs: &mut [u16], symbols: &mut [u16]) -> bool {
+    if n > 320 || start + n > lengths.len() || counts.len() < 16 || offs.len() < 16 || n > symbols.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 16 {
+        counts[i] = 0;
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < n {
+        let l = lengths[start + j] as usize;
+        if l > 15 {
+            return false;
+        }
+        counts[l] += 1;
+        j += 1;
+    }
+    let mut acc: u32 = 0;
+    let mut len: usize = 1;
+    offs[0] = 0;
+    while len < 16 {
+        offs[len] = acc as u16;
+        acc += counts[len] as u32;
+        len += 1;
+    }
+    if acc as usize > symbols.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < n {
+        let l = lengths[start + k] as usize;
+        if l != 0 {
+            let p = offs[l] as usize;
+            if p >= symbols.len() {
+                return false;
+            }
+            symbols[p] = k as u16;
+            offs[l] += 1;
+        }
+        k += 1;
+    }
+    true
+}
+
+#[total]
+fn huff_decode(br: &mut BitReader, src: &[u8], dlen: usize, counts: &[u16], symbols: &[u16]) -> i32 {
+    let mut code: u32 = 0;
+    let mut first: u32 = 0;
+    let mut index: u32 = 0;
+    let mut len: usize = 1;
+    while len <= 15 {
+        let bit = read_bits(br, 1, src, dlen);
+        if br.err {
+            return -1;
+        }
+        code = code | bit;
+        let count = counts[len] as u32;
+        if code < first + count {
+            let pos = (index + (code - first)) as usize;
+            if pos < symbols.len() {
+                return symbols[pos] as i32;
+            }
+            return -1;
+        }
+        index = index + count;
+        first = (first + count) << 1;
+        code = code << 1;
+        len += 1;
+    }
+    -1
+}
+
+#[total]
+fn fill_len_zeros(lengths: &mut [u8], idx: usize, rep: usize) {
+    let mut k: usize = 0;
+    while k < rep && idx + k < lengths.len() {
+        lengths[idx + k] = 0;
+        k += 1;
+    }
+}
+
+#[total]
+fn fill_len_repeat(lengths: &mut [u8], idx: usize, rep: usize, val: u8) {
+    let mut k: usize = 0;
+    while k < rep && idx + k < lengths.len() {
+        lengths[idx + k] = val;
+        k += 1;
+    }
+}
+
+#[total]
+fn decode_dynamic_lengths(br: &mut BitReader, src: &[u8], dlen: usize, lengths: &mut [u8], total: usize, cl_counts: &[u16], cl_syms: &[u16]) -> bool {
+    let mut idx: usize = 0;
+    while idx < total && !br.err {
+        let sym = huff_decode(br, src, dlen, cl_counts, cl_syms);
+        if sym < 0 {
+            return false;
+        }
+        if sym < 16 {
+            lengths[idx] = sym as u8;
+            idx += 1;
+        } else if sym == 16 {
+            if idx == 0 {
+                return false;
+            }
+            let rep = read_bits(br, 2, src, dlen) as usize + 3;
+            if rep > total - idx {
+                return false;
+            }
+            let prev = lengths[idx - 1];
+            fill_len_repeat(lengths, idx, rep, prev);
+            idx += rep;
+        } else if sym == 17 {
+            let rep = read_bits(br, 3, src, dlen) as usize + 3;
+            if rep > total - idx {
+                return false;
+            }
+            fill_len_zeros(lengths, idx, rep);
+            idx += rep;
+        } else if sym == 18 {
+            let rep = read_bits(br, 7, src, dlen) as usize + 11;
+            if rep > total - idx {
+                return false;
+            }
+            fill_len_zeros(lengths, idx, rep);
+            idx += rep;
+        } else {
+            return false;
+        }
+    }
+    !br.err && idx == total
+}
+
+#[total]
+fn read_dynamic_header(br: &mut BitReader, src: &[u8], dlen: usize, lengths: &mut [u8], lc: &mut [u16], lo: &mut [u16], ls: &mut [u16], dc: &mut [u16], doff: &mut [u16], ds: &mut [u16]) -> bool {
+    let hlit = read_bits(br, 5, src, dlen) as usize + 257;
+    let hdist = read_bits(br, 5, src, dlen) as usize + 1;
+    let hclen = read_bits(br, 4, src, dlen) as usize + 4;
+    if br.err || hlit > 286 || hdist > 32 || hlit + hdist > 320 {
+        return false;
+    }
+    let mut cl_lengths = [0u8; 19];
+    let mut cl_counts = [0u16; 16];
+    let mut cl_offs = [0u16; 16];
+    let mut cl_syms = [0u16; 20];
+    let mut i: usize = 0;
+    while i < hclen && i < 19 {
+        cl_lengths[CL_ORDER[i] as usize] = read_bits(br, 3, src, dlen) as u8;
+        i += 1;
+    }
+    if br.err {
+        return false;
+    }
+    if !huff_build(&mut cl_lengths, 0, 19, &mut cl_counts, &mut cl_offs, &mut cl_syms) {
+        return false;
+    }
+    let total = hlit + hdist;
+    if !decode_dynamic_lengths(br, src, dlen, lengths, total, &cl_counts, &cl_syms) {
+        return false;
+    }
+    if !huff_build(lengths, 0, hlit, lc, lo, ls) {
+        return false;
+    }
+    huff_build(lengths, hlit, hdist, dc, doff, ds)
+}
+
+#[total]
+fn build_fixed_tables(lengths: &mut [u8], lc: &mut [u16], lo: &mut [u16], ls: &mut [u16], dc: &mut [u16], doff: &mut [u16], ds: &mut [u16]) -> bool {
+    if lengths.len() < 288 || ls.len() < 288 || ds.len() < 32 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 144 {
+        lengths[i] = 8;
+        i += 1;
+    }
+    while i < 256 {
+        lengths[i] = 9;
+        i += 1;
+    }
+    while i < 280 {
+        lengths[i] = 7;
+        i += 1;
+    }
+    while i < 288 {
+        lengths[i] = 8;
+        i += 1;
+    }
+    if !huff_build(lengths, 0, 288, lc, lo, ls) {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < 32 {
+        lengths[k] = 5;
+        k += 1;
+    }
+    huff_build(lengths, 0, 32, dc, doff, ds)
+}
+
+#[total]
+fn inflate_stored(br: &mut BitReader, src: &[u8], dlen: usize, out: &mut [u8], st: &mut InflateOut) -> bool {
+    br_align(br);
+    let len = read_bits(br, 16, src, dlen);
+    let nlen = read_bits(br, 16, src, dlen);
+    if br.err || (len ^ 0xFFFF) != nlen {
+        return false;
+    }
+    let n = len as usize;
+    if n > out.len() - st.wpos {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n && !br.err {
+        let b = read_bits(br, 8, src, dlen);
+        if br.err {
+            return false;
+        }
+        out[st.wpos] = b as u8;
+        st.wpos += 1;
+        i += 1;
+    }
+    !br.err
+}
+
+#[total]
+fn inflate_match(br: &mut BitReader, src: &[u8], dlen: usize, out: &mut [u8], st: &mut InflateOut, sym: i32, dc: &[u16], ds: &[u16]) -> bool {
+    let idx = (sym - 257) as usize;
+    if idx >= 29 {
+        return false;
+    }
+    let extra_l = LEN_EXTRA[idx] as u32;
+    let extra_val = read_bits(br, extra_l, src, dlen);
+    if br.err {
+        return false;
+    }
+    let length = (LEN_BASE[idx] as u32 + extra_val) as usize;
+    let dsym = huff_decode(br, src, dlen, dc, ds);
+    if dsym < 0 || dsym >= 30 {
+        return false;
+    }
+    let di = dsym as usize;
+    let extra_d = DIST_EXTRA[di] as u32;
+    let extra_dv = read_bits(br, extra_d, src, dlen);
+    if br.err {
+        return false;
+    }
+    let dist = (DIST_BASE[di] as u32 + extra_dv) as usize;
+    if dist == 0 || dist > st.wpos || length > out.len() - st.wpos {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < length {
+        let si = st.wpos - dist;
+        out[st.wpos] = out[si];
+        st.wpos += 1;
+        k += 1;
+    }
+    true
+}
+
+#[total]
+fn inflate_symbols(br: &mut BitReader, src: &[u8], dlen: usize, out: &mut [u8], st: &mut InflateOut, lc: &[u16], ls: &[u16], dc: &[u16], ds: &[u16]) -> bool {
+    let mut end_block = false;
+    let mut guard: usize = 0;
+    while !br.err && !end_block && st.ok && guard < 1000000000 {
+        let sym = huff_decode(br, src, dlen, lc, ls);
+        if sym < 0 {
+            return false;
+        }
+        if sym < 256 {
+            if st.wpos >= out.len() {
+                return false;
+            }
+            out[st.wpos] = sym as u8;
+            st.wpos += 1;
+        } else if sym == 256 {
+            end_block = true;
+        } else if sym <= 285 {
+            if !inflate_match(br, src, dlen, out, st, sym, dc, ds) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        guard += 1;
+    }
+    !br.err && end_block && st.ok && guard < 1000000000
+}
+
+#[total]
+fn inflate_one_block(br: &mut BitReader, src: &[u8], dlen: usize, out: &mut [u8], st: &mut InflateOut, lengths: &mut [u8], lc: &mut [u16], lo: &mut [u16], ls: &mut [u16], dc: &mut [u16], doff: &mut [u16], ds: &mut [u16]) -> i32 {
+    let bfinal = read_bits(br, 1, src, dlen);
+    let btype = read_bits(br, 2, src, dlen);
+    if br.err {
+        return -1;
+    }
+    if btype == BLK_STORED {
+        if !inflate_stored(br, src, dlen, out, st) {
+            return -1;
+        }
+    } else if btype == BLK_FIXED {
+        if !build_fixed_tables(lengths, lc, lo, ls, dc, doff, ds) {
+            return -1;
+        }
+        if !inflate_symbols(br, src, dlen, out, st, lc, ls, dc, ds) {
+            return -1;
+        }
+    } else if btype == BLK_DYNAMIC {
+        if !read_dynamic_header(br, src, dlen, lengths, lc, lo, ls, dc, doff, ds) {
+            return -1;
+        }
+        if !inflate_symbols(br, src, dlen, out, st, lc, ls, dc, ds) {
+            return -1;
+        }
+    } else {
+        return -1;
+    }
+    if br.err {
+        return -1;
+    }
+    if bfinal == 1 { 0 } else { 1 }
+}
+
+#[total]
+fn inflate_blocks_prefix(src: &[u8], start: usize, dlen: usize, out: &mut [u8]) -> InflateResult {
+    let mut br = BitReader { pos: start, bitbuf: 0, bitcnt: 0, err: false };
+    let mut st = InflateOut { wpos: 0, ok: true };
+    let mut lengths = [0u8; 320];
+    let mut lc = [0u16; 16];
+    let mut lo = [0u16; 16];
+    let mut ls = [0u16; 320];
+    let mut dc = [0u16; 16];
+    let mut doff = [0u16; 16];
+    let mut ds = [0u16; 32];
+    let mut running = true;
+    let mut guard: usize = 0;
+    while running && !br.err && st.ok && guard < 1000000 {
+        let r = inflate_one_block(&mut br, src, dlen, out, &mut st, &mut lengths, &mut lc, &mut lo, &mut ls, &mut dc, &mut doff, &mut ds);
+        if r < 0 {
+            st.ok = false;
+            running = false;
+        } else if r == 0 {
+            running = false;
+        }
+        guard += 1;
+    }
+    let ok = st.ok && !br.err && guard < 1000000;
+    let consumed = if br.err { 0 } else { br.pos - (br.bitcnt as usize) / 8 };
+    InflateResult { written: st.wpos, ok: ok, consumed: consumed }
+}
+
+#[total]
+fn read_u32_be(bytes: &[u8], off: usize) -> u32 {
+    if off + 3 >= bytes.len() {
+        return 0;
+    }
+    ((bytes[off] as u32) << 24)
+        | ((bytes[off + 1] as u32) << 16)
+        | ((bytes[off + 2] as u32) << 8)
+        | (bytes[off + 3] as u32)
+}
+
+/// Inflate a raw DEFLATE stream starting at byte offset `start`.
+#[total]
+pub fn inflate_raw_prefix(src: &[u8], start: usize, src_len: usize, out: &mut [u8]) -> InflateResult {
+    let dlen = if src_len < src.len() { src_len } else { src.len() };
+    if start > dlen {
+        return InflateResult { written: 0, ok: false, consumed: 0 };
+    }
+    inflate_blocks_prefix(src, start, dlen, out)
+}
+
+/// Inflate a raw DEFLATE stream (no zlib wrapper, no Adler check).
+#[total]
+pub fn inflate_raw(src: &[u8], out: &mut [u8]) -> InflateResult {
+    inflate_raw_prefix(src, 0, src.len(), out)
+}
+
+/// Inflate a zlib stream contained in `src[0 .. src_len]`, checking the header
+/// (CM=8, FCHECK, no preset dictionary) and the trailing Adler-32 checksum.
+#[total]
+pub fn inflate_zlib_prefix(src: &[u8], src_len: usize, out: &mut [u8]) -> InflateResult {
+    let dlen = if src_len < src.len() { src_len } else { src.len() };
+    let fail = InflateResult { written: 0, ok: false, consumed: 0 };
+    if dlen < 6 {
+        return fail;
+    }
+    let cmf = src[0];
+    let flg = src[1];
+    if (cmf & 0x0F) != 8 {
+        return fail;
+    }
+    let hdr = ((cmf as u32) << 8) | (flg as u32);
+    if hdr % 31 != 0 || (flg & 0x20) != 0 {
+        return fail;
+    }
+    let res = inflate_raw_prefix(src, 2, dlen, out);
+    if !res.ok {
+        return InflateResult { written: res.written, ok: false, consumed: 0 };
+    }
+    if res.consumed + 4 > dlen {
+        return InflateResult { written: res.written, ok: false, consumed: 0 };
+    }
+    let stored = read_u32_be(src, res.consumed);
+    let calc = adler32_prefix(out, res.written);
+    if stored != calc {
+        return InflateResult { written: res.written, ok: false, consumed: 0 };
+    }
+    InflateResult { written: res.written, ok: true, consumed: res.consumed + 4 }
+}
+
+/// Inflate a complete zlib stream (PNG `IDAT` payload).
+#[total]
+pub fn inflate_zlib(src: &[u8], out: &mut [u8]) -> InflateResult {
+    inflate_zlib_prefix(src, src.len(), out)
+}

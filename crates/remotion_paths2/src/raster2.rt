@@ -1,0 +1,918 @@
+//! Analytic anti-aliased scanline rasterizer for paths and strokes (RGB24).
+//!
+//! Fill: 16 vertical supersamples per pixel row with exact horizontal area
+//! coverage, sorted crossing list supplied by the caller (no vertex cap),
+//! supporting nonzero and even-odd winding rules.
+//! Stroke: union coverage of quads, bevel/miter joins, round discs and caps,
+//! with butt/square/round caps and miter/round/bevel joins plus dash arrays.
+
+use crate::math2::{
+    abs_i64, ceil_div_q16, clamp_q16, floor_div_q16, qdiv, qmul, qsqrt, sincos_turn, SCALE_Q16,
+};
+use crate::measure2::{
+    flatten_path, seg_len, Seg2, DEFAULT_FLATTEN_TOL_Q16,
+};
+use crate::types2::PCmd;
+
+pub const RULE_NONZERO: u8 = 0;
+pub const RULE_EVENODD: u8 = 1;
+pub const CAP_BUTT: u8 = 0;
+pub const CAP_ROUND: u8 = 1;
+pub const CAP_SQUARE: u8 = 2;
+pub const JOIN_MITER: u8 = 0;
+pub const JOIN_ROUND: u8 = 1;
+pub const JOIN_BEVEL: u8 = 2;
+
+const FILL_SS: usize = 16;
+const POLY_SS: usize = 8;
+
+#[derive(Copy, Clone)]
+pub struct Crossing2 {
+    pub x: i64,
+    pub dir: i32,
+}
+
+#[derive(Copy, Clone)]
+pub struct FillResult {
+    pub touched: usize,
+    pub ok: bool,
+}
+
+#[derive(Copy, Clone)]
+pub struct Rgb8 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+#[derive(Copy, Clone)]
+pub struct StrokeStyle {
+    pub width_q16: i64,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+    pub cap: u8,
+    pub join: u8,
+    pub dash_offset_q16: i64,
+}
+
+#[derive(Copy, Clone)]
+struct StrokeGeom {
+    hw: i64,
+    cap: u8,
+    join: u8,
+    w: usize,
+    h: usize,
+}
+
+#[derive(Copy, Clone)]
+struct Play {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    len: i64,
+    ux: i64,
+    uy: i64,
+}
+
+#[derive(Copy, Clone)]
+struct StrokeStep {
+    ok: bool,
+    ended_on: bool,
+}
+
+#[derive(Copy, Clone)]
+struct DashState {
+    idx: usize,
+    rem: i64,
+    active: bool,
+}
+
+#[total]
+pub fn blend_channel(dst: u8, src: u8, alpha: u8) -> u8 {
+    let d = dst as u64;
+    let s = src as u64;
+    let a = alpha as u64;
+    let v = (d * (255 - a) + s * a + 127) / 255;
+    if v > 255 { 255 } else { v as u8 }
+}
+
+#[total]
+pub fn composite_alpha(cov_q16: i64, a: u8) -> u8 {
+    if cov_q16 <= 0 || a == 0 {
+        return 0;
+    }
+    let c = if cov_q16 > SCALE_Q16 { SCALE_Q16 } else { cov_q16 };
+    let al = (c * (a as i64) + 32768) / SCALE_Q16;
+    if al > 255 { 255 } else { al as u8 }
+}
+
+#[total]
+fn sort_crossings(cross: &mut [Crossing2], n: usize) {
+    if n > cross.len() || n < 2 {
+        return;
+    }
+    let mut i: usize = 1;
+    while i < n {
+        let key = cross[i];
+        let mut j = i;
+        while j > 0 && cross[j - 1].x > key.x {
+            cross[j] = cross[j - 1];
+            j -= 1;
+        }
+        cross[j] = key;
+        i += 1;
+    }
+}
+
+#[total]
+fn inside_wind(w: i64, rule: u8) -> bool {
+    if rule == RULE_NONZERO {
+        w != 0
+    } else {
+        let a = abs_i64(w);
+        (a % 2) == 1
+    }
+}
+
+#[total]
+fn add_span(row_cov: &mut [i64], w: usize, xa: i64, xb: i64) {
+    if w == 0 || xb <= xa {
+        return;
+    }
+    let wi = w as i64;
+    let mut p = floor_div_q16(xa);
+    if p < 0 {
+        p = 0;
+    }
+    let mut last = floor_div_q16(xb);
+    if last >= wi {
+        last = wi - 1;
+    }
+    if last < p {
+        return;
+    }
+    while p <= last {
+        let left = p * SCALE_Q16;
+        let right = left + SCALE_Q16;
+        let lo = if xa > left { xa } else { left };
+        let hi = if xb < right { xb } else { right };
+        if hi > lo {
+            row_cov[p as usize] += hi - lo;
+        }
+        p += 1;
+    }
+}
+
+#[total]
+fn scan_row_spans(
+    cross: &mut [Crossing2], n: usize, w: usize, rule: u8, row_cov: &mut [i64],
+) -> bool {
+    if n > cross.len() {
+        return false;
+    }
+    sort_crossings(cross, n);
+    let mut wacc: i64 = 0;
+    let mut k: usize = 0;
+    while k < n {
+        wacc += cross[k].dir as i64;
+        if k + 1 < n {
+            if inside_wind(wacc, rule) {
+                add_span(row_cov, w, cross[k].x, cross[k + 1].x);
+            }
+        }
+        k += 1;
+    }
+    true
+}
+
+#[total]
+fn edge_cross_xy(x0: i64, y0: i64, x1: i64, y1: i64, sy: i64) -> (i64, bool) {
+    let hit = (y0 <= sy && sy < y1) || (y1 <= sy && sy < y0);
+    if !hit || y0 == y1 {
+        return (0, false);
+    }
+    let ratio = qdiv(sy - y0, y1 - y0);
+    let x = x0 + qmul(x1 - x0, ratio);
+    (x, true)
+}
+
+#[total]
+fn collect_crossings(
+    segs: &[Seg2], count: usize, sy: i64, cross: &mut [Crossing2],
+) -> (usize, bool) {
+    let mut n: usize = 0;
+    let mut k: usize = 0;
+    while k < count {
+        let s = segs[k];
+        let (x, hit) = edge_cross_xy(s.x0, s.y0, s.x1, s.y1, sy);
+        if hit {
+            if n >= cross.len() {
+                return (n, false);
+            }
+            let dir: i32 = if s.y1 > s.y0 { 1 } else { -1 };
+            cross[n] = Crossing2 { x, dir };
+            n += 1;
+        }
+        k += 1;
+    }
+    (n, true)
+}
+
+#[total]
+fn collect_poly_crossings(
+    xs: &[i64], ys: &[i64], pn: usize, sy: i64, cross: &mut [Crossing2],
+) -> (usize, bool) {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < pn {
+        let j = if i + 1 >= pn { 0 } else { i + 1 };
+        let (x, hit) = edge_cross_xy(xs[i], ys[i], xs[j], ys[j], sy);
+        if hit {
+            if n >= cross.len() {
+                return (n, false);
+            }
+            let dir: i32 = if ys[j] > ys[i] { 1 } else { -1 };
+            cross[n] = Crossing2 { x, dir };
+            n += 1;
+        }
+        i += 1;
+    }
+    (n, true)
+}
+
+#[total]
+fn seg_y_bounds(segs: &[Seg2], count: usize) -> (i64, i64) {
+    if count == 0 {
+        return (0, 0);
+    }
+    let s0 = segs[0];
+    let mut lo = if s0.y0 < s0.y1 { s0.y0 } else { s0.y1 };
+    let mut hi = if s0.y0 > s0.y1 { s0.y0 } else { s0.y1 };
+    let mut k: usize = 1;
+    while k < count {
+        let s = segs[k];
+        let a = if s.y0 < s.y1 { s.y0 } else { s.y1 };
+        let b = if s.y0 > s.y1 { s.y0 } else { s.y1 };
+        if a < lo { lo = a; }
+        if b > hi { hi = b; }
+        k += 1;
+    }
+    (lo, hi)
+}
+
+#[total]
+fn composite_row(
+    pixels: &mut [u8], w: usize, y: usize, row_cov: &[i64], ss: usize, color: Rgb8,
+) -> usize {
+    let mut touched: usize = 0;
+    let mut x: usize = 0;
+    while x < w {
+        let cov = row_cov[x] / (ss as i64);
+        let alpha = composite_alpha(cov, color.a);
+        if alpha > 0 {
+            let idx = (y * w + x) * 3;
+            pixels[idx] = blend_channel(pixels[idx], color.r, alpha);
+            pixels[idx + 1] = blend_channel(pixels[idx + 1], color.g, alpha);
+            pixels[idx + 2] = blend_channel(pixels[idx + 2], color.b, alpha);
+            touched += 1;
+        }
+        x += 1;
+    }
+    touched
+}
+
+#[total]
+fn fill_one_row(
+    pixels: &mut [u8], w: usize, segs: &[Seg2], count: usize, y: usize,
+    ss: usize, color: Rgb8, rule: u8, cross: &mut [Crossing2], row_cov: &mut [i64],
+) -> (usize, bool) {
+    let mut x: usize = 0;
+    while x < w {
+        row_cov[x] = 0;
+        x += 1;
+    }
+    let mut sub: usize = 0;
+    while sub < ss {
+        let num = ((sub * 2 + 1) as i64) * SCALE_Q16;
+        let den = (ss * 2) as i64;
+        let sy = (y as i64) * SCALE_Q16 + num / den;
+        let (n, ok) = collect_crossings(segs, count, sy, cross);
+        if !ok {
+            return (0, false);
+        }
+        if !scan_row_spans(cross, n, w, rule, row_cov) {
+            return (0, false);
+        }
+        sub += 1;
+    }
+    (composite_row(pixels, w, y, row_cov, ss, color), true)
+}
+
+/// Fills a flattened path into an RGB24 buffer with anti-aliased coverage.
+#[total]
+pub fn fill_path_rgb24(
+    pixels: &mut [u8], w: u32, h: u32, cmds: &[PCmd], segs: &mut [Seg2], tol_q16: i64,
+    color: Rgb8, rule: u8, cross: &mut [Crossing2], row_cov: &mut [i64],
+) -> FillResult {
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu == 0 || hu == 0 {
+        return FillResult { touched: 0, ok: true };
+    }
+    if pixels.len() < wu * hu * 3 || row_cov.len() < wu {
+        return FillResult { touched: 0, ok: false };
+    }
+    let fr = flatten_path(cmds, segs, tol_q16);
+    if !fr.ok {
+        return FillResult { touched: 0, ok: false };
+    }
+    if fr.count == 0 {
+        return FillResult { touched: 0, ok: true };
+    }
+    let (miny, maxy) = seg_y_bounds(segs, fr.count);
+    let mut y0 = floor_div_q16(miny);
+    if y0 < 0 { y0 = 0; }
+    let mut y1 = ceil_div_q16(maxy);
+    if y1 > hu as i64 { y1 = hu as i64; }
+    let mut touched: usize = 0;
+    let mut y = y0;
+    while y < y1 {
+        let (t, ok) = fill_one_row(
+            pixels, wu, segs, fr.count, y as usize, FILL_SS, color, rule, cross, row_cov,
+        );
+        if !ok {
+            return FillResult { touched: 0, ok: false };
+        }
+        touched += t;
+        y += 1;
+    }
+    FillResult { touched, ok: true }
+}
+
+// ============================================================================
+// Stroke rasterizer
+// ============================================================================
+
+#[total]
+fn cov_zero(cov: &mut [i64], n: usize) {
+    let mut i: usize = 0;
+    while i < n && i < cov.len() {
+        cov[i] = 0;
+        i += 1;
+    }
+}
+
+/// Rasterizes one polygon scanline row into `row_cov` (POLY_SS subsamples).
+#[total]
+fn raster_poly_one_row(
+    xs: &[i64], ys: &[i64], pn: usize, y: usize, w: usize,
+    row_cov: &mut [i64], cross: &mut [Crossing2],
+) -> bool {
+    let mut x: usize = 0;
+    while x < w {
+        row_cov[x] = 0;
+        x += 1;
+    }
+    let mut sub: usize = 0;
+    while sub < POLY_SS {
+        let num = ((sub * 2 + 1) as i64) * SCALE_Q16;
+        let sy = (y as i64) * SCALE_Q16 + num / ((POLY_SS * 2) as i64);
+        let (n, ok) = collect_poly_crossings(xs, ys, pn, sy, cross);
+        if !ok {
+            return false;
+        }
+        if !scan_row_spans(cross, n, w, RULE_EVENODD, row_cov) {
+            return false;
+        }
+        sub += 1;
+    }
+    true
+}
+
+/// Rasterizes one convex polygon and max-combines its coverage into `cov`.
+#[total]
+fn raster_poly_cov(
+    xs: &[i64], ys: &[i64], pn: usize, cov: &mut [i64],
+    w: usize, h: usize, row_cov: &mut [i64], cross: &mut [Crossing2],
+) -> bool {
+    if pn < 3 || xs.len() < pn || ys.len() < pn || cov.len() < w * h || row_cov.len() < w {
+        return false;
+    }
+    let mut lo = ys[0];
+    let mut hi = ys[0];
+    let mut k: usize = 1;
+    while k < pn {
+        if ys[k] < lo { lo = ys[k]; }
+        if ys[k] > hi { hi = ys[k]; }
+        k += 1;
+    }
+    if hi <= lo {
+        return true;
+    }
+    let mut y0 = floor_div_q16(lo);
+    if y0 < 0 { y0 = 0; }
+    let mut y1 = ceil_div_q16(hi);
+    if y1 > h as i64 { y1 = h as i64; }
+    let mut y = y0;
+    while y < y1 {
+        if !raster_poly_one_row(xs, ys, pn, y as usize, w, row_cov, cross) {
+            return false;
+        }
+        let row_base = (y as usize) * w;
+        let mut px: usize = 0;
+        while px < w {
+            let c = row_cov[px] / (POLY_SS as i64);
+            let idx = row_base + px;
+            if c > cov[idx] {
+                cov[idx] = c;
+            }
+            px += 1;
+        }
+        y += 1;
+    }
+    true
+}
+
+#[total]
+fn stroke_add_quad(
+    cov: &mut [i64], row: &mut [i64], cross: &mut [Crossing2], g: StrokeGeom,
+    ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64, dx: i64, dy: i64,
+) -> bool {
+    let xs: [i64; 4] = [ax, bx, cx, dx];
+    let ys: [i64; 4] = [ay, by, cy, dy];
+    raster_poly_cov(
+        xs.split_at(4).0, ys.split_at(4).0, 4, cov, g.w, g.h, row, cross,
+    )
+}
+
+#[total]
+fn stroke_add_tri(
+    cov: &mut [i64], row: &mut [i64], cross: &mut [Crossing2], g: StrokeGeom,
+    ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64,
+) -> bool {
+    let xs: [i64; 3] = [ax, bx, cx];
+    let ys: [i64; 3] = [ay, by, cy];
+    raster_poly_cov(
+        xs.split_at(3).0, ys.split_at(3).0, 3, cov, g.w, g.h, row, cross,
+    )
+}
+
+#[total]
+fn stroke_add_disc(
+    cov: &mut [i64], row: &mut [i64], cross: &mut [Crossing2], g: StrokeGeom,
+    cx: i64, cy: i64, r: i64,
+) -> bool {
+    let mut xs: [i64; 32] = [0; 32];
+    let mut ys: [i64; 32] = [0; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        let ang = -16384 + (i as i64) * 2048;
+        let (s, c) = sincos_turn(ang);
+        xs[i] = cx + qmul(r, c);
+        ys[i] = cy + qmul(r, s);
+        i += 1;
+    }
+    raster_poly_cov(
+        xs.split_at(32).0, ys.split_at(32).0, 32, cov, g.w, g.h, row, cross,
+    )
+}
+
+#[total]
+fn stroke_join(
+    cov: &mut [i64], row: &mut [i64], cross: &mut [Crossing2], g: StrokeGeom,
+    vx: i64, vy: i64, d0x: i64, d0y: i64, d1x: i64, d1y: i64,
+) -> bool {
+    let cross_v = qmul(d0x, d1y) - qmul(d0y, d1x);
+    if abs_i64(cross_v) < 16 {
+        return true;
+    }
+    if g.join == JOIN_ROUND {
+        return stroke_add_disc(cov, row, cross, g, vx, vy, g.hw);
+    }
+    let sign = if cross_v > 0 { 1 } else { -1 };
+    let n0x = if sign > 0 { -d0y } else { d0y };
+    let n0y = if sign > 0 { d0x } else { -d0x };
+    let n1x = if sign > 0 { -d1y } else { d1y };
+    let n1y = if sign > 0 { d1x } else { -d1x };
+    let o0x = vx + qmul(n0x, g.hw);
+    let o0y = vy + qmul(n0y, g.hw);
+    let o1x = vx + qmul(n1x, g.hw);
+    let o1y = vy + qmul(n1y, g.hw);
+    if g.join == JOIN_BEVEL {
+        return stroke_add_tri(cov, row, cross, g, vx, vy, o0x, o0y, o1x, o1y);
+    }
+    let sx = n0x + n1x;
+    let sy = n0y + n1y;
+    let sl = qsqrt(qmul(sx, sx) + qmul(sy, sy));
+    if sl <= 0 {
+        return stroke_add_tri(cov, row, cross, g, vx, vy, o0x, o0y, o1x, o1y);
+    }
+    let dux = qdiv(sx, sl);
+    let duy = qdiv(sy, sl);
+    let dot = qmul(dux, n0x) + qmul(duy, n0y);
+    if dot < 6554 {
+        return stroke_add_tri(cov, row, cross, g, vx, vy, o0x, o0y, o1x, o1y);
+    }
+    let mlen = qdiv(g.hw, dot);
+    if mlen > 4 * g.hw {
+        return stroke_add_tri(cov, row, cross, g, vx, vy, o0x, o0y, o1x, o1y);
+    }
+    let mx = vx + qmul(dux, mlen);
+    let my = vy + qmul(duy, mlen);
+    stroke_add_quad(cov, row, cross, g, vx, vy, o0x, o0y, mx, my, o1x, o1y)
+}
+
+#[total]
+fn stroke_piece(
+    cov: &mut [i64], row: &mut [i64], cross: &mut [Crossing2], g: StrokeGeom,
+    play: Play, p0x: i64, p0y: i64, p1x: i64, p1y: i64,
+    start_cap: bool, end_cap: bool,
+) -> bool {
+    let mut ax = p0x;
+    let mut ay = p0y;
+    let mut bx = p1x;
+    let mut by = p1y;
+    if start_cap && g.cap == CAP_SQUARE {
+        ax = ax - qmul(play.ux, g.hw);
+        ay = ay - qmul(play.uy, g.hw);
+    }
+    if end_cap && g.cap == CAP_SQUARE {
+        bx = bx + qmul(play.ux, g.hw);
+        by = by + qmul(play.uy, g.hw);
+    }
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len = qsqrt(qmul(dx, dx) + qmul(dy, dy));
+    if len > 0 {
+        let nx = qdiv(-dy, len);
+        let ny = qdiv(dx, len);
+        let ox = qmul(nx, g.hw);
+        let oy = qmul(ny, g.hw);
+        if !stroke_add_quad(
+            cov, row, cross, g, ax + ox, ay + oy, bx + ox, by + oy,
+            bx - ox, by - oy, ax - ox, ay - oy,
+        ) {
+            return false;
+        }
+    }
+    if start_cap && g.cap == CAP_ROUND {
+        if !stroke_add_disc(cov, row, cross, g, p0x, p0y, g.hw) {
+            return false;
+        }
+    }
+    if end_cap && g.cap == CAP_ROUND {
+        if !stroke_add_disc(cov, row, cross, g, p1x, p1y, g.hw) {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+fn play_from_seg(s: Seg2) -> Play {
+    let len = seg_len(s.x0, s.y0, s.x1, s.y1);
+    let ux = if len > 0 { qdiv(s.x1 - s.x0, len) } else { 0 };
+    let uy = if len > 0 { qdiv(s.y1 - s.y0, len) } else { 0 };
+    Play { x0: s.x0, y0: s.y0, x1: s.x1, y1: s.y1, len, ux, uy }
+}
+
+#[total]
+fn play_point(pl: Play, pos: i64) -> (i64, i64) {
+    if pos <= 0 {
+        return (pl.x0, pl.y0);
+    }
+    if pos >= pl.len || pl.len <= 0 {
+        return (pl.x1, pl.y1);
+    }
+    let t = (pos * SCALE_Q16) / pl.len;
+    (pl.x0 + qmul(pl.x1 - pl.x0, t), pl.y0 + qmul(pl.y1 - pl.y0, t))
+}
+
+#[total]
+fn last_nonzero_seg(segs: &[Seg2], start: usize, end: usize) -> usize {
+    let mut k = end;
+    while k > start {
+        k -= 1;
+        let s = segs[k];
+        if s.x1 != s.x0 || s.y1 != s.y0 {
+            return k;
+        }
+    }
+    end
+}
+
+#[total]
+fn stroke_solid_subpath(
+    cov: &mut [i64], row: &mut [i64], cross: &mut [Crossing2], g: StrokeGeom,
+    segs: &[Seg2], start: usize, end: usize,
+) -> bool {
+    let last = last_nonzero_seg(segs, start, end);
+    if last >= end {
+        return true;
+    }
+    let mut has_prev = false;
+    let mut pux: i64 = 0;
+    let mut puy: i64 = 0;
+    let mut i = start;
+    while i < end {
+        let pl = play_from_seg(segs[i]);
+        if pl.len > 0 {
+            if has_prev {
+                if !stroke_join(cov, row, cross, g, pl.x0, pl.y0, pux, puy, pl.ux, pl.uy) {
+                    return false;
+                }
+            }
+            if !stroke_piece(
+                cov, row, cross, g, pl, pl.x0, pl.y0, pl.x1, pl.y1,
+                !has_prev, i == last,
+            ) {
+                return false;
+            }
+            pux = pl.ux;
+            puy = pl.uy;
+            has_prev = true;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn dash_active(dashes: &[i64], count: usize) -> bool {
+    let n = if count > dashes.len() { dashes.len() } else { count };
+    let mut i: usize = 0;
+    while i < n {
+        if dashes[i] > 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Next index after `after` whose dash length is positive.
+#[total]
+fn dash_next_idx(dashes: &[i64], count: usize, after: usize) -> (usize, bool) {
+    if count == 0 || count > dashes.len() {
+        return (0, false);
+    }
+    let mut idx = after + 1;
+    if idx >= count {
+        idx = 0;
+    }
+    let mut tries: usize = 0;
+    while tries < count {
+        if dashes[idx] > 0 {
+            return (idx, true);
+        }
+        idx += 1;
+        if idx >= count {
+            idx = 0;
+        }
+        tries += 1;
+    }
+    (0, false)
+}
+
+#[total]
+fn dash_init(dashes: &[i64], count: usize, offset_q16: i64) -> DashState {
+    let n = if count > dashes.len() { dashes.len() } else { count };
+    if n == 0 || !dash_active(dashes, n) {
+        return DashState { idx: 0, rem: 0, active: false };
+    }
+    let (mut idx, ok0) = dash_next_idx(dashes, n, n - 1);
+    if !ok0 {
+        return DashState { idx: 0, rem: 0, active: false };
+    }
+    let mut period: i64 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        if dashes[i] > 0 {
+            period += dashes[i];
+        }
+        i += 1;
+    }
+    if period <= 0 {
+        return DashState { idx: 0, rem: 0, active: false };
+    }
+    let mut pos = offset_q16 % period;
+    if pos < 0 {
+        pos += period;
+    }
+    let mut rem = dashes[idx];
+    let mut steps: usize = 0;
+    while pos > 0 && steps < n * 2 + 16 {
+        if pos < rem {
+            rem -= pos;
+            pos = 0;
+        } else {
+            pos -= rem;
+            let (ni, ok) = dash_next_idx(dashes, n, idx);
+            if !ok {
+                return DashState { idx: 0, rem: 0, active: false };
+            }
+            idx = ni;
+            rem = dashes[idx];
+        }
+        steps += 1;
+    }
+    DashState { idx, rem, active: true }
+}
+
+#[total]
+fn dash_ready(dashes: &[i64], count: usize, ds: &mut DashState) -> bool {
+    if ds.rem > 0 {
+        return true;
+    }
+    let (ni, ok) = dash_next_idx(dashes, count, ds.idx);
+    if !ok {
+        return false;
+    }
+    ds.idx = ni;
+    ds.rem = dashes[ni];
+    true
+}
+
+#[total]
+fn stroke_dash_piece(
+    cov: &mut [i64], row: &mut [i64], cross: &mut [Crossing2], g: StrokeGeom,
+    pl: Play, pos: i64, take: i64, start_cont: bool,
+    has_prev: bool, pux: i64, puy: i64, end_cont: bool,
+) -> bool {
+    let (p0x, p0y) = play_point(pl, pos);
+    let (p1x, p1y) = play_point(pl, pos + take);
+    if start_cont && has_prev {
+        if !stroke_join(cov, row, cross, g, p0x, p0y, pux, puy, pl.ux, pl.uy) {
+            return false;
+        }
+    }
+    stroke_piece(
+        cov, row, cross, g, pl, p0x, p0y, p1x, p1y, !start_cont, !end_cont,
+    )
+}
+
+#[total]
+fn stroke_dashed_seg(
+    cov: &mut [i64], row: &mut [i64], cross: &mut [Crossing2], g: StrokeGeom,
+    dashes: &[i64], dcount: usize, ds: &mut DashState, pl: Play,
+    has_prev: bool, pux: i64, puy: i64, prev_cont: bool, is_last: bool,
+) -> StrokeStep {
+    if pl.len <= 0 {
+        return StrokeStep { ok: true, ended_on: prev_cont };
+    }
+    let mut pos: i64 = 0;
+    let mut first_on = true;
+    let mut last_at_end = false;
+    let mut ok = true;
+    let mut guard: usize = 0;
+    while pos < pl.len && ok && guard < 8192 {
+        guard += 1;
+        if !dash_ready(dashes, dcount, ds) { ok = false; break; }
+        let avail = pl.len - pos;
+        let take = if ds.rem < avail { ds.rem } else { avail };
+        let on = (ds.idx % 2) == 0;
+        ds.rem -= take;
+        if ds.rem <= 0 && !dash_ready(dashes, dcount, ds) { ok = false; break; }
+        let next_on = (ds.idx % 2) == 0;
+        if on && take > 0 {
+            let start_cont = first_on && pos == 0 && prev_cont;
+            let at_end = pos + take >= pl.len;
+            let end_cont = at_end && next_on && !is_last;
+            if !stroke_dash_piece(
+                cov, row, cross, g, pl, pos, take, start_cont,
+                has_prev, pux, puy, end_cont,
+            ) {
+                ok = false;
+                break;
+            }
+            first_on = false;
+            if at_end { last_at_end = true; }
+        }
+        pos += take;
+    }
+    let ended = ok && last_at_end && ((ds.idx % 2) == 0) && !is_last;
+    StrokeStep { ok, ended_on: ended }
+}
+
+#[total]
+fn stroke_dashed_subpath(
+    cov: &mut [i64], row: &mut [i64], cross: &mut [Crossing2], g: StrokeGeom,
+    segs: &[Seg2], start: usize, end: usize,
+    dashes: &[i64], dcount: usize, offset_q16: i64,
+) -> bool {
+    let ds0 = dash_init(dashes, dcount, offset_q16);
+    if !ds0.active {
+        return stroke_solid_subpath(cov, row, cross, g, segs, start, end);
+    }
+    let mut ds = ds0;
+    let last = last_nonzero_seg(segs, start, end);
+    if last >= end {
+        return true;
+    }
+    let mut has_prev = false;
+    let mut pux: i64 = 0;
+    let mut puy: i64 = 0;
+    let mut prev_cont = false;
+    let mut i = start;
+    while i < end {
+        let pl = play_from_seg(segs[i]);
+        let step = stroke_dashed_seg(
+            cov, row, cross, g, dashes, dcount, &mut ds, pl,
+            has_prev, pux, puy, prev_cont, i == last,
+        );
+        if !step.ok {
+            return false;
+        }
+        if pl.len > 0 {
+            pux = pl.ux;
+            puy = pl.uy;
+            has_prev = true;
+            prev_cont = step.ended_on;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn composite_stroke(
+    pixels: &mut [u8], w: usize, h: usize, style: StrokeStyle, cov: &[i64],
+) -> usize {
+    let total = w * h;
+    let mut touched: usize = 0;
+    let mut p: usize = 0;
+    while p < total {
+        let alpha = composite_alpha(cov[p], style.a);
+        if alpha > 0 {
+            let idx = p * 3;
+            pixels[idx] = blend_channel(pixels[idx], style.r, alpha);
+            pixels[idx + 1] = blend_channel(pixels[idx + 1], style.g, alpha);
+            pixels[idx + 2] = blend_channel(pixels[idx + 2], style.b, alpha);
+            touched += 1;
+        }
+        p += 1;
+    }
+    touched
+}
+
+#[total]
+fn stroke_subpaths(
+    cov: &mut [i64], row_cov: &mut [i64], cross: &mut [Crossing2], g: StrokeGeom,
+    segs: &[Seg2], count: usize, dashes: &[i64], dcount: usize, offset_q16: i64,
+) -> bool {
+    let mut start: usize = 0;
+    while start < count {
+        let sub = segs[start].subpath;
+        let mut end = start + 1;
+        while end < count && segs[end].subpath == sub {
+            end += 1;
+        }
+        if !stroke_dashed_subpath(
+            cov, row_cov, cross, g, segs, start, end, dashes, dcount, offset_q16,
+        ) {
+            return false;
+        }
+        start = end;
+    }
+    true
+}
+
+/// Strokes a path into an RGB24 buffer. `cov` is caller scratch of at least
+/// `w * h` i64s; `row_cov` at least `w`; `cross` should hold at least 64 entries.
+#[total]
+pub fn stroke_path_rgb24(
+    pixels: &mut [u8], w: u32, h: u32, cmds: &[PCmd], segs: &mut [Seg2], tol_q16: i64,
+    style: StrokeStyle, dashes: &[i64], cov: &mut [i64], row_cov: &mut [i64],
+    cross: &mut [Crossing2],
+) -> FillResult {
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu == 0 || hu == 0 || style.width_q16 <= 0 {
+        return FillResult { touched: 0, ok: true };
+    }
+    if pixels.len() < wu * hu * 3 || cov.len() < wu * hu || row_cov.len() < wu {
+        return FillResult { touched: 0, ok: false };
+    }
+    cov_zero(cov, wu * hu);
+    let fr = flatten_path(cmds, segs, tol_q16);
+    if !fr.ok {
+        return FillResult { touched: 0, ok: false };
+    }
+    let g = StrokeGeom {
+        hw: style.width_q16 / 2, cap: style.cap, join: style.join, w: wu, h: hu,
+    };
+    if g.hw <= 0 || fr.count == 0 {
+        return FillResult { touched: 0, ok: true };
+    }
+    if !stroke_subpaths(
+        cov, row_cov, cross, g, segs, fr.count, dashes, dashes.len(), style.dash_offset_q16,
+    ) {
+        return FillResult { touched: 0, ok: false };
+    }
+    let touched = composite_stroke(pixels, wu, hu, style, cov);
+    FillResult { touched, ok: true }
+}

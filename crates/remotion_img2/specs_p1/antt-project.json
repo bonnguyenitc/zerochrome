@@ -1,0 +1,8 @@
+{
+  "name": "p1_img2",
+  "mounts": {
+    "std": "/home/antigravity/rattle/antt/lib",
+    "native": "/home/antigravity/rattle/antt/lib/native"
+  },
+  "native-extensions": ["nat"]
+}

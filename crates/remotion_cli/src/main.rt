@@ -1,0 +1,701 @@
+//! Entry point for `remotion-rattle`.
+//!
+//! P0 CLI & memory model:
+//! - Reads stdin dynamically into `PageArena` (`map_pages`) with zero `16 KiB` cap.
+//! - Optional CLI flags (`--asset-root`, `--max-pixels`, `--self-test`, `--help`) and
+//!   optional positional `.rscene` input path (argv via `std::env`).
+//! - `self_test` runs only with `--self-test` so default cold start stays minimal.
+
+#![targets("x86_64-linux")]
+
+mod dsl;
+mod io;
+mod props;
+mod scenes;
+
+use dsl::{DEFAULT_MAX_PIXELS, DslOutputMode, parse_dsl, run_dsl};
+use props::{RenderMode, RenderProps, parse_props};
+use remotion_3d::{MeshKind, draw_grid_floor_3d, draw_mesh_3d, project_point, rotate_xyz, vec3};
+use remotion_animate::{Easing, SCALE, SpringConfig, ease, interpolate_clamped, spring};
+use remotion_animate::trig::{TURN_Q16, Transform2D, cos_q16, sin_q16};
+use remotion_core::{
+    Composition, Freeze, Loop, Sequence, VideoConfig, random_range, random_u32, series_start,
+    series_total_duration,
+};
+use remotion_core::layout::{Rect, center_in, flex_col_item, flex_row_item};
+use remotion_fx::{
+    LutPreset, apply_lut_and_vignette, draw_light_leak, draw_noise_field, draw_path_fill,
+    draw_vtext_shadow, fbm_2d_q16, fit_vtext_size, grade_pixel, mblur_accumulate, mblur_clear,
+    mblur_resolve, measure_vtext_width, noise_2d_q16, noise_3d_q16,
+};
+use remotion_media::{
+    MaskShape, decode_qoi_rgba, draw_bmp_masked_scaled, draw_ppm_masked_scaled, mix_wav_frame,
+    parse_bmp_header, parse_qoi_header, parse_wav_header, video_source_frame,
+};
+use remotion_render::{
+    BlendMode, Canvas, CaptionCue, PathCmd, Rgba, active_caption_index, blend_channel_mode,
+    blend_u8, box_blur_rect, box_blur_rect_scratch, caption_word_index, draw_text_wrapped, mix_clamp_i16, parse_ppm,
+    tint_rect,
+};
+use scenes::{AUDIO_SAMPLE_RATE, DURATION, FPS, FRAME_BYTES, HEIGHT, WIDTH};
+use std::arena::{AllocBuf, PageArena, byte_slice, byte_view};
+use std::sys;
+
+#[derive(Drop)]
+struct CliOpts {
+    self_test_only: bool,
+    help: bool,
+    asset_root: [u8; 4096],
+    asset_root_len: usize,
+    input_path: [u8; 4096],
+    input_path_len: usize,
+    max_pixels: u64,
+}
+
+impl CliOpts {
+    fn defaults() -> CliOpts {
+        CliOpts {
+            self_test_only: false,
+            help: false,
+            asset_root: [0u8; 4096],
+            asset_root_len: 0,
+            input_path: [0u8; 4096],
+            input_path_len: 0,
+            max_pixels: DEFAULT_MAX_PIXELS,
+        }
+    }
+
+    fn asset_root_slice(&self) -> &[u8] {
+        self.asset_root.split_at(self.asset_root_len).0
+    }
+
+    fn input_path_slice(&self) -> &[u8] {
+        self.input_path.split_at(self.input_path_len).0
+    }
+}
+
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn prefix_eq(a: &[u8], p: &[u8]) -> bool {
+    if a.len() < p.len() {
+        return false;
+    }
+    bytes_eq(a.split_at(p.len()).0, p)
+}
+
+fn copy_slice(dst: &mut [u8], src: &[u8]) -> usize {
+    let n = if src.len() < dst.len() { src.len() } else { dst.len() };
+    let mut i: usize = 0;
+    while i < n {
+        dst[i] = src[i];
+        i += 1;
+    }
+    n
+}
+
+fn parse_u64_dec(b: &[u8]) -> Option<u64> {
+    if b.len() == 0 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] < b'0' || b[i] > b'9' {
+            return None;
+        }
+        let d = (b[i] - b'0') as u64;
+        if v > 1844674407370955161 {
+            return None;
+        }
+        v = v * 10 + d;
+        i += 1;
+    }
+    Some(v)
+}
+
+fn set_arg_value(dst: &mut [u8], val: &[u8]) -> bool {
+    if val.len() == 0 || val.len() > dst.len() {
+        return false;
+    }
+    copy_slice(dst, val);
+    true
+}
+
+fn handle_flag_value(opts: &mut CliOpts, flag: &[u8], val: &[u8]) -> u8 {
+    if bytes_eq(flag, b"--asset-root") {
+        if set_arg_value(&mut opts.asset_root, val) {
+            opts.asset_root_len = val.len();
+            return 0;
+        }
+        return 2;
+    }
+    if bytes_eq(flag, b"--max-pixels") {
+        match parse_u64_dec(val) {
+            Some(v) if v > 0 => {
+                opts.max_pixels = v;
+                return 0;
+            }
+            _ => return 2,
+        }
+    }
+    2
+}
+
+fn parse_simple_flag(opts: &mut CliOpts, arg: &[u8]) -> u8 {
+    if bytes_eq(arg, b"--self-test") {
+        opts.self_test_only = true;
+        return 0;
+    }
+    if bytes_eq(arg, b"--help") || bytes_eq(arg, b"-h") {
+        opts.help = true;
+        return 0;
+    }
+    if bytes_eq(arg, b"--json-errors") || bytes_eq(arg, b"--no-self-test") || bytes_eq(arg, b"--skip-self-test") {
+        return 0;
+    }
+    if prefix_eq(arg, b"--asset-root=") {
+        return handle_flag_value(opts, b"--asset-root", arg.split_at(13).1);
+    }
+    if prefix_eq(arg, b"--max-pixels=") {
+        return handle_flag_value(opts, b"--max-pixels", arg.split_at(13).1);
+    }
+    255
+}
+
+fn parse_cli(argc: usize) -> Result<CliOpts, u8> {
+    let mut opts = CliOpts::defaults();
+    let mut i: usize = 1;
+    while i < argc {
+        let mut cb = [0u8; 4096];
+        let n = std::env::argv_copy(i, &mut cb);
+        let arg: &[u8] = cb.split_at(n).0;
+        if bytes_eq(arg, b"--asset-root") || bytes_eq(arg, b"--max-pixels") {
+            if i + 1 >= argc {
+                return Err(2);
+            }
+            let mut vb = [0u8; 4096];
+            let nn = std::env::argv_copy(i + 1, &mut vb);
+            let rc = handle_flag_value(&mut opts, arg, vb.split_at(nn).0);
+            if rc != 0 {
+                return Err(rc);
+            }
+            i += 2;
+            continue;
+        }
+        let rc = parse_simple_flag(&mut opts, arg);
+        if rc == 0 {
+            i += 1;
+            continue;
+        }
+        if rc != 255 || (arg.len() > 0 && arg[0] == b'-') {
+            return Err(2);
+        }
+        if !set_arg_value(&mut opts.input_path, arg) {
+            return Err(2);
+        }
+        opts.input_path_len = arg.len();
+        i += 1;
+    }
+    Ok(opts)
+}
+
+fn print_usage() {
+    let _ = std::io::write(
+        1,
+        b"remotion-rattle: native Rattle video engine\nUsage: remotion-rattle [--asset-root DIR] [--max-pixels N] [--self-test] [scene.rscene] < input\n",
+    );
+}
+
+fn copy_bytes_into(dst: &mut [u8], src: &[u8]) {
+    let mut i: usize = 0;
+    while i < src.len() && i < dst.len() {
+        dst[i] = src[i];
+        i += 1;
+    }
+}
+
+fn grow_stdin_buf(arena: &mut PageArena, old: AllocBuf, total: usize, cap: usize) -> Option<AllocBuf> {
+    if cap > 17179869184 {
+        return None;
+    }
+    let nb = arena.alloc_bytes(cap * 2);
+    if nb.ptr_addr == 0 {
+        return None;
+    }
+    let old_s = unsafe { byte_view(old) };
+    let new_s = unsafe { byte_slice(nb) };
+    copy_bytes_into(new_s, old_s.split_at(total).0);
+    Some(nb)
+}
+
+fn read_stdin_arena(arena: &mut PageArena) -> Option<AllocBuf> {
+    let mut cap: usize = 1048576;
+    let mut buf = arena.alloc_bytes(cap);
+    if buf.ptr_addr == 0 {
+        return None;
+    }
+    let mut total: usize = 0;
+    loop {
+        if total == cap {
+            buf = match grow_stdin_buf(arena, buf, total, cap) {
+                Some(nb) => nb,
+                None => return None,
+            };
+            cap = cap * 2;
+        }
+        let dst_full = unsafe { byte_slice(buf) };
+        let tail = dst_full.split_at_mut(total).1;
+        match std::io::read(0, tail) {
+            Ok(0) => return Some(AllocBuf { ptr_addr: buf.ptr_addr, len: total }),
+            Ok(n) => {
+                if n > cap - total {
+                    return None;
+                }
+                total += n;
+            }
+            Err(e) => {
+                if e.code != 4 {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn read_file_arena(path: &[u8], arena: &mut PageArena) -> Option<AllocBuf> {
+    if path.len() == 0 || path.len() > 4088 {
+        return None;
+    }
+    let mut zb = [0u8; 4096];
+    copy_slice(&mut zb, path);
+    zb[path.len()] = 0;
+    let z: &[u8] = zb.split_at(path.len() + 1).0;
+    let fd = match sys::openat_nul(sys::AT_FDCWD, z, sys::O_RDONLY) {
+        Ok(f) => f,
+        Err(_) => return None,
+    };
+    let mut st = [0u8; 144];
+    let mut out_len: usize = 1048576;
+    match sys::fstat_fd(fd, &mut st) {
+        Ok(_) => {
+            let sz = sys::read_u64_le(&st, 48);
+            if sz > 0 && sz <= 17179869184 {
+                out_len = sz as usize;
+            }
+        }
+        Err(_) => {}
+    }
+    let b = arena.alloc_bytes(out_len);
+    if b.ptr_addr == 0 {
+        sys::close_fd(fd);
+        return None;
+    }
+    let dst = unsafe { byte_slice(b) };
+    let res = std::fs::read_fd_pread(fd, dst);
+    sys::close_fd(fd);
+    match res {
+        Ok(n) => Some(AllocBuf { ptr_addr: b.ptr_addr, len: n }),
+        Err(_) => None,
+    }
+}
+
+fn is_some_u32(opt: Option<u32>, expected: u32) -> bool {
+    match opt {
+        Some(v) => v == expected,
+        None => false,
+    }
+}
+
+fn is_none_u32(opt: Option<u32>) -> bool {
+    match opt {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn is_some_usize(opt: Option<usize>, expected: usize) -> bool {
+    match opt {
+        Some(v) => v == expected,
+        None => false,
+    }
+}
+
+fn test_core() -> bool {
+    let cfg = VideoConfig::new(WIDTH, HEIGHT, FPS, DURATION);
+    let comp = Composition::new(0x52454D4F, cfg);
+    let seq = Sequence::new(10, 20);
+    let lp = Loop::new(12, 2);
+    let lp_zero = Loop::new(0, 0);
+    if !comp.config.is_valid()
+        || comp.config.pixel_count() != (WIDTH as usize) * (HEIGHT as usize)
+        || !is_none_u32(seq.local_frame(9))
+        || !is_some_u32(seq.local_frame(10), 0)
+        || seq.end_frame() != 30
+        || !is_none_u32(lp.loop_frame(24))
+        || !is_none_u32(lp_zero.loop_frame(0))
+    {
+        return false;
+    }
+    let frz = Freeze::new(7);
+    let durs = [10u32, 20u32];
+    let offs = [0i32, -2i32];
+    let r = random_range(42, 10, 20);
+    frz.frozen_frame(99) == 7
+        && series_start(&durs, &offs, 1) == 8
+        && series_total_duration(&durs, &offs) == 28
+        && random_u32(42) == random_u32(42)
+        && r >= 10
+        && r <= 20
+}
+
+fn test_layout() -> bool {
+    let parent = Rect::new(10, 20, 300, 120);
+    let inner = parent.inset(10, 10);
+    let row0 = flex_row_item(parent, 3, 15, 0);
+    let row2 = flex_row_item(parent, 3, 15, 2);
+    let col1 = flex_col_item(parent, 2, 10, 1);
+    let ctr = center_in(parent, 100, 40);
+    inner.w == 280
+        && inner.h == 100
+        && row0.x == 10
+        && row0.w == 90
+        && row2.right() == 310
+        && col1.y == 85
+        && col1.h == 55
+        && ctr.x == 110
+        && ctr.y == 60
+}
+
+fn test_animate() -> bool {
+    if interpolate_clamped(0, 0, 100, 0, SCALE) != 0
+        || interpolate_clamped(50, 0, 100, 0, SCALE) != SCALE / 2
+        || interpolate_clamped(200, 0, 100, 0, SCALE) != SCALE
+        || ease(Easing::QuadOut, 0) != 0
+        || ease(Easing::QuadOut, SCALE) != SCALE
+        || ease(Easing::Smoothstep, SCALE) != SCALE
+    {
+        return false;
+    }
+    let s0 = spring(0, FPS, SpringConfig::smooth());
+    let s_end = spring(120, FPS, SpringConfig::smooth());
+    let xf = Transform2D::rotate_around(100, 100, TURN_Q16 / 4);
+    let p = xf.apply_i32(110, 100);
+    s0 == 0
+        && s_end >= SCALE - 512
+        && s_end <= SCALE + 512
+        && sin_q16(0) == 0
+        && sin_q16(TURN_Q16 / 4) == SCALE
+        && cos_q16(0) == SCALE
+        && p.0 == 100
+        && p.1 == 110
+}
+
+fn test_render() -> bool {
+    blend_u8(100, 200, 0) == 100
+        && blend_u8(100, 200, 255) == 200
+        && blend_channel_mode(255, 128, BlendMode::Multiply) == 128
+        && blend_channel_mode(0, 128, BlendMode::Screen) == 128
+        && blend_channel_mode(200, 200, BlendMode::Add) == 255
+        && mix_clamp_i16(30000, 30000) == 32767
+        && mix_clamp_i16(-30000, -30000) == -32768
+}
+
+fn test_media_and_captions() -> bool {
+    let ppm = [
+        b'P', b'6', b'\n', b'2', b' ', b'1', b'\n', b'2', b'5', b'5', b'\n',
+        255, 0, 0, 0, 255, 0,
+    ];
+    let ppm_ok = match parse_ppm(&ppm) {
+        Some(info) => info.width == 2 && info.height == 1 && info.data_offset == 11,
+        None => false,
+    };
+    let cues = [
+        CaptionCue { start_frame: 0, end_frame: 30, text: b"ONE TWO THREE" },
+        CaptionCue { start_frame: 30, end_frame: 60, text: b"FOUR FIVE" },
+    ];
+    let cap_ok = is_some_usize(active_caption_index(&cues, 15), 0)
+        && is_some_usize(active_caption_index(&cues, 45), 1)
+        && caption_word_index(&cues[0], 0) == 0;
+    let mut pix = [0u8; 768];
+    let mut c = Canvas::new(16, 16, &mut pix);
+    tint_rect(&mut c, 0, 0, 16, 16, Rgba::rgb(40, 80, 120));
+    box_blur_rect(&mut c, 2, 2, 12, 12, 2);
+    let mut scr = [0u8; 256];
+    let scr_ok = box_blur_rect_scratch(&mut c, 1, 1, 8, 8, 2, &mut scr);
+    let h = draw_text_wrapped(&mut c, b"HI", 0, 0, 16, 1, 2, Rgba::rgb(255, 255, 255));
+    let px = c.get_pixel(8, 8);
+    ppm_ok && cap_ok && scr_ok && h >= 7 && px.r == 40 && px.b == 120
+}
+
+fn test_media_img() -> bool {
+    let qoi = [
+        b'q', b'o', b'i', b'f', 0, 0, 0, 1, 0, 0, 0, 1, 4, 0,
+        0xFF, 10, 20, 30, 255, 0, 0, 0, 0, 0, 0, 0, 1,
+    ];
+    let mut rgba = [0u8; 4];
+    let qoi_dec = match decode_qoi_rgba(&qoi, &mut rgba) {
+        Some(h) => h.width == 1 && rgba[0] == 10 && rgba[3] == 255,
+        None => false,
+    };
+    let bmp = [
+        b'B', b'M', 58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
+        40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0,
+        0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 30, 20, 10, 0,
+    ];
+    let bmp_hdr = match parse_bmp_header(&bmp) {
+        Some(h) => h.width == 1 && h.height == 1 && h.bpp == 24 && h.data_offset == 54,
+        None => false,
+    };
+    let ppm = [b'P', b'6', b'\n', b'1', b' ', b'1', b'\n', b'2', b'5', b'5', b'\n', 90, 140, 210];
+    let mut pix = [0u8; 192];
+    let mut c = Canvas::new(8, 8, &mut pix);
+    let bmp_ok = draw_bmp_masked_scaled(&mut c, &bmp, 0, 0, 4, 4, 255, MaskShape::None, BlendMode::Normal);
+    let ppm_ok = draw_ppm_masked_scaled(&mut c, &ppm, 0, 0, 8, 8, 255, MaskShape::Circle, BlendMode::Normal);
+    qoi_dec && bmp_hdr && bmp_ok && ppm_ok
+}
+
+fn test_media_av() -> bool {
+    let wav = [
+        b'R', b'I', b'F', b'F', 40, 0, 0, 0, b'W', b'A', b'V', b'E',
+        b'f', b'm', b't', b' ', 16, 0, 0, 0, 1, 0, 1, 0,
+        0x44, 0xAC, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0,
+        b'd', b'a', b't', b'a', 4, 0, 0, 0, 0, 16, 0, 16,
+    ];
+    let wav_hdr = match parse_wav_header(&wav) {
+        Some(h) => h.sample_rate == 44100 && h.channels == 1 && h.total_sample_frames == 2,
+        None => false,
+    };
+    let mut stereo = [0i16; 4];
+    let wav_mix = mix_wav_frame(&wav, 0, 10, 0, 100, 50, 0, 30, 44100, &mut stereo);
+    let v_ok = is_some_u32(video_source_frame(5, 2, SCALE, 10, false), 7)
+        && is_none_u32(video_source_frame(0, 0, SCALE, 0, true));
+    wav_hdr && wav_mix && v_ok
+}
+
+fn test_3d() -> bool {
+    let v = vec3(SCALE, 0, 0);
+    let r = rotate_xyz(v, 0, 0, 0);
+    let rot_ok = r.x == SCALE && r.y == 0 && r.z == 0;
+    let p_ok = match project_point(vec3(0, 0, 0), 320, 180, 200, 3 * SCALE) {
+        Some((x, y)) => x == 320 && y == 180,
+        None => false,
+    };
+    let mut pix = [0u8; 768];
+    let mut c = Canvas::new(16, 16, &mut pix);
+    draw_grid_floor_3d(&mut c, 8, 8, SCALE / 2, Rgba::rgba(56, 189, 248, 180));
+    draw_mesh_3d(&mut c, MeshKind::Cube, 8, 8, 6, 4096, 8192, 0, Rgba::rgb(124, 58, 237), Rgba::rgba(255, 255, 255, 180));
+    rot_ok && p_ok
+}
+
+fn test_fx() -> bool {
+    let n2 = noise_2d_q16(SCALE, SCALE, 7);
+    let n3 = noise_3d_q16(SCALE, SCALE, SCALE, 7);
+    let fb = fbm_2d_q16(SCALE, SCALE, 7, 3);
+    let noise_ok = n2 >= 0 && n2 <= SCALE && n3 >= 0 && n3 <= SCALE && fb >= 0 && fb <= SCALE;
+    let g = grade_pixel(100, 150, 200, LutPreset::None);
+    let lut_ok = g.0 == 100 && g.1 == 150 && g.2 == 200;
+    let vw = measure_vtext_width(5, 20);
+    let vsz = fit_vtext_size(10, 100, 40);
+    let mut pix = [0u8; 768];
+    let mut c = Canvas::new(16, 16, &mut pix);
+    draw_noise_field(&mut c, 1, 0, 4, Rgba::rgb(10, 20, 40), Rgba::rgb(60, 100, 180), 160);
+    draw_light_leak(&mut c, 2, SCALE / 2, Rgba::rgb(255, 160, 60), Rgba::rgb(60, 180, 255), 140);
+    draw_vtext_shadow(&mut c, b"HI", 8, 2, 10, Rgba::rgb(255, 255, 255), Rgba::rgba(0, 0, 0, 180));
+    let cmds = [PathCmd::MoveTo(2, 2), PathCmd::LineTo(12, 2), PathCmd::LineTo(12, 12), PathCmd::Close];
+    draw_path_fill(&mut c, &cmds, Rgba::rgb(80, 200, 120));
+    apply_lut_and_vignette(&mut c, LutPreset::LinearDark, 25);
+    let mut acc = [0u32; 6];
+    let f1 = [100u8, 200, 50, 20, 40, 60];
+    let f2 = [200u8, 100, 150, 40, 80, 120];
+    let mut out = [0u8; 6];
+    mblur_clear(&mut acc);
+    mblur_accumulate(&mut acc, &f1);
+    mblur_accumulate(&mut acc, &f2);
+    mblur_resolve(&acc, 2, &mut out);
+    noise_ok && lut_ok && vw > 0 && vsz > 0 && out[0] == 150
+}
+
+fn test_dsl() -> bool {
+    let script = b"RENDER raw 10 20\nRSCENE\nCONFIG 320 180 24 60\nBG 0 60 10 20 30 40 50 60\nNOISE 0 60 7 4 10 15 30 50 70 120 120\nMESH3D 0 60 1 160 90 50 2 3 124 58 237 56 189 248\nIMG_MASK 0 60 10 10 10 10 64 64 255 1 0 \"a.ppm\"\nVTEXT 0 30 160 40 40 24 255 255 255 0 \"HELLO V4\"\nLEAK 0 60 3 255 160 80 60 180 255 120\nLUT 0 60 1 25\nCAPTION 0 60 \"LIVE WORD CAPTION\"\nAUDIO 0 30 220 440 3000 0 50\nAUDIO_FILE 0 30 0 100 50 \"a.wav\"\n";
+    let p = parse_props(script);
+    let is_dsl_mode = match p.mode {
+        RenderMode::SceneDsl => true,
+        _ => false,
+    };
+    let mut arena = PageArena::new();
+    let ok = match parse_dsl(script, &mut arena, DEFAULT_MAX_PIXELS) {
+        Some(s) => test_scene_fields(&s),
+        None => false,
+    };
+    arena.free();
+    is_dsl_mode && ok
+}
+
+fn test_scene_fields(s: &dsl::DslScene<'_>) -> bool {
+    let mode_ok = match s.output_mode {
+        DslOutputMode::Raw => true,
+        _ => false,
+    };
+    mode_ok
+        && s.error_count == 0
+        && s.has_range
+        && s.render_start == 10
+        && s.render_end == 20
+        && s.width == 320
+        && s.height == 180
+        && s.fps == 24
+        && s.duration == 60
+        && s.layer_count == 7
+        && s.caption_count == 1
+        && s.audio_count == 1
+        && s.audio_file_count == 1
+}
+
+fn self_test() -> bool {
+    test_core()
+        && test_layout()
+        && test_animate()
+        && test_render()
+        && test_media_and_captions()
+        && test_media_img()
+        && test_media_av()
+        && test_3d()
+        && test_fx()
+        && test_dsl()
+}
+
+fn run_audio(props: &RenderProps) -> u8 {
+    let mut arena = PageArena::new();
+    let fps = if props.fps > 0 { props.fps } else { 30 };
+    let spf = AUDIO_SAMPLE_RATE / fps;
+    let pcm_items = (spf as usize) * 2 + 64;
+    let pcm_ptr = arena.alloc_typed::<i16>(pcm_items);
+    if pcm_ptr.is_null() {
+        arena.free();
+        return 1;
+    }
+    let total_frames = (props.duration as u64) * (spf as u64);
+    if !io::write_wav_header_u64(AUDIO_SAMPLE_RATE, 2, total_frames) {
+        arena.free();
+        return 1;
+    }
+    let mut frame: u32 = 0;
+    while frame < props.duration {
+        let pcm = unsafe { std::arena::view_mut(pcm_ptr, pcm_items) };
+        let count = scenes::render_soundtrack_frame(frame, pcm);
+        let clamped = if count <= pcm_items { count } else { pcm_items };
+        if !io::write_pcm_i16(pcm.split_at(clamped).0) {
+            arena.free();
+            return 1;
+        }
+        frame += 1;
+    }
+    arena.free();
+    0
+}
+
+fn run_video(props: &RenderProps, raw_mode: bool, max_pixels: u64) -> u8 {
+    let w64 = props.width as u64;
+    let h64 = props.height as u64;
+    if props.width == 0 || props.height == 0 || w64 * h64 > max_pixels || w64 * h64 > 2305843009213693951 {
+        io::write_json_diag(b"ERR_MAX_PIXELS", 0, 0, 0, b"props dimensions exceed pixel budget");
+        return 3;
+    }
+    let fb = (w64 * h64 * 3) as usize;
+    let mut arena = PageArena::new();
+    let a = arena.alloc_bytes(fb);
+    let b = arena.alloc_bytes(fb);
+    let o = arena.alloc_bytes(fb);
+    if a.ptr_addr == 0 || b.ptr_addr == 0 || o.ptr_addr == 0 {
+        arena.free();
+        return 6;
+    }
+    let dur = props.duration;
+    let start = if props.frame_start > dur { dur } else { props.frame_start };
+    let end_raw = if props.frame_end > dur { dur } else { props.frame_end };
+    let end = if end_raw < start { start } else { end_raw };
+    let mut frame = start;
+    while frame < end {
+        let ba = unsafe { byte_slice(a) }.split_at_mut(fb).0;
+        let bb = unsafe { byte_slice(b) }.split_at_mut(fb).0;
+        let bo = unsafe { byte_slice(o) }.split_at_mut(fb).0;
+        scenes::render_frame(frame, props, ba, bb, bo);
+        let ok = if raw_mode {
+            io::write_all(io::STDOUT_FD, bo)
+        } else {
+            io::write_ppm_frame(props.width, props.height, bo)
+        };
+        if !ok {
+            arena.free();
+            return 1;
+        }
+        frame += 1;
+    }
+    arena.free();
+    0
+}
+
+fn run_from_input(opts: &CliOpts, input: &[u8]) -> u8 {
+    let render_props = if opts.input_path_len > 0 {
+        let mut p = RenderProps::defaults();
+        p.mode = RenderMode::SceneDsl;
+        p
+    } else {
+        parse_props(input)
+    };
+    match render_props.mode {
+        RenderMode::Audio => run_audio(&render_props),
+        RenderMode::RawFrames => run_video(&render_props, true, opts.max_pixels),
+        RenderMode::Video => run_video(&render_props, false, opts.max_pixels),
+        RenderMode::SceneDsl => run_dsl(input, opts.asset_root_slice(), opts.max_pixels),
+    }
+}
+
+fn main() -> u8 {
+    let argc = std::env::argc();
+    let opts = match parse_cli(argc) {
+        Ok(o) => o,
+        Err(rc) => {
+            io::write_json_diag(b"ERR_UNKNOWN_FLAG", 0, 0, 0, b"unknown or malformed CLI flag");
+            return rc;
+        }
+    };
+    if opts.help {
+        print_usage();
+        return 0;
+    }
+    if opts.self_test_only {
+        return if self_test() { 0 } else { 2 };
+    }
+    let mut arena = PageArena::new();
+    let b = if opts.input_path_len > 0 {
+        read_file_arena(opts.input_path_slice(), &mut arena)
+    } else {
+        read_stdin_arena(&mut arena)
+    };
+    let buf = match b {
+        Some(v) => v,
+        None => {
+            io::write_json_diag(b"ERR_STDIN_READ", 0, 0, 0, b"input read or arena allocation failed");
+            arena.free();
+            return 1;
+        }
+    };
+    let input = unsafe { byte_view(buf) };
+    let rc = run_from_input(&opts, input);
+    arena.free();
+    rc
+}

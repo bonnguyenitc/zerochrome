@@ -1,0 +1,131 @@
+{
+  "schema": "remotion-rattle.lambda.iam.v1",
+  "description": "Least-privilege IAM templates for @remotion-rattle/lambda. Placeholders (${Region}, ${AccountId}, ${FunctionName}, ${RoleName}, ${SiteBucket}, ${RenderBucket}, ${ProgressTableArn}, ${LogGroupName}) are substituted by lambdaPolicy()/userPolicy()/trustPolicy() in src/iam.js. No statement uses a wildcard Action or an unscoped Resource \"*\".",
+  "policies": {
+    "RemotionLambdaFunctionPolicy": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "CloudWatchLogsWrite",
+          "Effect": "Allow",
+          "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+          "Resource": "arn:aws:logs:${Region}:${AccountId}:log-group:${LogGroupName}:*"
+        },
+        {
+          "Sid": "S3SiteRead",
+          "Effect": "Allow",
+          "Action": ["s3:GetObject"],
+          "Resource": "arn:aws:s3:::${SiteBucket}/sites/*"
+        },
+        {
+          "Sid": "S3RenderReadWrite",
+          "Effect": "Allow",
+          "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+          "Resource": "arn:aws:s3:::${RenderBucket}/renders/*"
+        },
+        {
+          "Sid": "S3BucketListScopedPrefix",
+          "Effect": "Allow",
+          "Action": ["s3:ListBucket"],
+          "Resource": ["arn:aws:s3:::${SiteBucket}", "arn:aws:s3:::${RenderBucket}"],
+          "Condition": {
+            "StringLike": {
+              "s3:prefix": ["sites/*", "renders/*"]
+            }
+          }
+        },
+        {
+          "Sid": "LambdaSelfInvokeFanout",
+          "Effect": "Allow",
+          "Action": ["lambda:InvokeFunction"],
+          "Resource": "arn:aws:lambda:${Region}:${AccountId}:function:${FunctionName}"
+        },
+        {
+          "Sid": "DynamoDbProgressAccess",
+          "Effect": "Allow",
+          "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"],
+          "Resource": "${ProgressTableArn}"
+        }
+      ]
+    },
+    "RemotionLambdaUserPolicy": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "LambdaManageRenderer",
+          "Effect": "Allow",
+          "Action": [
+            "lambda:CreateFunction",
+            "lambda:UpdateFunctionCode",
+            "lambda:UpdateFunctionConfiguration",
+            "lambda:GetFunction",
+            "lambda:GetFunctionConfiguration",
+            "lambda:InvokeFunction"
+          ],
+          "Resource": "arn:aws:lambda:${Region}:${AccountId}:function:${FunctionName}"
+        },
+        {
+          "Sid": "IamPassExecutionRole",
+          "Effect": "Allow",
+          "Action": ["iam:PassRole"],
+          "Resource": "arn:aws:iam::${AccountId}:role/${RoleName}"
+        },
+        {
+          "Sid": "S3SiteDeployRead",
+          "Effect": "Allow",
+          "Action": ["s3:GetObject"],
+          "Resource": "arn:aws:s3:::${SiteBucket}/sites/*"
+        },
+        {
+          "Sid": "S3SiteDeployWrite",
+          "Effect": "Allow",
+          "Action": ["s3:PutObject", "s3:DeleteObject"],
+          "Resource": "arn:aws:s3:::${SiteBucket}/sites/*"
+        },
+        {
+          "Sid": "S3RenderRead",
+          "Effect": "Allow",
+          "Action": ["s3:GetObject"],
+          "Resource": "arn:aws:s3:::${RenderBucket}/renders/*"
+        },
+        {
+          "Sid": "S3BucketListScopedPrefix",
+          "Effect": "Allow",
+          "Action": ["s3:ListBucket"],
+          "Resource": ["arn:aws:s3:::${SiteBucket}", "arn:aws:s3:::${RenderBucket}"],
+          "Condition": {
+            "StringLike": {
+              "s3:prefix": ["sites/*", "renders/*"]
+            }
+          }
+        },
+        {
+          "Sid": "CloudWatchLogsRead",
+          "Effect": "Allow",
+          "Action": ["logs:GetLogEvents", "logs:DescribeLogStreams"],
+          "Resource": "arn:aws:logs:${Region}:${AccountId}:log-group:${LogGroupName}:*"
+        }
+      ]
+    }
+  },
+  "trustPolicy": {
+    "RemotionLambdaTrustPolicy": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "LambdaAssumeRole",
+          "Effect": "Allow",
+          "Principal": {
+            "Service": "lambda.amazonaws.com"
+          },
+          "Action": ["sts:AssumeRole"],
+          "Condition": {
+            "StringEquals": {
+              "aws:SourceAccount": "${AccountId}"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

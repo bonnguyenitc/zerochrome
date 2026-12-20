@@ -1,0 +1,331 @@
+//! Pure-Rattle text measurement / fitting utilities (Q16.16 fixed point):
+//! `measure_text`, multiline helpers, analytic + binary-search `fit_text`,
+//! greedy word-wrap `fit_text_on_n_lines`, and `fill_text_box`.
+//!
+//! Conventions (all Q16.16 unless noted):
+//! - `measure_text`: `glyph_advances[gid]` is the advance for glyph `gid` in
+//!   em-relative Q16.16 (`advance_units * 65536 / units_per_em`); each
+//!   character contributes `advance * font_size_q16 / 65536` plus
+//!   `letter_spacing_q16`.
+//! - `fit_text`: `advances_units[i]` is the advance of character `i` in font
+//!   units; width at `fs` is `sum(advances_units[i] * fs / units_per_em) +
+//!   letter_spacing_q16 * n` (letter spacing clamped non-negative to keep the
+//!   fit predicate monotone).
+//! - `word_widths[i]` for line wrapping / text box packing is the word width
+//!   in em-relative Q16.16 (`word_width_units * 65536 / units_per_em`); width
+//!   at `fs` is `word_widths[i] * fs / 65536` (adjacent words include the
+//!   inter-word space in their width).
+
+pub const Q16: i64 = 65536;
+pub const ADV_WIDTH_CAP: i64 = 1099511627776;
+
+#[derive(Copy, Clone)]
+pub struct FitLinesResult {
+    pub font_size_q16: i64,
+    pub lines: u32,
+}
+
+#[derive(Copy, Clone)]
+pub struct FillBoxResult {
+    pub count: u32,
+    pub lines_used: u32,
+    pub last_line_width_q16: i64,
+    pub overflowed: bool,
+}
+
+#[total]
+fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+#[total]
+fn nonneg(v: i64) -> i64 {
+    if v <= 0 {
+        0
+    } else if v > ADV_WIDTH_CAP {
+        ADV_WIDTH_CAP
+    } else {
+        v
+    }
+}
+
+#[total]
+fn nonneg_spacing(v: i64) -> i64 {
+    if v <= 0 {
+        0
+    } else if v > ADV_WIDTH_CAP {
+        ADV_WIDTH_CAP
+    } else {
+        v
+    }
+}
+
+/// Counts Unicode scalar values (non-continuation UTF-8 lead bytes).
+#[total]
+pub fn utf8_codepoint_count(text: &[u8]) -> u32 {
+    let mut n: u32 = 0;
+    let mut i: usize = 0;
+    while i < text.len() {
+        if (text[i] & 192) != 128 {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Counts lines in a UTF-8 string (`'\n'` separators); empty text has 0 lines.
+#[total]
+pub fn count_lines(text: &[u8]) -> u32 {
+    if text.len() == 0 {
+        return 0;
+    }
+    let mut n: u32 = 1;
+    let mut i: usize = 0;
+    while i < text.len() {
+        if text[i] == 10 {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Total block height for `line_count` lines at `font_size_q16` and
+/// `line_height_q16` multiplier (Q16.16; `65536` = 1.0).
+#[total]
+pub fn multiline_height(line_count: u32, font_size_q16: i64, line_height_q16: i64) -> i64 {
+    if line_count == 0 || font_size_q16 <= 0 {
+        return 0;
+    }
+    let mult = if line_height_q16 <= 0 { Q16 } else { line_height_q16 };
+    let line_h = (nonneg(font_size_q16) * mult) / Q16;
+    line_h * (line_count as i64)
+}
+
+/// Measures a single-line string at `font_size_q16` (Q16.16 width).
+#[total]
+pub fn measure_text(
+    text_utf8: &[u8], glyph_advances: &[i64], char_gids: &[u32],
+    letter_spacing_q16: i64, font_size_q16: i64,
+) -> i64 {
+    let n_chars = utf8_codepoint_count(text_utf8);
+    let limit = min_u32(n_chars, char_gids.len() as u32);
+    let fs = nonneg(font_size_q16);
+    let ls = letter_spacing_q16;
+    let mut total: i64 = 0;
+    let mut i: u32 = 0;
+    while i < limit {
+        let gid = char_gids[i as usize] as usize;
+        let adv_em: i64 = if gid < glyph_advances.len() {
+            nonneg(glyph_advances[gid])
+        } else {
+            0
+        };
+        let adv = (adv_em * fs) / Q16;
+        total += adv + ls;
+        i += 1;
+    }
+    if total < 0 { 0 } else { total }
+}
+
+/// Measure helper for `fit_text`: `n` characters with per-char advances in
+/// font units scaled by `font_size_q16 / units_per_em` + per-char spacing.
+#[total]
+fn measure_units(
+    advances_units: &[i64], n: u32, units_per_em: i64,
+    font_size_q16: i64, letter_spacing_q16: i64,
+) -> i64 {
+    if units_per_em <= 0 || font_size_q16 <= 0 {
+        return 0;
+    }
+    let fs = nonneg(font_size_q16);
+    let ls = nonneg_spacing(letter_spacing_q16);
+    let mut total: i64 = 0;
+    let mut i: u32 = 0;
+    while i < n && (i as usize) < advances_units.len() {
+        let a = nonneg(advances_units[i as usize]);
+        total += (a * fs) / units_per_em + ls;
+        i += 1;
+    }
+    total
+}
+
+/// Public wrapper around the `fit_text` width model (per-char font-unit
+/// advances scaled by `font_size_q16 / units_per_em` + spacing).
+#[total]
+pub fn measure_advance_units(
+    advances_units: &[i64], n: u32, units_per_em: i64,
+    font_size_q16: i64, letter_spacing_q16: i64,
+) -> i64 {
+    measure_units(advances_units, n, units_per_em, font_size_q16, letter_spacing_q16)
+}
+
+/// Returns the largest font size in `[0, max_font_size_q16]` whose measured
+/// width is `<= max_width_q16` (maximal to 1 Q16.16 ULP via monotone binary
+/// search over the exact integer measure predicate).
+#[total]
+pub fn fit_text(
+    text_utf8: &[u8], char_gids: &[u32], advances_units: &[i64],
+    units_per_em: i64, max_width_q16: i64, max_font_size_q16: i64,
+    letter_spacing_q16: i64,
+) -> i64 {
+    if units_per_em <= 0 || max_font_size_q16 <= 0 {
+        return 0;
+    }
+    let n = min_u32(
+        utf8_codepoint_count(text_utf8),
+        min_u32(char_gids.len() as u32, advances_units.len() as u32),
+    );
+    let w0 = measure_units(advances_units, n, units_per_em, max_font_size_q16, letter_spacing_q16);
+    if w0 == 0 || w0 <= max_width_q16 {
+        return max_font_size_q16;
+    }
+    if max_width_q16 <= 0 {
+        return 0;
+    }
+    let mut lo: i64 = 0;
+    let mut hi: i64 = max_font_size_q16;
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        let w = measure_units(advances_units, n, units_per_em, mid, letter_spacing_q16);
+        if w <= max_width_q16 {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+#[total]
+fn scaled_word(w: i64, font_size_q16: i64) -> i64 {
+    let ww = if w <= 0 { 0 } else if w > 1073741824 { 1073741824 } else { w };
+    let fs = nonneg(font_size_q16);
+    (ww * fs) / Q16
+}
+
+/// Greedy word wrap: returns `(lines, ok_widths)` where `ok_widths` is false
+/// when any single word is wider than `max_width_q16`.
+#[total]
+pub fn wrap_word_lines(
+    word_widths: &[i64], font_size_q16: i64, max_width_q16: i64,
+) -> (u32, bool) {
+    if word_widths.len() == 0 {
+        return (0, true);
+    }
+    if max_width_q16 < 0 {
+        return (0, false);
+    }
+    let mut lines: u32 = 0;
+    let mut line_w: i64 = 0;
+    let mut i: usize = 0;
+    while i < word_widths.len() {
+        let w = scaled_word(word_widths[i], font_size_q16);
+        if w > max_width_q16 {
+            return (lines + 1, false);
+        }
+        if lines == 0 {
+            lines = 1;
+            line_w = w;
+        } else if line_w + w <= max_width_q16 {
+            line_w += w;
+        } else {
+            lines += 1;
+            line_w = w;
+        }
+        i += 1;
+    }
+    (lines, true)
+}
+
+/// Binary-searches the largest font size whose greedy wrap into
+/// `max_width_q16` fits within `max_lines` lines.
+#[total]
+pub fn fit_text_on_n_lines(
+    word_widths: &[i64], max_lines: u32, max_width_q16: i64, max_font_size_q16: i64,
+) -> FitLinesResult {
+    if word_widths.len() == 0 {
+        let fs = if max_font_size_q16 > 0 { max_font_size_q16 } else { 0 };
+        return FitLinesResult { font_size_q16: fs, lines: 0 };
+    }
+    if max_lines == 0 || max_font_size_q16 <= 0 || max_width_q16 < 0 {
+        return FitLinesResult { font_size_q16: 0, lines: 0 };
+    }
+    let mut lo: i64 = 0;
+    let mut hi: i64 = max_font_size_q16;
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        let (lines, okw) = wrap_word_lines(word_widths, mid, max_width_q16);
+        if okw && lines <= max_lines {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let (lines_final, _) = wrap_word_lines(word_widths, lo, max_width_q16);
+    FitLinesResult { font_size_q16: lo, lines: lines_final }
+}
+
+/// Greedy packing scan returning `(count, lines_used, last_line_width)`.
+#[total]
+fn fill_box_scan(
+    word_widths: &[i64], box_width_q16: i64, fs: i64, cap: u32,
+) -> (u32, u32, i64) {
+    let mut count: u32 = 0;
+    let mut lines: u32 = 0;
+    let mut line_w: i64 = 0;
+    let mut i: usize = 0;
+    while i < word_widths.len() {
+        let w = scaled_word(word_widths[i], fs);
+        if w > box_width_q16 {
+            break;
+        }
+        if lines == 0 {
+            lines = 1;
+            line_w = w;
+        } else if line_w + w <= box_width_q16 {
+            line_w += w;
+        } else {
+            if lines >= cap {
+                break;
+            }
+            lines += 1;
+            line_w = w;
+        }
+        count += 1;
+        i += 1;
+    }
+    (count, lines, line_w)
+}
+
+/// Packs words into a box of `(box_width_q16, box_height_q16)` at
+/// `font_size_q16` with `line_height_q16` (Q16.16 multiplier) and `max_lines`,
+/// returning how many leading words fit and the lines used.
+#[total]
+pub fn fill_text_box(
+    word_widths: &[i64], box_width_q16: i64, box_height_q16: i64,
+    font_size_q16: i64, line_height_q16: i64, max_lines: u32,
+) -> FillBoxResult {
+    if word_widths.len() == 0 {
+        return FillBoxResult { count: 0, lines_used: 0, last_line_width_q16: 0, overflowed: false };
+    }
+    let fs = nonneg(font_size_q16);
+    let mult = if line_height_q16 <= 0 { Q16 } else { line_height_q16 };
+    let line_h = (fs * mult) / Q16;
+    if fs <= 0 || line_h <= 0 || box_width_q16 < 0 || box_height_q16 < 0 || max_lines == 0 {
+        return FillBoxResult { count: 0, lines_used: 0, last_line_width_q16: 0, overflowed: true };
+    }
+    let height_lines = (box_height_q16 / line_h) as u32;
+    let cap = min_u32(max_lines, height_lines);
+    if cap == 0 {
+        return FillBoxResult { count: 0, lines_used: 0, last_line_width_q16: 0, overflowed: true };
+    }
+    let (count, lines, line_w) = fill_box_scan(word_widths, box_width_q16, fs, cap);
+    FillBoxResult {
+        count,
+        lines_used: lines,
+        last_line_width_q16: line_w,
+        overflowed: count < (word_widths.len() as u32),
+    }
+}

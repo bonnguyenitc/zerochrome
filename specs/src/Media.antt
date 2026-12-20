@@ -1,0 +1,150 @@
+-- Formal specifications and machine-checked proofs for remotion_media.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.Nat use add-mul, div-mul-le_self, le-div_iff_mul-le, mod-lt, mul-le-mul_left, mul-le-mul_right, mul_comm
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none as None, some as Some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- 1. Video Source Frame Indexing (<Video> trim/rate/loop/clamp)
+-- ============================================================================
+
+-- Source frame index for a <Video> given non-negative raw frame offset,
+-- total_source_frames, and loop_video flag:
+-- returns None when total == 0, modulo when loop_video == true, and
+-- clamped to total - 1 when loop_video == false.
+abbrev pub video_frame_idx : ℕ → ℕ → Bool → Option ℕ
+video_frame_idx raw total loop_video =
+    cond (eqb total 0) None (Some (cond loop_video (raw % total) (min raw (total - 1))))
+
+pub video_frame_zero_none : (raw : ℕ) (loop_video : Bool) → video_frame_idx raw 0 loop_video ≡ None
+video_frame_zero_none raw loop_video = refl
+
+pub video_frame_loop_in_bounds :
+    (raw total idx : ℕ) → video_frame_idx raw total true ≡ Some idx → idx < total
+video_frame_loop_in_bounds raw zero idx h = grind
+video_frame_loop_in_bounds raw (suc t) idx h = grind (mod-lt raw {m = suc t} omega)
+
+pub video_frame_clamp_in_bounds :
+    (raw total idx : ℕ) → video_frame_idx raw total false ≡ Some idx → idx < total
+video_frame_clamp_in_bounds raw zero idx h = grind
+video_frame_clamp_in_bounds raw (suc t) idx h = grind
+
+pub video_frame_in_bounds :
+    (raw total : ℕ) (loop_video : Bool) (idx : ℕ) →
+    video_frame_idx raw total loop_video ≡ Some idx → idx < total
+video_frame_in_bounds raw total true idx h = video_frame_loop_in_bounds raw total idx h
+video_frame_in_bounds raw total false idx h = video_frame_clamp_in_bounds raw total idx h
+
+-- ============================================================================
+-- 2. QOI RGBA Pixel Buffer Addressing
+-- ============================================================================
+
+-- RGBA32 byte offset for pixel (x, y) in a w-wide decoded QOI buffer.
+abbrev pub qoi_rgba_offset : ℕ → ℕ → ℕ → ℕ
+qoi_rgba_offset w x y = (y * w + x) * 4
+
+pub qoi_rgba_offset_in_bounds :
+    (w h x y : ℕ) → x < w → y < h → qoi_rgba_offset w x y + 3 < w * h * 4
+qoi_rgba_offset_in_bounds w h x y hx hy =
+    let hy1 : y + 1 ≤ h = omega in
+    let step1 : (y + 1) * w ≤ h * w = mul-le-mul_right w hy1 in
+    let step2 : (y + 1) * w ≡ y * w + w = add-mul y 1 w ∙ omega in
+    let step3 : h * w ≡ w * h = mul_comm h w in
+    omega (step1, step2, step3)
+
+-- ============================================================================
+-- 3. Alpha Mask Composition
+-- ============================================================================
+
+-- Combined 8-bit alpha for masked compositing: (a * m) / 255.
+abbrev pub combine_alpha : ℕ → ℕ → ℕ
+combine_alpha a m = (a * m) / 255
+
+pub combine_alpha_in_bounds :
+    (a m : ℕ) → a ≤ 255 → m ≤ 255 → combine_alpha a m ≤ 255
+combine_alpha_in_bounds a m ha hm =
+    let p1 : a * m ≤ 255 * m = mul-le-mul_right m ha in
+    let p2 : 255 * m ≤ 255 * 255 = omega in
+    omega (p1, p2)
+
+pub combine_alpha_zero : (a : ℕ) → combine_alpha a 0 ≡ 0
+combine_alpha_zero a = omega
+
+pub combine_alpha_zero_left : (m : ℕ) → combine_alpha 0 m ≡ 0
+combine_alpha_zero_left m = omega
+
+pub combine_alpha_full : (a : ℕ) → combine_alpha a 255 ≡ a
+combine_alpha_full a = omega
+
+pub combine_alpha_full_left : (m : ℕ) → combine_alpha 255 m ≡ m
+combine_alpha_full_left m = omega
+
+pub combine_alpha_comm : (a m : ℕ) → combine_alpha a m ≡ combine_alpha m a
+combine_alpha_comm a m =
+    let p : a * m ≡ m * a = mul_comm a m in
+    omega p
+
+-- ============================================================================
+-- 4. WAV Frame-Aligned Sample Counts
+-- ============================================================================
+
+-- Samples per video frame for sample rate sr and frame rate fps (guarded for fps == 0).
+abbrev pub wav_frame_samples : ℕ → ℕ → ℕ
+wav_frame_samples sr fps = cond (eqb fps 0) 0 (sr / fps)
+
+pub wav_samples_zero_fps : (sr : ℕ) → wav_frame_samples sr 0 ≡ 0
+wav_samples_zero_fps sr = refl
+
+pub wav_samples_mono_sr :
+    (sr1 sr2 fps : ℕ) → sr1 ≤ sr2 → wav_frame_samples sr1 fps ≤ wav_frame_samples sr2 fps
+wav_samples_mono_sr sr1 sr2 zero h = omega
+wav_samples_mono_sr sr1 sr2 (suc f) h =
+    let p1 : (sr1 / suc f) * suc f ≤ sr1 = div-mul-le_self sr1 (suc f) in
+    let p2 : (sr1 / suc f) * suc f ≤ sr2 = omega (p1, h) in
+    let p3 : sr1 / suc f ≤ sr2 / suc f = (le-div_iff_mul-le {k = suc f} {x = sr1 / suc f} {y = sr2} omega).1 p2 in
+    grind p3
+
+pub wav_samples_antimono_fps :
+    (sr fps1 fps2 : ℕ) → 0 < fps1 → fps1 ≤ fps2 →
+    wav_frame_samples sr fps2 ≤ wav_frame_samples sr fps1
+wav_samples_antimono_fps sr zero fps2 hpos hle = omega
+wav_samples_antimono_fps sr (suc f1) zero hpos hle = omega
+wav_samples_antimono_fps sr (suc f1) (suc f2) hpos hle =
+    let p1 : (sr / suc f2) * suc f1 ≤ (sr / suc f2) * suc f2 = mul-le-mul_left (sr / suc f2) hle in
+    let p2 : (sr / suc f2) * suc f2 ≤ sr = div-mul-le_self sr (suc f2) in
+    let p3 : (sr / suc f2) * suc f1 ≤ sr = omega (p1, p2) in
+    let p4 : sr / suc f2 ≤ sr / suc f1 = (le-div_iff_mul-le {k = suc f1} {x = sr / suc f2} {y = sr} omega).1 p3 in
+    grind p4
+
+-- ============================================================================
+-- 5. Bilinear Channel Interpolation (Q8.8 Cinema Sprite Sampling)
+-- ============================================================================
+
+-- Q8.8 bilinear mix of 4 8-bit color/alpha samples with weights fx, fy in 0..=256.
+abbrev pub bilerp_u8 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+bilerp_u8 c00 c10 c01 c11 fx fy =
+    let ix = 256 - fx in
+    let iy = 256 - fy in
+    let top = c00 * ix + c10 * fx in
+    let bot = c01 * ix + c11 * fx in
+    (top * iy + bot * fy + 32768) / 65536
+
+pub bilerp_u8_in_bounds :
+    (c00 c10 c01 c11 fx fy : ℕ) →
+    c00 ≤ 255 → c10 ≤ 255 → c01 ≤ 255 → c11 ≤ 255 →
+    fx ≤ 256 → fy ≤ 256 →
+    bilerp_u8 c00 c10 c01 c11 fx fy ≤ 255
+bilerp_u8_in_bounds c00 c10 c01 c11 fx fy h00 h10 h01 h11 hfx hfy =
+    let p00 : c00 * (256 - fx) ≤ 255 * (256 - fx) = mul-le-mul_right (256 - fx) h00 in
+    let p10 : c10 * fx ≤ 255 * fx = mul-le-mul_right fx h10 in
+    let p01 : c01 * (256 - fx) ≤ 255 * (256 - fx) = mul-le-mul_right (256 - fx) h01 in
+    let p11 : c11 * fx ≤ 255 * fx = mul-le-mul_right fx h11 in
+    let htop : c00 * (256 - fx) + c10 * fx ≤ 65280 = omega (p00, p10, hfx) in
+    let hbot : c01 * (256 - fx) + c11 * fx ≤ 65280 = omega (p01, p11, hfx) in
+    let pt : (c00 * (256 - fx) + c10 * fx) * (256 - fy) ≤ 65280 * (256 - fy) = mul-le-mul_right (256 - fy) htop in
+    let pb : (c01 * (256 - fx) + c11 * fx) * fy ≤ 65280 * fy = mul-le-mul_right fy hbot in
+    omega (pt, pb, hfy)
+

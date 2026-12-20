@@ -1,0 +1,563 @@
+//! Q8.24 stereo bus mixing with volume/pan automation, soft-knee limiter,
+//! fractional linear / 16-phase Lanczos-4 resamplers, and WSOLA time stretch.
+//!
+//! Q8.24 gain convention: `1.0 = Q824_ONE = 16777216`, while audio sample values
+//! use i16-LSB * 256 (`32767 * 256` is i16 full scale on the bus). Equal-power
+//! pan gains are exact Q16.16 `sqrt((1-pan)/2)`, `sqrt((1+pan)/2)` via isqrt.
+
+use crate::fft4::{isqrt_u64, hann_periodic_q16};
+use crate::rates4::{sample_boundary, sample_to_frame_q16};
+use remotion_animate::fixed::clamp_i64;
+
+pub const Q824_ONE: i64 = 16777216;
+pub const Q824_FULL_SCALE: i64 = 32767 * 256;
+
+// 16 fractional phases x 8 taps, normalized Lanczos-4 (a=4) weights in Q15
+// (row sums = 32768). Phase p evaluates the kernel at fractional offset p/16.
+const SINC8_Q15: &[i32; 128] = &[
+    0, 0, 0, 32768, 0, 0, 0, 0,
+    -185, 608, -1700, 32541, 1979, -689, 222, -8,
+    -330, 1120, -3103, 31868, 4209, -1438, 475, -33,
+    -432, 1524, -4199, 30768, 6652, -2220, 749, -74,
+    -493, 1817, -4991, 29275, 9263, -3004, 1031, -130,
+    -516, 2000, -5488, 27425, 11990, -3755, 1309, -197,
+    -507, 2077, -5711, 25274, 14775, -4437, 1567, -270,
+    -470, 2059, -5685, 22871, 17560, -5011, 1789, -345,
+    -414, 1958, -5440, 20281, 20279, -5440, 1958, -414,
+    -345, 1789, -5011, 17559, 22872, -5685, 2059, -470,
+    -270, 1567, -4437, 14775, 25274, -5711, 2077, -507,
+    -197, 1309, -3755, 11988, 27427, -5488, 2000, -516,
+    -130, 1031, -3004, 9263, 29275, -4991, 1817, -493,
+    -74, 749, -2220, 6651, 30769, -4199, 1524, -432,
+    -33, 475, -1438, 4209, 31868, -3103, 1120, -330,
+    -8, 222, -689, 1979, 32541, -1700, 608, -185,
+];
+
+/// Clamp an i64 sample to i16 range.
+#[total]
+fn clamp_i16_val(v: i64) -> i16 {
+    if v > 32767 {
+        32767
+    } else if v < -32768 {
+        -32768
+    } else {
+        v as i16
+    }
+}
+
+/// Saturating Q8.24 -> i16 conversion (`Q8.24 / 256` clamped to [-32768, 32767]).
+#[total]
+pub fn q824_to_i16_sat(q: i64) -> i16 {
+    let v = q / 256;
+    let c = clamp_i64(v, -32768, 32767);
+    c as i16
+}
+
+/// Equal-power stereo pan gains in Q16.16 for `pan` in [-1, 1].
+/// `left = sqrt((1 - pan) / 2)`, `right = sqrt((1 + pan) / 2)`; L^2 + R^2 = 1.
+#[total]
+pub fn pan_gains_q16(pan_q16: i64) -> (i64, i64) {
+    let p = clamp_i64(pan_q16, -65536, 65536);
+    let lv = ((65536 - p) as u64) * 32768u64;
+    let rv = ((65536 + p) as u64) * 32768u64;
+    (isqrt_u64(lv) as i64, isqrt_u64(rv) as i64)
+}
+
+/// Linearly interpolate a Q16.16 volume curve at fractional frame position (Q16.16).
+/// Empty curve means unity gain (65536); outside the curve the endpoint value holds.
+#[total]
+pub fn volume_at_frame_q16(volume_curve: &[i64], frame_pos_q16: i64) -> i64 {
+    let n = volume_curve.len();
+    if n == 0 {
+        return 65536;
+    }
+    if frame_pos_q16 <= 0 {
+        return clamp_i64(volume_curve[0], 0, 262144);
+    }
+    let idx = (frame_pos_q16 >> 16) as usize;
+    if idx >= n - 1 {
+        return clamp_i64(volume_curve[n - 1], 0, 262144);
+    }
+    let frac = frame_pos_q16 & 65535;
+    let a = volume_curve[idx];
+    let b = volume_curve[idx + 1];
+    clamp_i64(a + ((b - a) * frac) / 65536, 0, 262144)
+}
+
+/// Read one linearly interpolated mono i16 sample at Q16.16 source position,
+/// returning `sample * 65536` (Q16.16 in i16 LSB units). Loops modulo length.
+#[total]
+fn interp_sample(pcm: &[i16], src_q16: i64, loop_audio: bool) -> i64 {
+    let n = pcm.len();
+    if n == 0 {
+        return 0;
+    }
+    let period = (n as i64) * 65536;
+    let mut s = src_q16;
+    if loop_audio {
+        if period != 0 {
+            s = s % period;
+        }
+        if s < 0 {
+            s += period;
+        }
+    } else if s < 0 || s >= period {
+        return 0;
+    }
+    let idx = (s >> 16) as usize;
+    if idx >= n {
+        return 0;
+    }
+    let frac = s & 65535;
+    let a = pcm[idx] as i64;
+    let next = if idx + 1 < n {
+        pcm[idx + 1] as i64
+    } else if loop_audio {
+        pcm[0] as i64
+    } else {
+        a
+    };
+    a * 65536 + (next - a) * frac
+}
+
+/// Output sample bounds for a clip: `[sample_boundary(start), end/limit)`.
+#[total]
+fn track_sample_bounds(
+    start_frame: i64,
+    total_frames: i64,
+    out_sr: u32,
+    fps_num: u32,
+    fps_den: u32,
+    bus_frames: u64,
+) -> (u64, u64) {
+    let s0 = sample_boundary(start_frame, out_sr, fps_num, fps_den);
+    let mut s1 = bus_frames;
+    if total_frames > 0 && start_frame + total_frames > start_frame {
+        let sb = sample_boundary(start_frame + total_frames, out_sr, fps_num, fps_den);
+        if sb < s1 {
+            s1 = sb;
+        }
+    }
+    (s0, s1)
+}
+
+/// Per-sample volume*pan gains (Q16.16) at output sample `s`.
+#[total]
+fn track_gains_q16(
+    volume_curve: &[i64],
+    default_volume_q16: i64,
+    s: u64,
+    out_sr: u32,
+    fps_num: u32,
+    fps_den: u32,
+    pl: i64,
+    pr: i64,
+) -> (i64, i64) {
+    let vol = if volume_curve.len() > 0 {
+        volume_at_frame_q16(volume_curve, sample_to_frame_q16(s, out_sr, fps_num, fps_den))
+    } else {
+        clamp_i64(default_volume_q16, 0, 262144)
+    };
+    ((vol * pl) / 65536, (vol * pr) / 65536)
+}
+
+/// Mix one 16-bit PCM track into an interleaved Q8.24 L,R bus (`out.len() >= 2*frames`).
+/// Output sample positions use drift-free rational boundaries from `rates4`.
+/// `volume_curve` is evaluated at fractional timeline frame Q16.16; if empty,
+/// `default_volume_q16` applies. Playback rate is Q16.16 source samples per output.
+#[total]
+pub fn mix_pcm_track(
+    pcm: &[i16], out: &mut [i64], start_frame: i64, trim_frames: i64,
+    total_frames: i64, playback_rate_q16: i64, loop_audio: bool,
+    volume_curve: &[i64], default_volume_q16: i64, pan_q16: i64,
+    out_sr: u32, fps_num: u32, fps_den: u32,
+) -> usize {
+    if pcm.len() == 0 || out.len() < 2 || playback_rate_q16 <= 0 {
+        return 0;
+    }
+    if out_sr == 0 || fps_num == 0 || fps_den == 0 {
+        return 0;
+    }
+    let bus_frames = (out.len() / 2) as u64;
+    let (s0, s1) = track_sample_bounds(start_frame, total_frames, out_sr, fps_num, fps_den, bus_frames);
+    if s0 >= bus_frames || s1 <= s0 {
+        return 0;
+    }
+    let (pl, pr) = pan_gains_q16(pan_q16);
+    let max_dt = 9223372036854775807 / playback_rate_q16;
+    let mut s = s0;
+    let mut mixed: usize = 0;
+    while s < s1 {
+        let out_i = (s as usize) * 2;
+        if out_i + 1 >= out.len() {
+            break;
+        }
+        let dt = (s - s0) as i64;
+        if dt > max_dt {
+            break;
+        }
+        let src_q16 = trim_frames * 65536 + dt * playback_rate_q16;
+        let s824 = interp_sample(pcm, src_q16, loop_audio) / 256;
+        let (gl, gr) = track_gains_q16(volume_curve, default_volume_q16, s, out_sr, fps_num, fps_den, pl, pr);
+        out[out_i] += (s824 * gl) / 65536;
+        out[out_i + 1] += (s824 * gr) / 65536;
+        mixed += 1;
+        s += 1;
+    }
+    mixed
+}
+
+/// Smooth rational soft clip anchored at `Q824_FULL_SCALE`: linear up to half
+/// full scale, then `knee + span * d / (d + span)` which stays strictly bounded.
+#[total]
+fn soft_clip_q824(x: i64) -> i64 {
+    let limit = Q824_FULL_SCALE;
+    let knee = limit / 2;
+    let span = limit - knee;
+    let mut ax = x;
+    if ax < 0 {
+        ax = -ax;
+    }
+    if ax <= knee {
+        return x;
+    }
+    let d = ax - knee;
+    let den = d + span;
+    if den <= 0 {
+        return if x < 0 { -knee } else { knee };
+    }
+    let y = knee + (span * d) / den;
+    if x < 0 {
+        -y
+    } else {
+        y
+    }
+}
+
+/// Smoothed envelope-follower gain in Q16.16 (unity when envelope <= threshold).
+#[total]
+fn limiter_gain_q16(env: i64, threshold: i64) -> i64 {
+    if env > threshold && env > 0 {
+        (threshold * 65536) / env
+    } else {
+        65536
+    }
+}
+
+/// Apply gain/makeup then soft-knee clip to one bus sample.
+#[total]
+fn limit_one_sample(s: i64, gain: i64, makeup: i64) -> i64 {
+    let g = (s * gain) / 65536;
+    let m = (g * makeup) / 65536;
+    soft_clip_q824(m)
+}
+
+/// Update stereo-linked peak envelope (attack 0.5, release 0.03125 Q16.16).
+#[total]
+fn update_env(env_in: i64, peak: i64) -> i64 {
+    let mut env = env_in;
+    if peak > env {
+        env += ((peak - env) * 32768) / 65536;
+    } else {
+        env += ((peak - env) * 2048) / 65536;
+    }
+    if env < 0 {
+        0
+    } else {
+        env
+    }
+}
+
+/// Stereo-linked peak limiter with makeup gain and smooth soft-knee clip.
+/// Guarantees every output sample stays within +/- `Q824_FULL_SCALE` (no wrap).
+#[total]
+pub fn apply_limiter_q824(bus: &mut [i64], threshold_q824: i64, makeup_q16: i64) {
+    let threshold = clamp_i64(threshold_q824, 1, Q824_FULL_SCALE);
+    let makeup = clamp_i64(makeup_q16, 0, 524288);
+    let cap = Q824_FULL_SCALE * 64;
+    let mut env: i64 = 0;
+    let mut i: usize = 0;
+    while i + 1 < bus.len() {
+        let l = clamp_i64(bus[i], -cap, cap);
+        let r = clamp_i64(bus[i + 1], -cap, cap);
+        let mut al = l;
+        if al < 0 {
+            al = -al;
+        }
+        let mut ar = r;
+        if ar < 0 {
+            ar = -ar;
+        }
+        let peak = if al > ar { al } else { ar };
+        env = update_env(env, peak);
+        let gain = limiter_gain_q16(env, threshold);
+        bus[i] = limit_one_sample(l, gain, makeup);
+        bus[i + 1] = limit_one_sample(r, gain, makeup);
+        i += 2;
+    }
+    if i < bus.len() {
+        let l = clamp_i64(bus[i], -cap, cap);
+        let mut al = l;
+        if al < 0 {
+            al = -al;
+        }
+        env = update_env(env, al);
+        let gain = limiter_gain_q16(env, threshold);
+        bus[i] = limit_one_sample(l, gain, makeup);
+    }
+}
+
+/// Linear fractional resampler for mono i16 audio. Maps `out_len` samples across
+/// `in_len` input samples (`step = in_len / out_len`), holding last on boundary.
+#[total]
+pub fn resample_linear_i16(input: &[i16], out: &mut [i16], in_len: usize, out_len: usize) -> usize {
+    if in_len == 0 || out_len == 0 || input.len() < in_len || out.len() < out_len {
+        return 0;
+    }
+    let mut o: usize = 0;
+    while o < out_len {
+        let pos = ((o as i64) * (in_len as i64) * 65536) / (out_len as i64);
+        let idx = (pos >> 16) as usize;
+        let frac = pos & 65535;
+        if idx >= in_len {
+            out[o] = 0;
+        } else {
+            let a = input[idx] as i64;
+            let b = if idx + 1 < in_len { input[idx + 1] as i64 } else { a };
+            out[o] = clamp_i16_val(a + ((b - a) * frac) / 65536);
+        }
+        o += 1;
+    }
+    out_len
+}
+
+/// Linear fractional resampler for interleaved stereo i16 frames.
+#[total]
+pub fn resample_linear_stereo_i16(
+    input: &[i16],
+    out: &mut [i16],
+    in_frames: usize,
+    out_frames: usize,
+) -> usize {
+    if in_frames == 0 || out_frames == 0 || input.len() < in_frames * 2 || out.len() < out_frames * 2 {
+        return 0;
+    }
+    let mut o: usize = 0;
+    while o < out_frames {
+        let pos = ((o as i64) * (in_frames as i64) * 65536) / (out_frames as i64);
+        let idx = (pos >> 16) as usize;
+        let frac = pos & 65535;
+        if idx >= in_frames {
+            out[o * 2] = 0;
+            out[o * 2 + 1] = 0;
+        } else {
+            let j = if idx + 1 < in_frames { idx + 1 } else { idx };
+            let l0 = input[idx * 2] as i64;
+            let l1 = input[j * 2] as i64;
+            let r0 = input[idx * 2 + 1] as i64;
+            let r1 = input[j * 2 + 1] as i64;
+            out[o * 2] = clamp_i16_val(l0 + ((l1 - l0) * frac) / 65536);
+            out[o * 2 + 1] = clamp_i16_val(r0 + ((r1 - r0) * frac) / 65536);
+        }
+        o += 1;
+    }
+    out_frames
+}
+
+/// 8-tap Lanczos-4 windowed-sinc fractional resampler (16 Q15 phases table).
+#[total]
+pub fn resample_sinc8_i16(input: &[i16], out: &mut [i16], in_len: usize, out_len: usize) -> usize {
+    if in_len == 0 || out_len == 0 || input.len() < in_len || out.len() < out_len {
+        return 0;
+    }
+    let mut o: usize = 0;
+    while o < out_len {
+        let pos = ((o as i64) * (in_len as i64) * 65536) / (out_len as i64);
+        let idx = pos >> 16;
+        let frac = pos & 65535;
+        let base = ((frac >> 12) as usize) * 8;
+        let mut acc: i64 = 0;
+        let mut k: usize = 0;
+        while k < 8 {
+            let sidx = idx - 3 + (k as i64);
+            if sidx >= 0 && sidx < (in_len as i64) && base + k < SINC8_Q15.len() {
+                acc += (input[sidx as usize] as i64) * (SINC8_Q15[base + k] as i64);
+            }
+            k += 1;
+        }
+        out[o] = clamp_i16_val(acc / 32768);
+        o += 1;
+    }
+    out_len
+}
+
+/// Normalized cross-correlation score (Q20-ish integer) between the previous
+/// segment's natural continuation (template) and a candidate segment head.
+#[total]
+fn wsola_score(input: &[i16], tstart: usize, cand: usize, h: usize, in_len: usize) -> i64 {
+    if h == 0 || tstart + h > in_len || cand + h > in_len {
+        return 0;
+    }
+    let mut dot: i64 = 0;
+    let mut ec: i64 = 0;
+    let mut k: usize = 0;
+    while k < h {
+        let a = input[tstart + k] as i64;
+        let b = input[cand + k] as i64;
+        dot += a * b;
+        ec += b * b;
+        k += 1;
+    }
+    if ec <= 0 {
+        return 0;
+    }
+    let denom = isqrt_u64(ec as u64) as i64;
+    if denom <= 0 {
+        return 0;
+    }
+    (dot * 65536) / denom
+}
+
+/// Search `[base-search, base+search]` (clamped to `[0, max_pos]`) for the
+/// candidate whose head best matches the template at `tstart`; ties pick nearest.
+#[total]
+fn wsola_choose_pos(
+    input: &[i16],
+    tstart: usize,
+    base: usize,
+    search: usize,
+    h: usize,
+    in_len: usize,
+    max_pos: usize,
+) -> usize {
+    let mut lo: usize = if base > search { base - search } else { 0 };
+    let mut hi: usize = base + search;
+    if hi > max_pos {
+        hi = max_pos;
+    }
+    if lo > hi {
+        lo = hi;
+    }
+    let mut best = if base <= max_pos { base } else { max_pos };
+    let mut best_score: i64 = -9223372036854775807;
+    let mut best_dist: usize = 18446744073709551615;
+    let mut cand = lo;
+    while cand <= hi {
+        let sc = wsola_score(input, tstart, cand, h, in_len);
+        let dist = if cand > base { cand - base } else { base - cand };
+        if sc > best_score || (sc == best_score && dist < best_dist) {
+            best_score = sc;
+            best = cand;
+            best_dist = dist;
+        }
+        if cand >= hi {
+            break;
+        }
+        cand += 1;
+    }
+    best
+}
+
+/// Overlap-add one Hann-windowed input segment (Q16.16 periodic Hann) into `out`.
+#[total]
+fn add_windowed_segment(input: &[i16], pos: usize, out: &mut [i16], o: usize, w: usize, out_len: usize) {
+    let mut k: usize = 0;
+    while k < w {
+        let oi = o + k;
+        if oi >= out_len {
+            break;
+        }
+        let si = pos + k;
+        if si < input.len() {
+            let win = hann_periodic_q16(w, k);
+            let add = ((input[si] as i64) * win) / 65536;
+            let sum = (out[oi] as i64) + add;
+            out[oi] = clamp_i16_val(sum);
+        }
+        k += 1;
+    }
+}
+
+/// Clamp WSOLA window to an even size in 16..=2048 fitting in `in_len` (0 if too small).
+#[total]
+fn wsola_window(window: usize, in_len: usize) -> usize {
+    let mut w = window;
+    if w > 2048 {
+        w = 2048;
+    }
+    if w > in_len {
+        w = in_len;
+    }
+    if (w & 1) != 0 {
+        w -= 1;
+    }
+    if w < 16 {
+        0
+    } else {
+        w
+    }
+}
+
+/// Nominal input position (samples) for synthesis step `step`.
+#[total]
+fn wsola_base_pos(step: usize, h: usize, stretch_q16: i64, max_pos: usize) -> usize {
+    if stretch_q16 <= 0 {
+        return 0;
+    }
+    let bi = ((step as i64) * (h as i64) * 65536) / stretch_q16;
+    if bi < 0 {
+        0
+    } else if bi > (max_pos as i64) {
+        max_pos
+    } else {
+        bi as usize
+    }
+}
+
+/// WSOLA time stretch (pure i16, caller-supplied buffers, no cap).
+/// `stretch_q16` is output/input duration ratio (e.g. 131072 = 2.0x longer).
+/// Window is clamped to an even size in 16..=2048; synthesis hop = window/2.
+/// Returns samples written (always <= `out.len()`); pitch is preserved via
+/// normalized cross-correlation alignment search within `+/-search` samples.
+#[total]
+pub fn wsola_stretch(
+    input_i16: &[i16], out: &mut [i16], stretch_q16: i64,
+    window: usize, search: usize,
+) -> usize {
+    let in_len = input_i16.len();
+    if in_len < 32 || out.len() == 0 || stretch_q16 <= 0 {
+        return 0;
+    }
+    let w = wsola_window(window, in_len);
+    if w == 0 {
+        return 0;
+    }
+    let h = w / 2;
+    let want = ((in_len as i64) * stretch_q16) / 65536;
+    let out_len = if want < (out.len() as i64) { want as usize } else { out.len() };
+    if out_len == 0 {
+        return 0;
+    }
+    let mut z: usize = 0;
+    while z < out_len {
+        out[z] = 0;
+        z += 1;
+    }
+    let max_pos = in_len - w;
+    let mut prev_pos: usize = 0;
+    let mut step: usize = 0;
+    let mut o: usize = 0;
+    while o < out_len {
+        let pos = if step == 0 {
+            0
+        } else {
+            let base = wsola_base_pos(step, h, stretch_q16, max_pos);
+            wsola_choose_pos(input_i16, prev_pos + h, base, search, h, in_len, max_pos)
+        };
+        add_windowed_segment(input_i16, pos, out, o, w, out_len);
+        prev_pos = pos;
+        step += 1;
+        o += h;
+    }
+    out_len
+}

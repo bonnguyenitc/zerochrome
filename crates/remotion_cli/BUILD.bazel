@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "remotion_cli",
+    deps = [
+        "@rattle//library/std",
+        "//crates/remotion_core",
+        "//crates/remotion_animate",
+        "//crates/remotion_render",
+        "//crates/remotion_media",
+        "//crates/remotion_3d",
+        "//crates/remotion_fx",
+    ],
+)

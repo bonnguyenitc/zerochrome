@@ -1,0 +1,706 @@
+//! JPEG marker parser, SOF/DQT/DHT/SOS handlers and top-level decode driver.
+
+use crate::bitreader::jb_next_marker;
+use crate::jmeta::{
+    G_ADOBE, G_AL, G_AH, G_BLOCKS, G_DONE, G_DRI, G_GUARD, G_H, G_HMAX, G_NS, G_NCOMP,
+    G_PENDING, G_PLANE, G_POS, G_PROG, G_SCAN0, G_SCANS, G_SE, G_SOFM, G_SS, G_VMAX,
+    G_W, H_COUNTS, H_STRIDE, H_SYMS, HUFF_LEN, META_MIN_LEN, M_AC, M_BH, M_BOFF, M_BW,
+    M_CH, M_CW, M_DC, M_GBX, M_GBY, M_H, M_ID, M_POFF, M_RSV15, M_STRIDE, M_TQ, M_V,
+    QT_LEN,
+};
+use crate::scan::{JScanNext, decode_scan_cur};
+use crate::zigzag::zigzag_at;
+
+/// Parsed JPEG header metadata used by the harness to size scratch buffers.
+#[derive(Copy, Clone)]
+pub struct JpegInfo {
+    pub width: u32,
+    pub height: u32,
+    pub components: u32,
+    pub progressive: bool,
+    pub adobe: u8,
+    pub hmax: u32,
+    pub vmax: u32,
+    pub h0: u32,
+    pub v0: u32,
+    pub h1: u32,
+    pub v1: u32,
+    pub h2: u32,
+    pub v2: u32,
+    pub h3: u32,
+    pub v3: u32,
+    pub valid: bool,
+}
+
+/// Result of decoding a JPEG to RGBA32.
+#[derive(Copy, Clone)]
+pub struct JpegDecodeResult {
+    pub width: u32,
+    pub height: u32,
+    pub components: u32,
+    pub ok: bool,
+    pub err: u32,
+}
+
+/// Per-component horizontal sampling lookup for component index `c` (0..3).
+#[total]
+pub fn jpeg_info_h(info: JpegInfo, c: usize) -> u32 {
+    if c == 0 {
+        info.h0
+    } else if c == 1 {
+        info.h1
+    } else if c == 2 {
+        info.h2
+    } else if c == 3 {
+        info.h3
+    } else {
+        1
+    }
+}
+
+/// Per-component vertical sampling lookup for component index `c` (0..3).
+#[total]
+pub fn jpeg_info_v(info: JpegInfo, c: usize) -> u32 {
+    if c == 0 {
+        info.v0
+    } else if c == 1 {
+        info.v1
+    } else if c == 2 {
+        info.v2
+    } else if c == 3 {
+        info.v3
+    } else {
+        1
+    }
+}
+
+#[total]
+fn jpeg_info_fail() -> JpegInfo {
+    JpegInfo {
+        width: 0, height: 0, components: 0, progressive: false, adobe: 255,
+        hmax: 0, vmax: 0, h0: 0, v0: 0, h1: 0, v1: 0, h2: 0, v2: 0, h3: 0, v3: 0,
+        valid: false,
+    }
+}
+
+#[total]
+fn jpg_result_fail(code: u32) -> JpegDecodeResult {
+    JpegDecodeResult { width: 0, height: 0, components: 0, ok: false, err: code }
+}
+
+#[total]
+fn read_u16be(src: &[u8], off: usize) -> u32 {
+    if off + 1 >= src.len() {
+        return 0;
+    }
+    ((src[off] as u32) << 8) | (src[off + 1] as u32)
+}
+
+#[total]
+fn bytes_eq(src: &[u8], off: usize, b: &[u8]) -> bool {
+    if off + b.len() > src.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < b.len() {
+        if src[off + i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Parse Adobe APP14 transform if segment payload is an Adobe marker; else -1.
+#[total]
+fn parse_app14_xform(src: &[u8], p: usize, end: usize) -> i32 {
+    if end > src.len() || p > end || end - p < 12 {
+        return -1;
+    }
+    if !bytes_eq(src, p, b"Adobe") {
+        return -1;
+    }
+    let t = src[p + 11] as i32;
+    if t >= 0 && t <= 2 {
+        t
+    } else {
+        -1
+    }
+}
+
+#[total]
+fn info_set_hv(info: &mut JpegInfo, c: usize, h: u32, v: u32) {
+    if c == 0 {
+        info.h0 = h;
+        info.v0 = v;
+    } else if c == 1 {
+        info.h1 = h;
+        info.v1 = v;
+    } else if c == 2 {
+        info.h2 = h;
+        info.v2 = v;
+    } else if c == 3 {
+        info.h3 = h;
+        info.v3 = v;
+    }
+}
+
+#[total]
+fn parse_sof_info(src: &[u8], m: u8, p: usize, end: usize, info: &mut JpegInfo) -> bool {
+    if end > src.len() || p + 6 > end {
+        return false;
+    }
+    let prec = src[p];
+    let h = read_u16be(src, p + 1);
+    let w = read_u16be(src, p + 3);
+    let nf = src[p + 5] as usize;
+    if prec != 8 || w == 0 || h == 0 || w > 65535 || h > 65535 || nf < 1 || nf > 4 {
+        return false;
+    }
+    if p + 6 + 3 * nf > end {
+        return false;
+    }
+    let mut hmax: u32 = 1;
+    let mut vmax: u32 = 1;
+    let mut i: usize = 0;
+    while i < nf {
+        let q = p + 6 + i * 3;
+        let hv = src[q + 1];
+        let th = (hv >> 4) as u32;
+        let tv = (hv & 15) as u32;
+        if th < 1 || th > 4 || tv < 1 || tv > 4 || src[q + 2] >= 4 {
+            return false;
+        }
+        if th > hmax { hmax = th; }
+        if tv > vmax { vmax = tv; }
+        info_set_hv(info, i, th, tv);
+        i += 1;
+    }
+    info.width = w;
+    info.height = h;
+    info.components = nf as u32;
+    info.progressive = m == 0xC2;
+    info.hmax = hmax;
+    info.vmax = vmax;
+    info.valid = true;
+    true
+}
+
+#[total]
+fn info_segment(src: &[u8], m: u8, p: usize, end: usize, info: &mut JpegInfo) -> i32 {
+    if m == 0xEE {
+        let x = parse_app14_xform(src, p, end);
+        if x >= 0 && x <= 2 {
+            info.adobe = x as u8;
+        }
+        return 0;
+    }
+    if m == 0xC0 || m == 0xC1 || m == 0xC2 {
+        if parse_sof_info(src, m, p, end, info) {
+            return 1;
+        }
+        return -1;
+    }
+    0
+}
+
+/// Lightweight scan for SOF header (and Adobe transform before SOF).
+#[total]
+pub fn parse_jpeg_info(src: &[u8]) -> JpegInfo {
+    let mut info = jpeg_info_fail();
+    if src.len() < 4 || src[0] != 255 || src[1] != 216 {
+        return info;
+    }
+    let mut pos: usize = 2;
+    let mut guard: usize = 0;
+    while pos + 1 < src.len() && guard <= src.len() {
+        guard += 1;
+        let mk = jb_next_marker(src, pos);
+        if !mk.ok {
+            return jpeg_info_fail();
+        }
+        let m = mk.code as u8;
+        pos = mk.pos;
+        if m == 217 || m == 218 {
+            return jpeg_info_fail();
+        }
+        if m == 216 || m == 1 || (m >= 208 && m <= 215) {
+            continue;
+        }
+        if pos + 2 > src.len() {
+            return jpeg_info_fail();
+        }
+        let l = read_u16be(src, pos) as usize;
+        if l < 2 || pos + l > src.len() {
+            return jpeg_info_fail();
+        }
+        let p = pos + 2;
+        let end = pos + l;
+        let st = info_segment(src, m, p, end, &mut info);
+        if st < 0 {
+            return jpeg_info_fail();
+        }
+        if st > 0 {
+            return info;
+        }
+        pos = end;
+    }
+    jpeg_info_fail()
+}
+
+/// Parse DQT segment payload into natural-order quant tables `qt[4*64]`.
+#[total]
+fn parse_dqt(src: &[u8], p: usize, end: usize, qt: &mut [i32]) -> bool {
+    let mut q = p;
+    while q < end {
+        let pq = src[q] >> 4;
+        let tq = (src[q] & 15) as usize;
+        q += 1;
+        if tq >= 4 || pq > 1 {
+            return false;
+        }
+        let step: usize = if pq == 1 { 2 } else { 1 };
+        if q + 64 * step > end || (tq * 64 + 64) > qt.len() {
+            return false;
+        }
+        let mut k: usize = 0;
+        while k < 64 {
+            let v: i32 = if pq == 1 {
+                read_u16be(src, q) as i32
+            } else {
+                src[q] as i32
+            };
+            q += step;
+            qt[tq * 64 + zigzag_at(k)] = v;
+            k += 1;
+        }
+        qt[256 + tq] = 1;
+    }
+    q == end
+}
+
+/// Parse DHT segment payload; table slot 0..3 = DC, 4..7 = AC.
+#[total]
+fn parse_dht(src: &[u8], p: usize, end: usize, huff: &mut [i32]) -> bool {
+    let mut q = p;
+    while q < end {
+        let tc = (src[q] >> 4) as usize;
+        let th = (src[q] & 15) as usize;
+        q += 1;
+        if tc > 1 || th >= 4 || q + 16 > end {
+            return false;
+        }
+        let slot = tc * 4 + th;
+        let base = slot * H_STRIDE;
+        if base + H_STRIDE > huff.len() {
+            return false;
+        }
+        let mut total: usize = 0;
+        let mut ln: usize = 1;
+        while ln <= 16 {
+            let c = src[q] as usize;
+            q += 1;
+            if c > 255 {
+                return false;
+            }
+            huff[base + H_COUNTS + ln - 1] = c as i32;
+            total += c;
+            ln += 1;
+        }
+        if total > 256 || q + total > end {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < total {
+            huff[base + H_SYMS + i] = src[q + i] as i32;
+            i += 1;
+        }
+        q += total;
+        huff[base] = 1;
+    }
+    q == end
+}
+
+#[total]
+fn clear_meta_and_tables(meta: &mut [i32], qt: &mut [i32], huff: &mut [i32]) {
+    let mut i: usize = 0;
+    while i < META_MIN_LEN && i < meta.len() {
+        meta[i] = 0;
+        i += 1;
+    }
+    meta[G_ADOBE] = 255;
+    let mut t: usize = 0;
+    while t < 4 && 256 + t < qt.len() {
+        qt[256 + t] = 0;
+        t += 1;
+    }
+    let mut s: usize = 0;
+    while s < 8 && s * H_STRIDE < huff.len() {
+        huff[s * H_STRIDE] = 0;
+        s += 1;
+    }
+}
+
+#[total]
+fn sof_read_comp(src: &[u8], q: usize, meta: &mut [i32], i: usize) -> bool {
+    let th = (src[q + 1] >> 4) as usize;
+    let tv = (src[q + 1] & 15) as usize;
+    if th < 1 || th > 4 || tv < 1 || tv > 4 || src[q + 2] >= 4 {
+        return false;
+    }
+    let base = i * M_STRIDE;
+    meta[base + M_ID] = src[q] as i32;
+    meta[base + M_H] = th as i32;
+    meta[base + M_V] = tv as i32;
+    meta[base + M_TQ] = src[q + 2] as i32;
+    meta[base + M_RSV15] = 0;
+    if th > meta[G_HMAX] as usize {
+        meta[G_HMAX] = th as i32;
+    }
+    if tv > meta[G_VMAX] as usize {
+        meta[G_VMAX] = tv as i32;
+    }
+    let mut j: usize = 0;
+    while j < i {
+        if meta[j * M_STRIDE + M_ID] == meta[base + M_ID] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+#[total]
+fn parse_sof_full(src: &[u8], m: u8, p: usize, end: usize, meta: &mut [i32]) -> bool {
+    if meta[G_SOFM] != 0 || end > src.len() || p + 6 > end {
+        return false;
+    }
+    let prec = src[p];
+    let h = read_u16be(src, p + 1) as usize;
+    let w = read_u16be(src, p + 3) as usize;
+    let nf = src[p + 5] as usize;
+    if prec != 8 || w == 0 || h == 0 || w > 65535 || h > 65535 || nf < 1 || nf > 4 {
+        return false;
+    }
+    if p + 6 + 3 * nf > end {
+        return false;
+    }
+    meta[G_HMAX] = 1;
+    meta[G_VMAX] = 1;
+    let mut i: usize = 0;
+    while i < nf {
+        if !sof_read_comp(src, p + 6 + i * 3, meta, i) {
+            return false;
+        }
+        i += 1;
+    }
+    let hmax = meta[G_HMAX] as usize;
+    let vmax = meta[G_VMAX] as usize;
+    init_sof_grid(w, h, nf, m, hmax, vmax, meta)
+}
+
+#[total]
+fn init_sof_comp(meta: &mut [i32], c: usize, mcus_x: usize, mcus_y: usize, w: usize, h: usize, hmax: usize, vmax: usize) -> bool {
+    let base = c * M_STRIDE;
+    let hs = meta[base + M_H] as usize;
+    let vs = meta[base + M_V] as usize;
+    let cw: usize = (w * hs + hmax - 1) / hmax;
+    let ch: usize = (h * vs + vmax - 1) / vmax;
+    let gbx: usize = mcus_x * hs;
+    let gby: usize = mcus_y * vs;
+    let bw: usize = (cw + 7) / 8;
+    let bh: usize = (ch + 7) / 8;
+    let plane_prev = meta[G_PLANE] as usize;
+    let bytes: u64 = (cw as u64) * (ch as u64);
+    if (plane_prev as u64) + bytes > 2147483647 {
+        return false;
+    }
+    meta[base + M_CW] = cw as i32;
+    meta[base + M_CH] = ch as i32;
+    meta[base + M_GBX] = gbx as i32;
+    meta[base + M_GBY] = gby as i32;
+    meta[base + M_BW] = bw as i32;
+    meta[base + M_BH] = bh as i32;
+    meta[base + M_POFF] = plane_prev as i32;
+    meta[G_PLANE] = (plane_prev as u64 + bytes) as i32;
+    let blocks_prev = meta[G_BLOCKS] as usize;
+    let nblk: u64 = (gbx as u64) * (gby as u64);
+    if (blocks_prev as u64) + nblk > 2147483647 / 64 {
+        return false;
+    }
+    meta[base + M_BOFF] = blocks_prev as i32;
+    meta[G_BLOCKS] = (blocks_prev as u64 + nblk) as i32;
+    true
+}
+
+#[total]
+fn init_sof_grid(w: usize, h: usize, nf: usize, m: u8, hmax: usize, vmax: usize, meta: &mut [i32]) -> bool {
+    let mcus_x: usize = (w + 8 * hmax - 1) / (8 * hmax);
+    let mcus_y: usize = (h + 8 * vmax - 1) / (8 * vmax);
+    meta[G_W] = w as i32;
+    meta[G_H] = h as i32;
+    meta[G_NCOMP] = nf as i32;
+    meta[G_HMAX] = hmax as i32;
+    meta[G_VMAX] = vmax as i32;
+    meta[G_PROG] = if m == 0xC2 { 1 } else { 0 };
+    meta[G_SOFM] = m as i32;
+    meta[G_BLOCKS] = 0;
+    meta[G_PLANE] = 0;
+    let mut c: usize = 0;
+    while c < nf {
+        if !init_sof_comp(meta, c, mcus_x, mcus_y, w, h, hmax, vmax) {
+            return false;
+        }
+        c += 1;
+    }
+    true
+}
+
+#[total]
+fn parse_dri(src: &[u8], p: usize, end: usize, meta: &mut [i32]) -> bool {
+    if end - p != 2 || p + 2 > src.len() {
+        return false;
+    }
+    meta[G_DRI] = read_u16be(src, p) as i32;
+    true
+}
+
+#[total]
+fn find_comp(meta: &[i32], cid: i32) -> i32 {
+    let nf = meta[G_NCOMP] as usize;
+    let mut i: usize = 0;
+    while i < nf {
+        if meta[i * M_STRIDE + M_ID] == cid {
+            return i as i32;
+        }
+        i += 1;
+    }
+    -1
+}
+
+#[total]
+fn validate_scan_params(meta: &[i32], ns: usize, ss: usize, se: usize, ah: usize, al: usize) -> bool {
+    let prog = meta[G_PROG] != 0;
+    if ss >= 64 || se >= 64 || ss > se || ah > 14 || al > 13 {
+        return false;
+    }
+    if !prog {
+        return ss == 0 && se == 63 && ah == 0 && al == 0;
+    }
+    if ss == 0 {
+        if se != 0 {
+            return false;
+        }
+    } else if ns != 1 {
+        return false;
+    }
+    if ah != 0 && al != ah - 1 {
+        return false;
+    }
+    true
+}
+
+#[total]
+fn parse_sos_header(src: &[u8], p: usize, end: usize, meta: &mut [i32]) -> bool {
+    if end > src.len() || p + 1 > end || meta[G_SOFM] == 0 {
+        return false;
+    }
+    let ns = src[p] as usize;
+    let nf = meta[G_NCOMP] as usize;
+    if ns < 1 || ns > nf || ns > 4 || p + 1 + 2 * ns + 3 > end {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < ns {
+        let cid = src[p + 1 + 2 * i] as i32;
+        let sel = src[p + 2 + 2 * i];
+        let ci = find_comp(meta, cid);
+        if ci < 0 {
+            return false;
+        }
+        let c = ci as usize;
+        let dc = (sel >> 4) as usize;
+        let ac = (sel & 15) as usize;
+        if dc >= 4 || ac >= 4 {
+            return false;
+        }
+        meta[c * M_STRIDE + M_DC] = dc as i32;
+        meta[c * M_STRIDE + M_AC] = ac as i32;
+        meta[G_SCAN0 + i] = c as i32;
+        i += 1;
+    }
+    let q = p + 1 + 2 * ns;
+    let ss = src[q] as usize;
+    let se = src[q + 1] as usize;
+    let ah = (src[q + 2] >> 4) as usize;
+    let al = (src[q + 2] & 15) as usize;
+    if !validate_scan_params(meta, ns, ss, se, ah, al) {
+        return false;
+    }
+    meta[G_NS] = ns as i32;
+    meta[G_SS] = ss as i32;
+    meta[G_SE] = se as i32;
+    meta[G_AH] = ah as i32;
+    meta[G_AL] = al as i32;
+    true
+}
+
+#[total]
+fn handle_header_marker(src: &[u8], m: u8, p: usize, end: usize, meta: &mut [i32], qt: &mut [i32], huff: &mut [i32]) -> bool {
+    if m == 0xDB {
+        parse_dqt(src, p, end, qt)
+    } else if m == 0xC4 {
+        parse_dht(src, p, end, huff)
+    } else if m == 0xDD {
+        parse_dri(src, p, end, meta)
+    } else if m == 0xEE {
+        let x = parse_app14_xform(src, p, end);
+        if x >= 0 && x <= 2 {
+            meta[G_ADOBE] = x;
+        }
+        true
+    } else if m == 0xC0 || m == 0xC1 || m == 0xC2 {
+        parse_sof_full(src, m, p, end, meta)
+    } else {
+        true
+    }
+}
+
+#[total]
+fn prepare_scan_buffers(meta: &[i32], out_rgba: &mut [u8], coeffs: &mut [i32], planes: &mut [u8]) -> bool {
+    let blocks = meta[G_BLOCKS] as usize;
+    let plane_bytes = meta[G_PLANE] as usize;
+    let w = meta[G_W] as usize;
+    let h = meta[G_H] as usize;
+    if coeffs.len() < 64 || blocks > coeffs.len() / 64 || plane_bytes > planes.len() {
+        return false;
+    }
+    if w == 0 || h == 0 || (w as u64) * (h as u64) * 4 > out_rgba.len() as u64 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < blocks * 64 && i < coeffs.len() {
+        coeffs[i] = 0;
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < plane_bytes && j < planes.len() {
+        planes[j] = 128;
+        j += 1;
+    }
+    true
+}
+
+#[total]
+fn marker_iteration(src: &[u8], meta: &mut [i32], qt: &mut [i32], huff: &mut [i32], coeffs: &mut [i32], planes: &mut [u8], out_rgba: &mut [u8]) -> bool {
+    let mut pos = meta[G_POS] as usize;
+    let pending = meta[G_PENDING];
+    let m: i32;
+    if pending >= 0 {
+        m = pending;
+        meta[G_PENDING] = -1;
+    } else {
+        let mk = jb_next_marker(src, pos);
+        if !mk.ok {
+            return false;
+        }
+        m = mk.code;
+        pos = mk.pos;
+    }
+    if m == 217 {
+        meta[G_POS] = pos as i32;
+        meta[G_DONE] = 1;
+        return true;
+    }
+    if m == 216 || m == 1 || (m >= 208 && m <= 215) {
+        meta[G_POS] = pos as i32;
+        return true;
+    }
+    if pos + 2 > src.len() {
+        return false;
+    }
+    let l = read_u16be(src, pos) as usize;
+    if l < 2 || pos + l > src.len() {
+        return false;
+    }
+    let p = pos + 2;
+    let end = pos + l;
+    if m != 218 {
+        if !handle_header_marker(src, m as u8, p, end, meta, qt, huff) {
+            return false;
+        }
+        meta[G_POS] = end as i32;
+        return true;
+    }
+    handle_sos_marker(src, meta, huff, coeffs, planes, out_rgba, p, end)
+}
+
+#[total]
+fn handle_sos_marker(src: &[u8], meta: &mut [i32], huff: &[i32], coeffs: &mut [i32], planes: &mut [u8], out_rgba: &mut [u8], p: usize, end: usize) -> bool {
+    if end > src.len() || p > end {
+        return false;
+    }
+    if !parse_sos_header(src, p, end, meta) {
+        return false;
+    }
+    if meta[G_SCANS] == 0 && !prepare_scan_buffers(meta, out_rgba, coeffs, planes) {
+        return false;
+    }
+    let sn: JScanNext = decode_scan_cur(src, meta, huff, coeffs, end);
+    if !sn.ok {
+        return false;
+    }
+    meta[G_SCANS] += 1;
+    meta[G_POS] = sn.pos as i32;
+    meta[G_PENDING] = sn.code;
+    sn.code >= 0
+}
+
+#[total]
+fn drive_markers(src: &[u8], meta: &mut [i32], qt: &mut [i32], huff: &mut [i32], coeffs: &mut [i32], planes: &mut [u8], out_rgba: &mut [u8]) -> bool {
+    meta[G_POS] = 2;
+    meta[G_PENDING] = -1;
+    meta[G_DONE] = 0;
+    meta[G_GUARD] = 0;
+    while meta[G_DONE] == 0 {
+        meta[G_GUARD] += 1;
+        if meta[G_GUARD] as usize > src.len() + 16 {
+            return false;
+        }
+        if !marker_iteration(src, meta, qt, huff, coeffs, planes, out_rgba) {
+            return false;
+        }
+        if meta[G_POS] as usize > src.len() || meta[G_PENDING] > 300 {
+            return false;
+        }
+    }
+    meta[G_SOFM] != 0 && meta[G_SCANS] > 0
+}
+
+/// Decode a complete JPEG (baseline/extended sequential/progressive) to RGBA32.
+#[total]
+pub fn decode_jpeg(src: &[u8], out_rgba: &mut [u8], meta: &mut [i32], qt: &mut [i32], huff: &mut [i32], coeffs: &mut [i32], planes: &mut [u8]) -> JpegDecodeResult {
+    if meta.len() < META_MIN_LEN || qt.len() < QT_LEN || huff.len() < HUFF_LEN || src.len() < 4 {
+        return jpg_result_fail(1);
+    }
+    if src[0] != 255 || src[1] != 216 {
+        return jpg_result_fail(2);
+    }
+    clear_meta_and_tables(meta, qt, huff);
+    if !drive_markers(src, meta, qt, huff, coeffs, planes, out_rgba) {
+        return jpg_result_fail(4);
+    }
+    if !crate::idct::idct_all_planes(meta, qt, coeffs, planes) {
+        return jpg_result_fail(5);
+    }
+    if !crate::color::convert_planes_rgba(meta, planes, out_rgba) {
+        return jpg_result_fail(6);
+    }
+    JpegDecodeResult {
+        width: meta[G_W] as u32,
+        height: meta[G_H] as u32,
+        components: meta[G_NCOMP] as u32,
+        ok: true,
+        err: 0,
+    }
+}

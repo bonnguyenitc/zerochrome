@@ -1,0 +1,554 @@
+//! Pure Rattle PNG decoder (non-interlaced and Adam7) for all 5 PNG color types
+//! and bit depths 1/2/4/8/16, matching libpng/Pillow RGBA8 output bit-exactly.
+//!
+//! Chunk CRCs are verified with `crc32_range`; `IDAT` payloads are concatenated
+//! into caller `idat_scratch`, inflated by the zlib decoder (Adler-32 checked)
+//! into `inflate_tmp`, un-filtered in place, then converted to RGBA8.
+//!
+//! Supported `tRNS`: palette alpha (color type 3). Color-key transparency for
+//! gray/RGB (non-palette `tRNS`) is documented as not applied (alpha stays 255).
+
+use crate::crc32::crc32_range;
+use crate::inflate::inflate_zlib_prefix;
+
+const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const PASS_X0: [u32; 7] = [0, 4, 0, 2, 0, 1, 0];
+const PASS_Y0: [u32; 7] = [0, 0, 4, 0, 2, 0, 1];
+const PASS_DX: [u32; 7] = [8, 8, 4, 4, 2, 2, 1];
+const PASS_DY: [u32; 7] = [8, 8, 8, 4, 4, 2, 2];
+
+/// Parsed PNG `IHDR` header metadata.
+#[derive(Copy, Clone)]
+pub struct PngInfo {
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: u8,
+    pub color_type: u8,
+    pub interlace: u8,
+    pub header_ok: bool,
+}
+
+/// Result of decoding a PNG image to RGBA8.
+#[derive(Copy, Clone)]
+pub struct PngDecodeResult {
+    pub width: u32,
+    pub height: u32,
+    pub ok: bool,
+}
+
+#[derive(Copy, Clone)]
+struct PngChunks {
+    idat_len: usize,
+    pal_entries: usize,
+    iend: bool,
+}
+
+#[derive(Copy, Clone)]
+struct PngPixel {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+    ok: bool,
+}
+
+#[total]
+fn read_u32_be(bytes: &[u8], off: usize) -> u32 {
+    if off + 3 >= bytes.len() {
+        return 0;
+    }
+    ((bytes[off] as u32) << 24)
+        | ((bytes[off + 1] as u32) << 16)
+        | ((bytes[off + 2] as u32) << 8)
+        | (bytes[off + 3] as u32)
+}
+
+#[total]
+fn tag_eq4(bytes: &[u8], off: usize, a: u8, b: u8, c: u8, d: u8) -> bool {
+    off + 3 < bytes.len()
+        && bytes[off] == a
+        && bytes[off + 1] == b
+        && bytes[off + 2] == c
+        && bytes[off + 3] == d
+}
+
+#[total]
+fn png_info_fail() -> PngInfo {
+    PngInfo { width: 0, height: 0, bit_depth: 0, color_type: 0, interlace: 0, header_ok: false }
+}
+
+#[total]
+fn png_valid_format(color: u8, depth: u8) -> bool {
+    if color == 0 {
+        depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16
+    } else if color == 2 {
+        depth == 8 || depth == 16
+    } else if color == 3 {
+        depth == 1 || depth == 2 || depth == 4 || depth == 8
+    } else if color == 4 {
+        depth == 8 || depth == 16
+    } else if color == 6 {
+        depth == 8 || depth == 16
+    } else {
+        false
+    }
+}
+
+/// Parse and validate the PNG signature and `IHDR` chunk (including its CRC).
+#[total]
+pub fn parse_png_info(src: &[u8]) -> PngInfo {
+    if src.len() < 33 {
+        return png_info_fail();
+    }
+    let mut i: usize = 0;
+    while i < 8 {
+        if src[i] != PNG_SIG[i] {
+            return png_info_fail();
+        }
+        i += 1;
+    }
+    if read_u32_be(src, 8) != 13 || !tag_eq4(src, 12, b'I', b'H', b'D', b'R') {
+        return png_info_fail();
+    }
+    let width = read_u32_be(src, 16);
+    let height = read_u32_be(src, 20);
+    let depth = src[24];
+    let color = src[25];
+    let interlace = src[28];
+    if src[26] != 0 || src[27] != 0 || interlace > 1 {
+        return png_info_fail();
+    }
+    if width == 0 || height == 0 || width > 2147483647 || height > 2147483647 {
+        return png_info_fail();
+    }
+    if (width as u64) * (height as u64) > 4294967296 {
+        return png_info_fail();
+    }
+    if !png_valid_format(color, depth) {
+        return png_info_fail();
+    }
+    let stored = read_u32_be(src, 29);
+    let calc = crc32_range(src, 12, 17);
+    if stored != calc {
+        return png_info_fail();
+    }
+    PngInfo { width: width, height: height, bit_depth: depth, color_type: color, interlace: interlace, header_ok: true }
+}
+
+#[total]
+fn png_channel_count(color: u8) -> usize {
+    if color == 0 || color == 3 {
+        1
+    } else if color == 2 {
+        3
+    } else if color == 4 {
+        2
+    } else if color == 6 {
+        4
+    } else {
+        0
+    }
+}
+
+#[total]
+fn png_filter_bpp(channels: usize, depth: u8) -> usize {
+    let bits = channels * (depth as usize);
+    let b = (bits + 7) / 8;
+    if b < 1 { 1 } else { b }
+}
+
+#[total]
+fn png_row_bytes(w: u32, channels: usize, depth: u8) -> u64 {
+    let bits = (w as u64) * (channels as u64) * (depth as u64);
+    (bits + 7) / 8
+}
+
+#[total]
+fn png_pass_len(w: u32, start: u32, step: u32) -> u32 {
+    if w <= start {
+        0
+    } else {
+        (w - start + step - 1) / step
+    }
+}
+
+#[total]
+fn png_expected_raw(w: u32, h: u32, channels: usize, depth: u8, interlace: u8) -> u64 {
+    if interlace == 0 {
+        let rb = png_row_bytes(w, channels, depth);
+        return (rb + 1) * (h as u64);
+    }
+    let mut total: u64 = 0;
+    let mut p: usize = 0;
+    while p < 7 {
+        let pw = png_pass_len(w, PASS_X0[p], PASS_DX[p]);
+        let ph = png_pass_len(h, PASS_Y0[p], PASS_DY[p]);
+        if pw != 0 && ph != 0 {
+            let rb = png_row_bytes(pw, channels, depth);
+            total = total + (rb + 1) * (ph as u64);
+        }
+        p += 1;
+    }
+    total
+}
+
+#[total]
+fn png_take_plte(src: &[u8], off: usize, len: usize, palette: &mut [u8], st: &mut PngChunks) -> bool {
+    if len == 0 || len > 768 || len % 3 != 0 || off + len > src.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        palette[i] = src[off + i];
+        i += 1;
+    }
+    st.pal_entries = len / 3;
+    true
+}
+
+#[total]
+fn png_take_trns(src: &[u8], off: usize, len: usize, color_type: u8, trns: &mut [u8]) -> bool {
+    if color_type != 3 {
+        return true;
+    }
+    if len > 256 || off + len > src.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        trns[i] = src[off + i];
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn png_take_idat(src: &[u8], off: usize, len: usize, idat_scratch: &mut [u8], st: &mut PngChunks) -> bool {
+    if len > idat_scratch.len() - st.idat_len || off + len > src.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        idat_scratch[st.idat_len + i] = src[off + i];
+        i += 1;
+    }
+    st.idat_len += len;
+    true
+}
+
+#[total]
+fn png_collect_chunks(src: &[u8], info: PngInfo, idat_scratch: &mut [u8], palette: &mut [u8], trns: &mut [u8], st: &mut PngChunks) -> bool {
+    let mut off: usize = 8;
+    let mut ok = true;
+    let mut done = false;
+    while off + 12 <= src.len() && !done && ok {
+        let len32 = read_u32_be(src, off);
+        if (len32 as u64) + 12 > (src.len() - off) as u64 {
+            ok = false;
+        } else {
+            let qlen = len32 as usize;
+            let stored = read_u32_be(src, off + 8 + qlen);
+            let calc = crc32_range(src, off + 4, qlen + 4);
+            if stored != calc {
+                ok = false;
+            } else if tag_eq4(src, off + 4, b'I', b'E', b'N', b'D') {
+                if qlen != 0 { ok = false; } else { done = true; }
+            } else if tag_eq4(src, off + 4, b'P', b'L', b'T', b'E') {
+                ok = png_take_plte(src, off + 8, qlen, palette, st);
+            } else if tag_eq4(src, off + 4, b't', b'R', b'N', b'S') {
+                ok = png_take_trns(src, off + 8, qlen, info.color_type, trns);
+            } else if tag_eq4(src, off + 4, b'I', b'D', b'A', b'T') {
+                ok = png_take_idat(src, off + 8, qlen, idat_scratch, st);
+            }
+            off += 12 + qlen;
+        }
+    }
+    st.iend = done;
+    ok && done
+}
+
+#[total]
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a as i32;
+    let bi = b as i32;
+    let ci = c as i32;
+    let p = ai + bi - ci;
+    let mut pa = p - ai;
+    if pa < 0 { pa = -pa; }
+    let mut pb = p - bi;
+    if pb < 0 { pb = -pb; }
+    let mut pc = p - ci;
+    if pc < 0 { pc = -pc; }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+#[total]
+fn unfilter_predict(filter: u8, raw: u8, a: u8, b: u8, c: u8) -> i32 {
+    let r = raw as i32;
+    if filter == 0 {
+        r
+    } else if filter == 1 {
+        (r + (a as i32)) & 255
+    } else if filter == 2 {
+        (r + (b as i32)) & 255
+    } else if filter == 3 {
+        (r + (((a as i32) + (b as i32)) / 2)) & 255
+    } else if filter == 4 {
+        (r + (paeth_predictor(a, b, c) as i32)) & 255
+    } else {
+        -1
+    }
+}
+
+#[total]
+fn unfilter_row(buf: &mut [u8], filter: u8, data_off: usize, prev_off: usize, has_prev: bool, row_bytes: usize, bpp: usize) -> bool {
+    if filter > 4 {
+        return false;
+    }
+    let mut x: usize = 0;
+    while x < row_bytes {
+        let idx = data_off + x;
+        if idx >= buf.len() {
+            return false;
+        }
+        let raw = buf[idx];
+        let a = if x >= bpp { buf[idx - bpp] } else { 0 };
+        let b = if has_prev && prev_off + x < buf.len() { buf[prev_off + x] } else { 0 };
+        let c = if has_prev && x >= bpp && prev_off + x - bpp < buf.len() { buf[prev_off + x - bpp] } else { 0 };
+        let recon = unfilter_predict(filter, raw, a, b, c);
+        if recon < 0 {
+            return false;
+        }
+        buf[idx] = recon as u8;
+        x += 1;
+    }
+    true
+}
+
+#[total]
+fn png_raw_sample(buf: &[u8], row_off: usize, x: usize, depth: u8, nch: usize, ch: usize) -> u32 {
+    if depth < 8 {
+        let bit = x * (depth as usize);
+        let bpos = row_off + bit / 8;
+        let shift = 8 - (depth as usize) - (bit % 8);
+        let mask = (1u32 << (depth as u32)) - 1;
+        if bpos >= buf.len() {
+            return 0;
+        }
+        ((buf[bpos] as u32) >> (shift as u32)) & mask
+    } else {
+        let bytes: usize = if depth == 16 { 2 } else { 1 };
+        let off = row_off + (x * nch + ch) * bytes;
+        if off >= buf.len() {
+            return 0;
+        }
+        buf[off] as u32
+    }
+}
+
+#[total]
+fn png_gray_scale(v: u32, depth: u8) -> u32 {
+    if depth == 8 || depth == 16 {
+        v
+    } else {
+        (v * 255) / ((1u32 << (depth as u32)) - 1)
+    }
+}
+
+#[total]
+fn png_pixel(buf: &[u8], row_off: usize, x: usize, depth: u8, color: u8, palette: &[u8], trns: &[u8], pal_entries: usize) -> PngPixel {
+    let mut p = PngPixel { r: 0, g: 0, b: 0, a: 255, ok: true };
+    if color == 0 {
+        let g = png_gray_scale(png_raw_sample(buf, row_off, x, depth, 1, 0), depth) as u8;
+        p.r = g; p.g = g; p.b = g;
+    } else if color == 2 {
+        p.r = png_raw_sample(buf, row_off, x, depth, 3, 0) as u8;
+        p.g = png_raw_sample(buf, row_off, x, depth, 3, 1) as u8;
+        p.b = png_raw_sample(buf, row_off, x, depth, 3, 2) as u8;
+    } else if color == 3 {
+        let idx = png_raw_sample(buf, row_off, x, depth, 1, 0) as usize;
+        if idx >= pal_entries || idx * 3 + 2 >= palette.len() || idx >= trns.len() {
+            p.ok = false;
+        } else {
+            p.r = palette[idx * 3];
+            p.g = palette[idx * 3 + 1];
+            p.b = palette[idx * 3 + 2];
+            p.a = trns[idx];
+        }
+    } else if color == 4 {
+        let g = png_gray_scale(png_raw_sample(buf, row_off, x, depth, 2, 0), depth) as u8;
+        p.r = g; p.g = g; p.b = g;
+        p.a = png_raw_sample(buf, row_off, x, depth, 2, 1) as u8;
+    } else if color == 6 {
+        p.r = png_raw_sample(buf, row_off, x, depth, 4, 0) as u8;
+        p.g = png_raw_sample(buf, row_off, x, depth, 4, 1) as u8;
+        p.b = png_raw_sample(buf, row_off, x, depth, 4, 2) as u8;
+        p.a = png_raw_sample(buf, row_off, x, depth, 4, 3) as u8;
+    } else {
+        p.ok = false;
+    }
+    p
+}
+
+#[total]
+fn png_store_pixel(out_rgba: &mut [u8], dst: usize, px: PngPixel) -> bool {
+    if !px.ok || dst + 3 >= out_rgba.len() {
+        return false;
+    }
+    out_rgba[dst] = px.r;
+    out_rgba[dst + 1] = px.g;
+    out_rgba[dst + 2] = px.b;
+    out_rgba[dst + 3] = px.a;
+    true
+}
+
+#[total]
+fn png_convert_row(buf: &[u8], row_off: usize, w: u32, depth: u8, color: u8, palette: &[u8], trns: &[u8], pal_entries: usize, out_rgba: &mut [u8], out_off: usize) -> bool {
+    let mut x: usize = 0;
+    while (x as u32) < w {
+        let px = png_pixel(buf, row_off, x, depth, color, palette, trns, pal_entries);
+        if !png_store_pixel(out_rgba, out_off + x * 4, px) {
+            return false;
+        }
+        x += 1;
+    }
+    true
+}
+
+#[total]
+fn png_scatter_row(buf: &[u8], row_off: usize, pass_w: u32, depth: u8, color: u8, palette: &[u8], trns: &[u8], pal_entries: usize, out_rgba: &mut [u8], w: u32, x0: u32, dx: u32, ty: u32) -> bool {
+    let mut c: usize = 0;
+    while (c as u32) < pass_w {
+        let px = png_pixel(buf, row_off, c, depth, color, palette, trns, pal_entries);
+        let tx = x0 + (c as u32) * dx;
+        let dst = (((ty as u64) * (w as u64) + (tx as u64)) * 4) as usize;
+        if !png_store_pixel(out_rgba, dst, px) {
+            return false;
+        }
+        c += 1;
+    }
+    true
+}
+
+#[total]
+fn png_decode_rows(buf: &mut [u8], w: u32, h: u32, depth: u8, color: u8, palette: &[u8], trns: &[u8], pal_entries: usize, out_rgba: &mut [u8]) -> bool {
+    let channels = png_channel_count(color);
+    let row_bytes = png_row_bytes(w, channels, depth) as usize;
+    let bpp = png_filter_bpp(channels, depth);
+    let stride = row_bytes + 1;
+    let mut y: usize = 0;
+    while y < (h as usize) {
+        let row_off = y * stride;
+        if row_off + stride > buf.len() {
+            return false;
+        }
+        let filter = buf[row_off];
+        let data_off = row_off + 1;
+        let prev_off = if y == 0 { 0 } else { (y - 1) * stride + 1 };
+        if !unfilter_row(buf, filter, data_off, prev_off, y > 0, row_bytes, bpp) {
+            return false;
+        }
+        if !png_convert_row(buf, data_off, w, depth, color, palette, trns, pal_entries, out_rgba, y * (w as usize) * 4) {
+            return false;
+        }
+        y += 1;
+    }
+    true
+}
+
+#[total]
+fn png_decode_adam7(buf: &mut [u8], w: u32, h: u32, depth: u8, color: u8, palette: &[u8], trns: &[u8], pal_entries: usize, out_rgba: &mut [u8]) -> bool {
+    let channels = png_channel_count(color);
+    let bpp = png_filter_bpp(channels, depth);
+    let mut raw_off: usize = 0;
+    let mut p: usize = 0;
+    while p < 7 {
+        let x0 = PASS_X0[p];
+        let y0 = PASS_Y0[p];
+        let dx = PASS_DX[p];
+        let dy = PASS_DY[p];
+        let pw = png_pass_len(w, x0, dx);
+        let ph = png_pass_len(h, y0, dy);
+        if pw != 0 && ph != 0 {
+            let rb = png_row_bytes(pw, channels, depth) as usize;
+            let stride = rb + 1;
+            let mut ry: usize = 0;
+            while ry < (ph as usize) {
+                let row_off = raw_off + ry * stride;
+                if row_off + stride > buf.len() {
+                    return false;
+                }
+                let filter = buf[row_off];
+                let data_off = row_off + 1;
+                let prev_off = if ry == 0 { 0 } else { raw_off + (ry - 1) * stride + 1 };
+                if !unfilter_row(buf, filter, data_off, prev_off, ry > 0, rb, bpp) {
+                    return false;
+                }
+                let ty = y0 + (ry as u32) * dy;
+                if !png_scatter_row(buf, data_off, pw, depth, color, palette, trns, pal_entries, out_rgba, w, x0, dx, ty) {
+                    return false;
+                }
+                ry += 1;
+            }
+            raw_off += stride * (ph as usize);
+        }
+        p += 1;
+    }
+    true
+}
+
+/// Decode a PNG to `out_rgba` (`width * height * 4` bytes).
+///
+/// `idat_scratch` must hold the concatenated `IDAT` payloads (size `src.len()`
+/// plus slack is sufficient); `inflate_tmp` must hold the raw filtered scanline
+/// bytes (`png_expected_raw`); `palette` is at least 768 bytes and `trns` at
+/// least 256 bytes.
+#[total]
+pub fn decode_png(src: &[u8], out_rgba: &mut [u8], idat_scratch: &mut [u8], inflate_tmp: &mut [u8], palette: &mut [u8], trns: &mut [u8]) -> PngDecodeResult {
+    let info = parse_png_info(src);
+    let fail = PngDecodeResult { width: 0, height: 0, ok: false };
+    if !info.header_ok || palette.len() < 768 || trns.len() < 256 {
+        return fail;
+    }
+    let mut z: usize = 0;
+    while z < 768 {
+        palette[z] = 0;
+        z += 1;
+    }
+    let mut t: usize = 0;
+    while t < 256 {
+        trns[t] = 255;
+        t += 1;
+    }
+    let mut st = PngChunks { idat_len: 0, pal_entries: 0, iend: false };
+    if !png_collect_chunks(src, info, idat_scratch, palette, trns, &mut st) {
+        return fail;
+    }
+    let channels = png_channel_count(info.color_type);
+    let expected = png_expected_raw(info.width, info.height, channels, info.bit_depth, info.interlace);
+    if expected == 0 || expected > inflate_tmp.len() as u64 {
+        return fail;
+    }
+    let zres = inflate_zlib_prefix(idat_scratch, st.idat_len, inflate_tmp);
+    if !zres.ok || zres.written != (expected as usize) {
+        return fail;
+    }
+    if ((info.width as u64) * (info.height as u64) * 4) > (out_rgba.len() as u64) {
+        return fail;
+    }
+    let ok = if info.interlace == 0 {
+        png_decode_rows(inflate_tmp, info.width, info.height, info.bit_depth, info.color_type, palette, trns, st.pal_entries, out_rgba)
+    } else {
+        png_decode_adam7(inflate_tmp, info.width, info.height, info.bit_depth, info.color_type, palette, trns, st.pal_entries, out_rgba)
+    };
+    if !ok {
+        return fail;
+    }
+    PngDecodeResult { width: info.width, height: info.height, ok: true }
+}

@@ -1,0 +1,332 @@
+//! Remotion v4 easing curves and cubic-bezier solver in Q24.24 internals / Q16.16 API.
+
+use crate::m4math::{
+    ONE_Q24, SCALE_Q16, PI_Q24, HALF_PI_Q24, mul_q24, div_q24, q16_to_q24, q24_to_q16,
+    clamp_i64, sqrt_q24, sin_cos_q24, exp_q24, mul_q16_round,
+};
+
+pub const EASE_LINEAR: u8 = 0;
+pub const EASE_QUAD: u8 = 1;
+pub const EASE_CUBIC: u8 = 2;
+pub const EASE_SIN: u8 = 3;
+pub const EASE_CIRCLE: u8 = 4;
+pub const EASE_EXP: u8 = 5;
+pub const EASE_ELASTIC: u8 = 6;
+pub const EASE_BACK: u8 = 7;
+pub const EASE_BOUNCE: u8 = 8;
+pub const EASE_POLY: u8 = 9;
+pub const EASE_STEP0: u8 = 10;
+pub const EASE_STEP1: u8 = 11;
+pub const EASE_BEZIER_EASE: u8 = 12;
+
+const STEP10_Q24: i64 = 1677722;
+const MIN_SLOPE_Q24: i64 = 16777;
+const DEFAULT_BACK_Q24: i64 = 28547775;      // round(1.70158 * 2^24)
+const EASE_BEZIER_X1_Q16: i64 = 27525;       // 0.42 * 65536
+const BOUNCE_SCALE_Q24: i64 = 126877696;     // 7.5625
+const BOUNCE_T1_Q24: i64 = 6100806;          // 1/2.75
+const BOUNCE_T2_Q24: i64 = 12201612;         // 2/2.75
+const BOUNCE_T3_Q24: i64 = 15252015;         // 2.5/2.75
+const BOUNCE_O1_Q24: i64 = 9151209;          // 1.5/2.75
+const BOUNCE_O2_Q24: i64 = 13726813;         // 2.25/2.75
+const BOUNCE_O3_Q24: i64 = 16014615;         // 2.625/2.75
+const BOUNCE_V1_Q24: i64 = 12582912;         // 0.75
+const BOUNCE_V2_Q24: i64 = 15728640;         // 0.9375
+const BOUNCE_V3_Q24: i64 = 16515072;         // 0.984375
+
+#[total]
+fn bez_a(a1: i64, a2: i64) -> i64 {
+    ONE_Q24 - 3 * a2 + 3 * a1
+}
+
+#[total]
+fn bez_b(a1: i64, a2: i64) -> i64 {
+    3 * a2 - 6 * a1
+}
+
+#[total]
+fn bez_calc(t: i64, a1: i64, a2: i64) -> i64 {
+    let a = bez_a(a1, a2);
+    let b = bez_b(a1, a2);
+    let c = 3 * a1;
+    mul_q24(mul_q24(mul_q24(a, t) + b, t) + c, t)
+}
+
+#[total]
+fn bez_slope(t: i64, a1: i64, a2: i64) -> i64 {
+    let a = bez_a(a1, a2);
+    let b = bez_b(a1, a2);
+    let c = 3 * a1;
+    3 * mul_q24(a, mul_q24(t, t)) + 2 * mul_q24(b, t) + c
+}
+
+#[total]
+fn bez_samples(x1: i64, x2: i64) -> [i64; 11] {
+    let mut s = [0i64; 11];
+    s[0] = 0;
+    s[10] = ONE_Q24;
+    let mut i: usize = 1;
+    while i < 10 {
+        let mut ti = (i as i64) * STEP10_Q24;
+        if ti > ONE_Q24 {
+            ti = ONE_Q24;
+        }
+        let v = bez_calc(ti, x1, x2);
+        if v < s[i - 1] {
+            s[i] = s[i - 1];
+        } else {
+            s[i] = v;
+        }
+        i += 1;
+    }
+    if s[10] < s[9] {
+        s[10] = s[9];
+    }
+    s
+}
+
+#[total]
+fn bez_bisect(x: i64, lo_in: i64, hi_in: i64, x1: i64, x2: i64) -> i64 {
+    let mut lo = lo_in;
+    let mut hi = hi_in;
+    let mut i: i64 = 0;
+    while i < 26 && hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if bez_calc(mid, x1, x2) < x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        i += 1;
+    }
+    (lo + hi) / 2
+}
+
+#[total]
+fn bez_newton(x: i64, guess: i64, q0: i64, q1: i64, x1: i64, x2: i64) -> (i64, bool) {
+    let mut t = guess;
+    let mut i: i64 = 0;
+    while i < 8 {
+        let sl = bez_slope(t, x1, x2);
+        if sl <= 0 {
+            return (t, false);
+        }
+        let cx = bez_calc(t, x1, x2) - x;
+        if cx == 0 {
+            return (t, true);
+        }
+        let step = div_q24(cx, sl);
+        let nt = t - step;
+        let slack = STEP10_Q24;
+        if nt < q0 - slack || nt > q1 + slack || nt < 0 || nt > ONE_Q24 {
+            return (t, false);
+        }
+        t = nt;
+        i += 1;
+    }
+    (t, true)
+}
+
+#[total]
+fn bez_guess_q24(t: i64, x1: i64, x2: i64) -> (i64, i64, i64, i64) {
+    let s = bez_samples(x1, x2);
+    let mut cur: usize = 1;
+    while cur < 10 && s[cur] <= t {
+        cur += 1;
+    }
+    if cur > 0 {
+        cur -= 1;
+    }
+    let q0 = (cur as i64) * STEP10_Q24;
+    let mut q1 = ((cur as i64) + 1) * STEP10_Q24;
+    if q1 > ONE_Q24 {
+        q1 = ONE_Q24;
+    }
+    let denom = s[cur + 1] - s[cur];
+    let mut dist = if denom > 0 { div_q24(t - s[cur], denom) } else { 0 };
+    dist = clamp_i64(dist, 0, ONE_Q24);
+    let guess = q0 + mul_q24(dist, q1 - q0);
+    let sl = bez_slope(guess, x1, x2);
+    (q0, q1, guess, sl)
+}
+
+#[total]
+pub fn bezier_q24(t_in: i64, x1_in: i64, y1: i64, x2_in: i64, y2: i64) -> i64 {
+    if t_in <= 0 {
+        return 0;
+    }
+    if t_in >= ONE_Q24 {
+        return ONE_Q24;
+    }
+    let x1 = clamp_i64(x1_in, 0, ONE_Q24);
+    let x2 = clamp_i64(x2_in, 0, ONE_Q24);
+    if x1 == y1 && x2 == y2 {
+        return t_in;
+    }
+    let t = t_in;
+    let (q0, q1, guess, sl) = bez_guess_q24(t, x1, x2);
+    let mut tt = guess;
+    if sl >= MIN_SLOPE_Q24 {
+        let (nt, ok) = bez_newton(t, guess, q0, q1, x1, x2);
+        tt = nt;
+        let resid = bez_calc(tt, x1, x2) - t;
+        if !ok || resid > 8 || resid < -8 {
+            tt = bez_bisect(t, q0, q1, x1, x2);
+        }
+    } else {
+        tt = bez_bisect(t, q0, q1, x1, x2);
+    }
+    let tc = clamp_i64(tt, 0, ONE_Q24);
+    bez_calc(tc, y1, y2)
+}
+
+#[total]
+pub fn bezier_q16(t_q16: i64, x1_q16: i64, y1_q16: i64, x2_q16: i64, y2_q16: i64) -> i64 {
+    let r = bezier_q24(
+        q16_to_q24(t_q16),
+        q16_to_q24(x1_q16),
+        q16_to_q24(y1_q16),
+        q16_to_q24(x2_q16),
+        q16_to_q24(y2_q16),
+    );
+    q24_to_q16(r)
+}
+
+#[total]
+fn ease_quad(t: i64) -> i64 {
+    mul_q24(t, t)
+}
+
+#[total]
+fn ease_cubic(t: i64) -> i64 {
+    mul_q24(mul_q24(t, t), t)
+}
+
+#[total]
+fn ease_sin(t: i64) -> i64 {
+    let ang = mul_q24(t, HALF_PI_Q24);
+    let (s_unused, c) = sin_cos_q24(ang);
+    let _u = s_unused;
+    ONE_Q24 - c
+}
+
+#[total]
+fn ease_circle(t_in: i64) -> i64 {
+    let u = clamp_i64(t_in, 0, ONE_Q24);
+    let inside = ONE_Q24 - mul_q24(u, u);
+    ONE_Q24 - sqrt_q24(inside)
+}
+
+#[total]
+fn ease_exp(t: i64) -> i64 {
+    let e = 10 * (t - ONE_Q24);
+    exp_q24(mul_q24(e, 11629080))
+}
+
+#[total]
+fn ease_elastic(t: i64, param_q16: i64) -> i64 {
+    let b = if param_q16 == 0 { ONE_Q24 } else { q16_to_q24(param_q16) };
+    let p = mul_q24(b, PI_Q24);
+    let ang = mul_q24(t, HALF_PI_Q24);
+    let (sin_a, c1) = sin_cos_q24(ang);
+    let (sin_b, c2) = sin_cos_q24(mul_q24(t, p));
+    let _ua = sin_a;
+    let _ub = sin_b;
+    let c3 = mul_q24(mul_q24(c1, c1), c1);
+    ONE_Q24 - mul_q24(c3, c2)
+}
+
+#[total]
+fn ease_back(t: i64, param_q16: i64) -> i64 {
+    let s = if param_q16 == 0 { DEFAULT_BACK_Q24 } else { q16_to_q24(param_q16) };
+    let t2 = mul_q24(t, t);
+    let inner = mul_q24(s + ONE_Q24, t) - s;
+    mul_q24(t2, inner)
+}
+
+#[total]
+fn ease_bounce(t_in: i64) -> i64 {
+    let u = clamp_i64(t_in, 0, ONE_Q24);
+    if u < BOUNCE_T1_Q24 {
+        return mul_q24(BOUNCE_SCALE_Q24, mul_q24(u, u));
+    }
+    if u < BOUNCE_T2_Q24 {
+        let d = u - BOUNCE_O1_Q24;
+        return mul_q24(BOUNCE_SCALE_Q24, mul_q24(d, d)) + BOUNCE_V1_Q24;
+    }
+    if u < BOUNCE_T3_Q24 {
+        let d = u - BOUNCE_O2_Q24;
+        return mul_q24(BOUNCE_SCALE_Q24, mul_q24(d, d)) + BOUNCE_V2_Q24;
+    }
+    let d = u - BOUNCE_O3_Q24;
+    mul_q24(BOUNCE_SCALE_Q24, mul_q24(d, d)) + BOUNCE_V3_Q24
+}
+
+#[total]
+fn ease_poly(t: i64, n_in: i64) -> i64 {
+    if n_in < 0 {
+        return 0;
+    }
+    let mut acc: i64 = ONE_Q24;
+    let mut i: i64 = 0;
+    while i < n_in && i < 64 {
+        acc = mul_q24(acc, t);
+        i += 1;
+    }
+    acc
+}
+
+#[total]
+fn ease_engine_q24(kind: u8, t: i64, param: i64) -> i64 {
+    match kind {
+        0 => t,
+        1 => ease_quad(t),
+        2 => ease_cubic(t),
+        3 => ease_sin(t),
+        4 => ease_circle(t),
+        5 => ease_exp(t),
+        6 => ease_elastic(t, param),
+        7 => ease_back(t, param),
+        8 => ease_bounce(t),
+        9 => ease_poly(t, param),
+        10 => if t > 0 { ONE_Q24 } else { 0 },
+        11 => if t >= ONE_Q24 { ONE_Q24 } else { 0 },
+        _ => bezier_q24(t, 7046431, 0, ONE_Q24, ONE_Q24),
+    }
+}
+
+#[total]
+pub fn ease_remotion(kind: u8, t_q16: i64, param: i64) -> i64 {
+    let r = ease_engine_q24(kind, q16_to_q24(t_q16), param);
+    q24_to_q16(r)
+}
+
+#[total]
+pub fn ease_in(kind: u8, t_q16: i64, param: i64) -> i64 {
+    ease_remotion(kind, t_q16, param)
+}
+
+#[total]
+pub fn ease_out(kind: u8, t_q16: i64, param: i64) -> i64 {
+    SCALE_Q16 - ease_remotion(kind, SCALE_Q16 - t_q16, param)
+}
+
+#[total]
+pub fn ease_in_out(kind: u8, t_q16: i64, param: i64) -> i64 {
+    if t_q16 < SCALE_Q16 / 2 {
+        ease_remotion(kind, t_q16 * 2, param) / 2
+    } else {
+        SCALE_Q16 - ease_remotion(kind, (SCALE_Q16 - t_q16) * 2, param) / 2
+    }
+}
+
+#[total]
+pub fn ease_combinator(comb: u8, kind: u8, t_q16: i64, param: i64) -> i64 {
+    if comb == 0 {
+        ease_in(kind, t_q16, param)
+    } else if comb == 1 {
+        ease_out(kind, t_q16, param)
+    } else {
+        ease_in_out(kind, t_q16, param)
+    }
+}

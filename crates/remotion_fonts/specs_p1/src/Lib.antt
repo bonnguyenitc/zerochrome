@@ -1,0 +1,4 @@
+-- P1 formal proofs: pure-Rattle SFNT/cmap/glyf bounds, Q16 Flexbox/Grid
+-- integer distribution invariants, fitText monotonicity, atlas packing bounds.
+
+pub mod Fonts

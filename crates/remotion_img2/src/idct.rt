@@ -1,0 +1,159 @@
+//! Fixed-point integer Q16.16 8x8 JPEG IDCT (separable 1D passes, `i64`
+//! accumulators, level shift +128, clamp 0..255) and per-plane post-pass.
+
+use crate::jmeta::{G_BLOCKS, G_H, G_NCOMP, G_PLANE, G_W, M_BOFF, M_CH, M_CW, M_GBX, M_GBY,
+    M_POFF, M_STRIDE, M_TQ};
+
+/// Q16.16 separable cosine matrix: `(1/2) * C(u) * cos((2x+1)u*pi/16) * 65536`.
+const IDCT_M: [i64; 64] = [
+    23170, 32138, 30274, 27246, 23170, 18205, 12540, 6393,
+    23170, 27246, 12540, -6393, -23170, -32138, -30274, -18205,
+    23170, 18205, -12540, -32138, -23170, 6393, 30274, 27246,
+    23170, 6393, -30274, -18205, 23170, 27246, -12540, -32138,
+    23170, -6393, -30274, 18205, 23170, -27246, -12540, 32138,
+    23170, -18205, -12540, 32138, -23170, -6393, 30274, -27246,
+    23170, -27246, 12540, 6393, -23170, 32138, -30274, 18205,
+    23170, -32138, 30274, -27246, 23170, -18205, 12540, -6393,
+];
+
+/// Row pass: `b[v*8+x] = sum_u M[x,u] * coeff[v,u] * qt[v,u]`.
+#[total]
+fn idct_row_pass(coeffs: &[i32], coff: usize, qt: &[i32], qoff: usize, b: &mut [i64]) -> bool {
+    if b.len() < 64 || coff + 64 > coeffs.len() || qoff + 64 > qt.len() {
+        return false;
+    }
+    let mut v: usize = 0;
+    while v < 8 {
+        let mut x: usize = 0;
+        while x < 8 {
+            let mut acc: i64 = 0;
+            let mut u: usize = 0;
+            while u < 8 {
+                let idx = v * 8 + u;
+                let mut cq: i64 = (coeffs[coff + idx] as i64) * (qt[qoff + idx] as i64);
+                if cq > 8388607 {
+                    cq = 8388607;
+                } else if cq < -8388608 {
+                    cq = -8388608;
+                }
+                acc += IDCT_M[x * 8 + u] * cq;
+                u += 1;
+            }
+            b[v * 8 + x] = acc;
+            x += 1;
+        }
+        v += 1;
+    }
+    true
+}
+
+/// Write one IDCT output row: col pass + rounding, level shift, clamp.
+#[total]
+fn idct_write_row(b: &[i64], planes: &mut [u8], pw: usize, ph: usize, poff: usize, x0: usize, y0: usize, yloc: usize) -> bool {
+    let yy = y0 + yloc;
+    if yloc >= 8 || yy >= ph {
+        return true;
+    }
+    let mut x: usize = 0;
+    while x < 8 {
+        let xx = x0 + x;
+        if xx < pw {
+            let mut acc: i64 = 0;
+            let mut v: usize = 0;
+            while v < 8 {
+                acc += IDCT_M[yloc * 8 + v] * b[v * 8 + x];
+                v += 1;
+            }
+            let shifted = (acc + 2147483648) >> 32;
+            let mut val = shifted + 128;
+            if val < 0 {
+                val = 0;
+            } else if val > 255 {
+                val = 255;
+            }
+            let off = poff + yy * pw + xx;
+            if off < planes.len() {
+                planes[off] = val as u8;
+            } else {
+                return false;
+            }
+        }
+        x += 1;
+    }
+    true
+}
+
+/// Decode one quantized 8x8 coefficient block into a component plane.
+#[total]
+pub fn idct_block_dequant(coeffs: &[i32], coff: usize, qt: &[i32], qoff: usize, planes: &mut [u8], pw: usize, ph: usize, poff: usize, x0: usize, y0: usize) -> bool {
+    if coff + 64 > coeffs.len() || qoff + 64 > qt.len() {
+        return false;
+    }
+    let mut b: [i64; 64] = [0i64; 64];
+    if !idct_row_pass(coeffs, coff, qt, qoff, &mut b) {
+        return false;
+    }
+    let mut y: usize = 0;
+    while y < 8 {
+        if !idct_write_row(&b, planes, pw, ph, poff, x0, y0, y) {
+            return false;
+        }
+        y += 1;
+    }
+    true
+}
+
+/// Run IDCT over all blocks of component `c` into its plane.
+#[total]
+fn idct_component(meta: &[i32], qt: &[i32], coeffs: &[i32], planes: &mut [u8], c: usize) -> bool {
+    let base = c * M_STRIDE;
+    let tq = meta[base + M_TQ] as usize;
+    if tq >= 4 {
+        return false;
+    }
+    let pw = meta[base + M_CW] as usize;
+    let ph = meta[base + M_CH] as usize;
+    let gbx = meta[base + M_GBX] as usize;
+    let gby = meta[base + M_GBY] as usize;
+    let poff = meta[base + M_POFF] as usize;
+    let boff = meta[base + M_BOFF] as usize;
+    if (pw as u64) * (ph as u64) + (poff as u64) > planes.len() as u64 {
+        return false;
+    }
+    let mut by: usize = 0;
+    while by < gby {
+        let mut bx: usize = 0;
+        while bx < gbx {
+            if bx * 8 < pw && by * 8 < ph {
+                let bi = boff + by * gbx + bx;
+                if !idct_block_dequant(coeffs, bi * 64, qt, tq * 64, planes, pw, ph, poff, bx * 8, by * 8) {
+                    return false;
+                }
+            }
+            bx += 1;
+        }
+        by += 1;
+    }
+    true
+}
+
+/// Post-pass: dequantize + IDCT every component's blocks into sample planes.
+#[total]
+pub fn idct_all_planes(meta: &[i32], qt: &[i32], coeffs: &[i32], planes: &mut [u8]) -> bool {
+    let nf = meta[G_NCOMP] as usize;
+    let total = meta[G_PLANE] as usize;
+    if nf < 1 || nf > 4 || total > planes.len() || meta[G_W] == 0 || meta[G_H] == 0 {
+        return false;
+    }
+    if coeffs.len() < 64 || (meta[G_BLOCKS] as usize) > coeffs.len() / 64 {
+        return false;
+    }
+    let mut c: usize = 0;
+    while c < nf {
+        if !idct_component(meta, qt, coeffs, planes, c) {
+            return false;
+        }
+        c += 1;
+    }
+    true
+}

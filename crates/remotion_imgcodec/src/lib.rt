@@ -1,0 +1,24 @@
+//! Pure-Rattle lossless image codecs: CRC-32/Adler-32, RFC1951 DEFLATE/zlib,
+//! PNG (all color types, bit depths 1/2/4/8/16, Adam7) and GIF87a/89a (LZW,
+//! palettes, transparency, interlace, disposal 0..3).
+//!
+//! Every kernel is `#[total]` and operates solely on caller-provided slices so
+//! there are no hidden heap allocations or large stack tables.
+
+#![targets("x86_64-linux")]
+
+pub mod crc32;
+pub mod inflate;
+pub mod png2;
+pub mod gif2;
+
+pub use crc32::{adler32, adler32_prefix, crc32_byte, crc32_ieee, crc32_range, crc32_update};
+pub use inflate::{
+    BitReader, InflateResult, inflate_raw, inflate_raw_prefix, inflate_zlib, inflate_zlib_prefix,
+};
+pub use png2::{PngDecodeResult, PngInfo, decode_png, parse_png_info};
+pub use gif2::{
+    GifDecodeResult, GifFrameMeta, GifInfo, LzwResult, decode_gif_frames, get_gif_duration_cs,
+    get_gif_duration_in_seconds, get_gif_info, gif_count_frames, gif_effective_delay_cs,
+    lzw_decode, playback_frame_at_time,
+};

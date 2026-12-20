@@ -1,0 +1,768 @@
+#![targets("x86_64-linux")]
+
+//! Deterministic binary DSP4 harness. Writes one stdout stream:
+//!   u32 magic 0x44535034 ("DSP4") then fixed-order blocks parsed by
+//!   scripts/p1/run_dsp4_tests.py. All integers little-endian.
+
+use std::arena::{PageArena, byte_slice, view, view_mut};
+use std::io::write;
+use remotion_animate::trig::{cos_q16, TURN_Q16};
+use remotion_dsp4::{
+    sample_boundary, sample_boundary_signed, frame_sample_count, ms_to_sample, sample_to_ms,
+    sample_to_frame_q16, load_hann_q16, fft_radix2_q16, fft_magnitudes_q16, visualize_audio,
+    waveform_peaks, waveform_avg_abs_q16, pan_gains_q16, volume_at_frame_q16, mix_pcm_track,
+    apply_limiter_q824, q824_to_i16_sat, resample_linear_i16, resample_sinc8_i16, wsola_stretch,
+    CaptionTok, CapParseResult, TikTokPage, parse_srt, parse_vtt, tokens_from_word_table,
+    serialize_srt, create_tiktok_pages, active_page, active_token_in_page, active_token,
+};
+
+fn put_u8(buf: &mut [u8], pos: usize, v: u8) -> usize {
+    if pos < buf.len() {
+        buf[pos] = v;
+        pos + 1
+    } else {
+        pos
+    }
+}
+
+fn put_bytes(buf: &mut [u8], pos_in: usize, v: &[u8]) -> usize {
+    let mut pos = pos_in;
+    let mut i = 0;
+    while i < v.len() {
+        pos = put_u8(buf, pos, v[i]);
+        i += 1;
+    }
+    pos
+}
+
+fn emit_arr_bytes(out: &mut [u8], pos_in: usize, arr: &mut [u8], n: usize) -> usize {
+    let mut pos = pos_in;
+    let mut i: usize = 0;
+    while i < n && i < arr.len() {
+        pos = put_u8(out, pos, arr[i]);
+        i += 1;
+    }
+    pos
+}
+
+fn put_u32_le(buf: &mut [u8], pos_in: usize, v: u32) -> usize {
+    let mut pos = pos_in;
+    let mut i: u32 = 0;
+    while i < 4 {
+        let sh = i * 8;
+        pos = put_u8(buf, pos, ((v >> sh) & 255) as u8);
+        i += 1;
+    }
+    pos
+}
+
+fn put_u64_le(buf: &mut [u8], pos_in: usize, v: u64) -> usize {
+    let mut pos = pos_in;
+    let mut i: u64 = 0;
+    while i < 8 {
+        let sh = i * 8;
+        pos = put_u8(buf, pos, ((v >> sh) & 255) as u8);
+        i += 1;
+    }
+    pos
+}
+
+fn put_i64_le(buf: &mut [u8], pos_in: usize, v: i64) -> usize {
+    put_u64_le(buf, pos_in, v as u64)
+}
+
+fn put_i16_le(buf: &mut [u8], pos_in: usize, v: i16) -> usize {
+    let u = v as u16;
+    let mut pos = put_u8(buf, pos_in, (u & 255) as u8);
+    pos = put_u8(buf, pos, ((u >> 8) & 255) as u8);
+    pos
+}
+
+fn emit_arr_i64(out: &mut [u8], pos_in: usize, arr: &mut [i64], n: usize) -> usize {
+    let mut pos = pos_in;
+    let mut i: usize = 0;
+    while i < n && i < arr.len() {
+        pos = put_i64_le(out, pos, arr[i]);
+        i += 1;
+    }
+    pos
+}
+
+fn emit_arr_i16(out: &mut [u8], pos_in: usize, arr: &mut [i16], n: usize) -> usize {
+    let mut pos = pos_in;
+    let mut i: usize = 0;
+    while i < n && i < arr.len() {
+        pos = put_i16_le(out, pos, arr[i]);
+        i += 1;
+    }
+    pos
+}
+
+fn emit_arr_i16_as_i64(out: &mut [u8], pos_in: usize, arr: &mut [i16], n: usize) -> usize {
+    let mut pos = pos_in;
+    let mut i: usize = 0;
+    while i < n && i < arr.len() {
+        pos = put_i64_le(out, pos, arr[i] as i64);
+        i += 1;
+    }
+    pos
+}
+
+fn put_pad2(buf: &mut [u8], pos_in: usize, v: u64) -> usize {
+    let mut pos = put_u8(buf, pos_in, b'0' + (((v / 10) % 10) as u8));
+    pos = put_u8(buf, pos, b'0' + ((v % 10) as u8));
+    pos
+}
+
+fn put_pad3(buf: &mut [u8], pos_in: usize, v: u64) -> usize {
+    let mut pos = put_u8(buf, pos_in, b'0' + (((v / 100) % 10) as u8));
+    pos = put_pad2(buf, pos, v % 100);
+    pos
+}
+
+fn put_dec_u64(buf: &mut [u8], pos_in: usize, v_in: u64) -> usize {
+    if v_in == 0 {
+        return put_u8(buf, pos_in, b'0');
+    }
+    let mut digits = [0u8; 20];
+    let mut v = v_in;
+    let mut k: usize = 0;
+    while v > 0 && k < 20 {
+        digits[k] = b'0' + ((v % 10) as u8);
+        v = v / 10;
+        k += 1;
+    }
+    let mut pos = pos_in;
+    while k > 0 {
+        k -= 1;
+        pos = put_u8(buf, pos, digits[k]);
+    }
+    pos
+}
+
+fn put_time_srt(buf: &mut [u8], pos_in: usize, ms: u64) -> usize {
+    let hours = ms / 3600000;
+    let mins = (ms % 3600000) / 60000;
+    let secs = (ms % 60000) / 1000;
+    let millis = ms % 1000;
+    let mut pos = put_pad2(buf, pos_in, hours);
+    pos = put_u8(buf, pos, b':');
+    pos = put_pad2(buf, pos, mins);
+    pos = put_u8(buf, pos, b':');
+    pos = put_pad2(buf, pos, secs);
+    pos = put_u8(buf, pos, b',');
+    put_pad3(buf, pos, millis)
+}
+
+fn build_srt_cues(buf: &mut [u8], n: usize) -> usize {
+    let mut pos: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let start = (i as u64) * 1000;
+        let end = start + 800;
+        pos = put_dec_u64(buf, pos, (i as u64) + 1);
+        pos = put_u8(buf, pos, b'\n');
+        pos = put_time_srt(buf, pos, start);
+        pos = put_bytes(buf, pos, b" --> ");
+        pos = put_time_srt(buf, pos, end);
+        pos = put_u8(buf, pos, b'\n');
+        pos = put_bytes(buf, pos, b"cue ");
+        pos = put_dec_u64(buf, pos, i as u64);
+        pos = put_bytes(buf, pos, b"\n\n");
+        i += 1;
+    }
+    pos
+}
+
+fn emit_rate_config(out: &mut [u8], pos_in: usize, num: u64, den: u64, sr: u64) -> usize {
+    if den == 0 {
+        return pos_in;
+    }
+    let frames = (600 * num + den - 1) / den;
+    let total = sample_boundary(frames as i64, sr as u32, num as u32, den as u32);
+    let mut sum: u64 = 0;
+    let mut mn: u64 = 18446744073709551615;
+    let mut mx: u64 = 0;
+    let mut f: u64 = 0;
+    while f < frames {
+        let c = frame_sample_count(f as i64, sr as u32, num as u32, den as u32);
+        sum += c;
+        if c < mn {
+            mn = c;
+        }
+        if c > mx {
+            mx = c;
+        }
+        f += 1;
+    }
+    let mut pos = put_i64_le(out, pos_in, num as i64);
+    pos = put_i64_le(out, pos, den as i64);
+    pos = put_i64_le(out, pos, sr as i64);
+    pos = put_i64_le(out, pos, frames as i64);
+    pos = put_i64_le(out, pos, total as i64);
+    pos = put_i64_le(out, pos, sum as i64);
+    pos = put_i64_le(out, pos, mn as i64);
+    pos = put_i64_le(out, pos, mx as i64);
+    pos = put_i64_le(out, pos, sample_boundary_signed(-1, sr as u32, num as u32, den as u32));
+    pos = put_i64_le(out, pos, ms_to_sample(1000, sr as u32) as i64);
+    pos = put_i64_le(out, pos, sample_to_ms(48000, sr as u32) as i64);
+    put_i64_le(out, pos, sample_to_frame_q16(48000, sr as u32, num as u32, den as u32))
+}
+
+fn emit_rates(out: &mut [u8], pos_in: usize) -> usize {
+    let nums: [u64; 5] = [24000, 24, 30000, 25, 30];
+    let dens: [u64; 5] = [1001, 1, 1001, 1, 1];
+    let srs: [u64; 2] = [48000, 44100];
+    let mut pos = pos_in;
+    let mut i: usize = 0;
+    while i < 5 {
+        let mut j: usize = 0;
+        while j < 2 {
+            pos = emit_rate_config(out, pos, nums[i], dens[i], srs[j]);
+            j += 1;
+        }
+        i += 1;
+    }
+    pos
+}
+
+fn fill_cos_pcm(pcm: &mut [i16], n: usize, k0_num: i64, k0_den: i64, amp: i64) {
+    if n == 0 || k0_den == 0 {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        let angle = ((i as i64) * k0_num * TURN_Q16) / ((n as i64) * k0_den);
+        pcm[i] = ((cos_q16(angle) * amp) / 65536) as i16;
+        i += 1;
+    }
+}
+
+fn emit_fft_case(
+    out: &mut [u8], pos_in: usize, arena: &mut PageArena,
+    n: usize, k0_num: i64, k0_den: i64, hann: bool,
+) -> usize {
+    let p_pcm = arena.alloc_typed::<i16>(n);
+    let p_re = arena.alloc_typed::<i64>(n);
+    let p_im = arena.alloc_typed::<i64>(n);
+    let half = n / 2;
+    let p_mags = arena.alloc_typed::<i64>(half);
+    let pcm = unsafe { view_mut(p_pcm, n) };
+    let re = unsafe { view_mut(p_re, n) };
+    let im = unsafe { view_mut(p_im, n) };
+    let mags = unsafe { view_mut(p_mags, half) };
+    fill_cos_pcm(pcm, n, k0_num, k0_den, 32767);
+    let pcm_ro = unsafe { view(p_pcm as *const i16, n) };
+    let re_ro = unsafe { view(p_re as *const i64, n) };
+    let im_ro = unsafe { view(p_im as *const i64, n) };
+    let _ok1 = load_hann_q16(pcm_ro, re, im, hann);
+    let _ok2 = fft_radix2_q16(re, im);
+    let _ok3 = fft_magnitudes_q16(re_ro, im_ro, mags, half);
+    let mut pos = put_i64_le(out, pos_in, n as i64);
+    pos = put_i64_le(out, pos, k0_num);
+    pos = put_i64_le(out, pos, k0_den);
+    pos = put_i64_le(out, pos, if hann { 1 } else { 0 });
+    pos = emit_arr_i16(out, pos, pcm, n);
+    emit_arr_i64(out, pos, mags, half)
+}
+
+fn emit_unit_cos(out: &mut [u8], pos_in: usize, arena: &mut PageArena) -> usize {
+    let n = 256;
+    if n == 0 {
+        return pos_in;
+    }
+    let p_re = arena.alloc_typed::<i64>(n);
+    let p_im = arena.alloc_typed::<i64>(n);
+    let p_mags = arena.alloc_typed::<i64>(n / 2);
+    let re = unsafe { view_mut(p_re, n) };
+    let im = unsafe { view_mut(p_im, n) };
+    let mags = unsafe { view_mut(p_mags, n / 2) };
+    let mut i: usize = 0;
+    while i < n {
+        let angle = ((i as i64) * TURN_Q16) / (n as i64);
+        re[i] = cos_q16(angle) / (n as i64);
+        im[i] = 0;
+        i += 1;
+    }
+    let _ok1 = fft_radix2_q16(re, im);
+    let re_ro = unsafe { view(p_re as *const i64, n) };
+    let im_ro = unsafe { view(p_im as *const i64, n) };
+    let _ok2 = fft_magnitudes_q16(re_ro, im_ro, mags, n / 2);
+    let mut best_bin: i64 = 0;
+    let mut best_val: i64 = -1;
+    i = 0;
+    while i < n / 2 {
+        if mags[i] > best_val {
+            best_val = mags[i];
+            best_bin = i as i64;
+        }
+        i += 1;
+    }
+    let mut pos = put_i64_le(out, pos_in, best_bin);
+    pos = put_i64_le(out, pos, best_val);
+    put_i64_le(out, pos, mags[16])
+}
+
+fn emit_visualize(out: &mut [u8], pos_in: usize, arena: &mut PageArena) -> usize {
+    let n = 256;
+    let p_pcm = arena.alloc_typed::<i16>(n);
+    let p_re = arena.alloc_typed::<i64>(n);
+    let p_im = arena.alloc_typed::<i64>(n);
+    let p_mags = arena.alloc_typed::<i64>(n / 2);
+    let pcm = unsafe { view_mut(p_pcm, n) };
+    let re = unsafe { view_mut(p_re, n) };
+    let im = unsafe { view_mut(p_im, n) };
+    let mags = unsafe { view_mut(p_mags, n / 2) };
+    fill_cos_pcm(pcm, n, 16, 1, 32767);
+    let pcm_ro = unsafe { view(p_pcm as *const i16, n) };
+    let _ok1 = load_hann_q16(pcm_ro, re, im, true);
+    let _ok2 = fft_radix2_q16(re, im);
+    let re_ro = unsafe { view(p_re as *const i64, n) };
+    let im_ro = unsafe { view(p_im as *const i64, n) };
+    let _ok3 = fft_magnitudes_q16(re_ro, im_ro, mags, n / 2);
+    let mags_ro = unsafe { view(p_mags as *const i64, n / 2) };
+    let bins = 64;
+    let p_o1 = arena.alloc_typed::<i64>(bins);
+    let p_o2 = arena.alloc_typed::<i64>(bins);
+    let p_prev = arena.alloc_typed::<i64>(bins);
+    let o1 = unsafe { view_mut(p_o1, bins) };
+    let o2 = unsafe { view_mut(p_o2, bins) };
+    let prev = unsafe { view_mut(p_prev, bins) };
+    let mut k: usize = 0;
+    while k < bins {
+        prev[k] = 0; o1[k] = 0; o2[k] = 0;
+        k += 1;
+    }
+    visualize_audio(mags_ro, bins, o1, 32768, prev);
+    visualize_audio(mags_ro, bins, o2, 32768, prev);
+    let p_peaks = arena.alloc_typed::<i16>(16);
+    let p_avg = arena.alloc_typed::<i64>(16);
+    let peaks = unsafe { view_mut(p_peaks, 16) };
+    let avg = unsafe { view_mut(p_avg, 16) };
+    let _p1 = waveform_peaks(pcm_ro, peaks);
+    let _p2 = waveform_avg_abs_q16(pcm_ro, avg);
+    let mut pos = put_i64_le(out, pos_in, bins as i64);
+    pos = emit_arr_i64(out, pos, o1, bins);
+    pos = emit_arr_i64(out, pos, o2, bins);
+    pos = emit_arr_i16_as_i64(out, pos, peaks, 16);
+    emit_arr_i64(out, pos, avg, 16)
+}
+
+fn emit_fft(out: &mut [u8], pos_in: usize, arena: &mut PageArena) -> usize {
+    let mut pos = emit_fft_case(out, pos_in, arena, 256, 16, 1, false);
+    pos = emit_fft_case(out, pos, arena, 256, 16, 1, true);
+    pos = emit_fft_case(out, pos, arena, 1024, 373, 10, true);
+    pos = emit_fft_case(out, pos, arena, 4096, 256, 1, true);
+    pos = emit_unit_cos(out, pos, arena);
+    emit_visualize(out, pos, arena)
+}
+
+fn emit_pan_volume(out: &mut [u8], pos_in: usize) -> usize {
+    let pans: [i64; 5] = [-65536, -32768, 0, 32768, 65536];
+    let mut pos = pos_in;
+    let mut i: usize = 0;
+    while i < 5 {
+        let (l, r) = pan_gains_q16(pans[i]);
+        pos = put_i64_le(out, pos, l);
+        pos = put_i64_le(out, pos, r);
+        i += 1;
+    }
+    let curve: [i64; 3] = [0, 65536, 131072];
+    let positions: [i64; 5] = [0, 32768, 65536, 98304, 196608];
+    i = 0;
+    while i < 5 {
+        let v = volume_at_frame_q16(&curve, positions[i]);
+        pos = put_i64_le(out, pos, v);
+        i += 1;
+    }
+    pos
+}
+
+fn emit_mix_tracks(out: &mut [u8], pos_in: usize, arena: &mut PageArena) -> usize {
+    let flat: [i64; 1] = [65536];
+    let p_bus = arena.alloc_typed::<i64>(256);
+    let p_pa = arena.alloc_typed::<i16>(64);
+    let p_pb = arena.alloc_typed::<i16>(128);
+    let bus = unsafe { view_mut(p_bus, 256) };
+    let pa = unsafe { view_mut(p_pa, 64) };
+    let pb = unsafe { view_mut(p_pb, 128) };
+    let mut i: usize = 0;
+    while i < 256 {
+        bus[i] = 0;
+        i += 1;
+    }
+    i = 0;
+    while i < 64 {
+        pa[i] = 1000;
+        i += 1;
+    }
+    i = 0;
+    while i < 128 {
+        pb[i] = 2000;
+        i += 1;
+    }
+    let pa_ro = unsafe { view(p_pa as *const i16, 64) };
+    let pb_ro = unsafe { view(p_pb as *const i16, 128) };
+    let _m1 = mix_pcm_track(pa_ro, bus, 0, 0, 0, 65536, false, &flat, 65536, -65536, 48000, 24, 1);
+    let _m2 = mix_pcm_track(pb_ro, bus, 0, 0, 0, 65536, false, &flat, 65536, 65536, 48000, 24, 1);
+    emit_arr_i64(out, pos_in, bus, 256)
+}
+
+fn emit_rate_tracks(out: &mut [u8], pos_in: usize, arena: &mut PageArena) -> usize {
+    let flat: [i64; 1] = [65536];
+    let p_pc = arena.alloc_typed::<i16>(64);
+    let p_b2 = arena.alloc_typed::<i64>(64);
+    let p_b3 = arena.alloc_typed::<i64>(16);
+    let pc = unsafe { view_mut(p_pc, 64) };
+    let b2 = unsafe { view_mut(p_b2, 64) };
+    let b3 = unsafe { view_mut(p_b3, 16) };
+    let mut i: usize = 0;
+    while i < 64 {
+        pc[i] = ((i as i64) * 100) as i16;
+        b2[i] = 0;
+        i += 1;
+    }
+    i = 0;
+    while i < 16 {
+        b3[i] = 0;
+        i += 1;
+    }
+    let pc_ro = unsafe { view(p_pc as *const i16, 64) };
+    let _m1 = mix_pcm_track(pc_ro, b2, 0, 0, 0, 131072, false, &flat, 65536, -65536, 48000, 24, 1);
+    let _m2 = mix_pcm_track(pc_ro, b3, 0, 0, 0, 98304, false, &flat, 65536, -65536, 48000, 24, 1);
+    let mut pos = emit_arr_i64(out, pos_in, b2, 64);
+    emit_arr_i64(out, pos, b3, 16)
+}
+
+fn fill_hot_sine(bus: &mut [i64], frames: usize) -> (i64, i64) {
+    let amp_in: i64 = 4 * 32767 * 256;
+    let mut mx: i64 = 0;
+    let mut i: usize = 0;
+    while i < frames {
+        let angle = ((i as i64) * 440 * TURN_Q16) / 48000;
+        let v = (cos_q16(angle) * amp_in) / 65536;
+        bus[i * 2] = v;
+        bus[i * 2 + 1] = v;
+        let mut av = v;
+        if av < 0 {
+            av = -av;
+        }
+        if av > mx {
+            mx = av;
+        }
+        i += 1;
+    }
+    (amp_in, mx)
+}
+
+fn emit_limiter(out: &mut [u8], pos_in: usize, arena: &mut PageArena) -> usize {
+    let frames = 512;
+    let p_bus = arena.alloc_typed::<i64>(frames * 2);
+    let bus = unsafe { view_mut(p_bus, frames * 2) };
+    let (amp_in_val, max_in_val) = fill_hot_sine(bus, frames);
+    let threshold: i64 = 25000 * 256;
+    apply_limiter_q824(bus, threshold, 65536);
+    let p_i16 = arena.alloc_typed::<i16>(frames * 2);
+    let i16out = unsafe { view_mut(p_i16, frames * 2) };
+    let mut max_bus: i64 = 0;
+    let mut peak_i16: i64 = 0;
+    let mut i: usize = 0;
+    while i < frames * 2 {
+        let mut av = bus[i];
+        if av < 0 {
+            av = -av;
+        }
+        if av > max_bus {
+            max_bus = av;
+        }
+        let s = q824_to_i16_sat(bus[i]);
+        i16out[i] = s;
+        let mut asv = s as i64;
+        if asv < 0 {
+            asv = -asv;
+        }
+        if asv > peak_i16 {
+            peak_i16 = asv;
+        }
+        i += 1;
+    }
+    let mut pos = put_i64_le(out, pos_in, threshold);
+    pos = put_i64_le(out, pos, amp_in_val);
+    pos = put_i64_le(out, pos, max_in_val);
+    pos = put_i64_le(out, pos, max_bus);
+    pos = put_i64_le(out, pos, peak_i16);
+    emit_arr_i16(out, pos, i16out, frames * 2)
+}
+
+fn emit_resampler(out: &mut [u8], pos_in: usize, arena: &mut PageArena) -> usize {
+    let p_in = arena.alloc_typed::<i16>(512);
+    let p_lin = arena.alloc_typed::<i16>(256);
+    let p_sinc = arena.alloc_typed::<i16>(1024);
+    let pcm_in = unsafe { view_mut(p_in, 512) };
+    let lin_out = unsafe { view_mut(p_lin, 256) };
+    let sinc_out = unsafe { view_mut(p_sinc, 1024) };
+    let mut i: usize = 0;
+    while i < 512 {
+        let angle = ((i as i64) * 440 * TURN_Q16) / 16000;
+        pcm_in[i] = ((cos_q16(angle) * 28000) / 65536) as i16;
+        i += 1;
+    }
+    let pcm_ro = unsafe { view(p_in as *const i16, 512) };
+    let _l1 = resample_linear_i16(pcm_ro, lin_out, 512, 256);
+    let _l2 = resample_sinc8_i16(pcm_ro, sinc_out, 512, 1024);
+    let mut pos = put_i64_le(out, pos_in, 512);
+    pos = emit_arr_i16(out, pos, pcm_in, 512);
+    pos = put_i64_le(out, pos, 256);
+    pos = emit_arr_i16(out, pos, lin_out, 256);
+    pos = put_i64_le(out, pos, 1024);
+    emit_arr_i16(out, pos, sinc_out, 1024)
+}
+
+fn emit_wsola(out: &mut [u8], pos_in: usize, arena: &mut PageArena) -> usize {
+    let in_len = 8000;
+    let out_cap = 16000;
+    let p_in = arena.alloc_typed::<i16>(in_len);
+    let p_out = arena.alloc_typed::<i16>(out_cap);
+    let pcm_in = unsafe { view_mut(p_in, in_len) };
+    let pcm_out = unsafe { view_mut(p_out, out_cap) };
+    let mut i: usize = 0;
+    while i < in_len {
+        let angle = ((i as i64) * 440 * TURN_Q16) / 16000;
+        pcm_in[i] = ((cos_q16(angle) * 20000) / 65536) as i16;
+        i += 1;
+    }
+    let pcm_ro = unsafe { view(p_in as *const i16, in_len) };
+    let n = wsola_stretch(pcm_ro, pcm_out, 131072, 256, 128);
+    let mut pos = put_i64_le(out, pos_in, in_len as i64);
+    pos = put_i64_le(out, pos, n as i64);
+    emit_arr_i16(out, pos, pcm_out, n)
+}
+
+fn emit_mixer(out: &mut [u8], pos_in: usize, arena: &mut PageArena) -> usize {
+    let mut pos = emit_pan_volume(out, pos_in);
+    pos = emit_mix_tracks(out, pos, arena);
+    pos = emit_rate_tracks(out, pos, arena);
+    pos = emit_limiter(out, pos, arena);
+    pos = emit_resampler(out, pos, arena);
+    emit_wsola(out, pos, arena)
+}
+
+fn emit_caption_result(
+    out: &mut [u8], pos_in: usize, res: CapParseResult, toks: &mut [CaptionTok], pool: &mut [u8],
+) -> usize {
+    let mut pos = put_i64_le(out, pos_in, res.count as i64);
+    pos = put_i64_le(out, pos, res.pool_len as i64);
+    pos = put_i64_le(out, pos, if res.ok { 1 } else { 0 });
+    let mut i: usize = 0;
+    while i < res.count {
+        let t = toks[i];
+        pos = put_i64_le(out, pos, t.start_ms);
+        pos = put_i64_le(out, pos, t.end_ms);
+        pos = put_i64_le(out, pos, t.str_off as i64);
+        pos = put_i64_le(out, pos, t.str_len as i64);
+        pos = put_i64_le(out, pos, t.conf_q16 as i64);
+        i += 1;
+    }
+    emit_arr_bytes(out, pos, pool, res.pool_len)
+}
+
+fn opt_idx_i64(v: Option<usize>) -> i64 {
+    match v {
+        Some(i) => i as i64,
+        None => -1,
+    }
+}
+
+fn emit_srt_tests(out: &mut [u8], pos_in: usize, arena: &mut PageArena) -> usize {
+    let p_toks = arena.alloc_typed::<CaptionTok>(8);
+    let p_pool = arena.alloc_typed::<u8>(256);
+    let toks = unsafe { view_mut(p_toks, 8) };
+    let pool = unsafe { view_mut(p_pool, 256) };
+    let res = parse_srt(
+        b"1\r\n00:00:00,500 --> 00:00:02,250\r\nHello <i>world</i>\r\nsecond line\r\n\r\n2\n00:00:02.000   -->    00:00:03.000\nText two\n",
+        toks, pool,
+    );
+    let mut pos = emit_caption_result(out, pos_in, res, toks, pool);
+    let packed = unsafe { view(p_toks as *const CaptionTok, res.count) };
+    let pool_ro = unsafe { view(p_pool as *const u8, res.pool_len) };
+    let p_ser = arena.alloc_typed::<u8>(512);
+    let serbuf = unsafe { view_mut(p_ser, 512) };
+    let ser_len = serialize_srt(packed, pool_ro, serbuf);
+    pos = put_i64_le(out, pos, ser_len as i64);
+    pos = emit_arr_bytes(out, pos, serbuf, ser_len);
+    let sers = unsafe { view(p_ser as *const u8, ser_len) };
+    let p_toks2 = arena.alloc_typed::<CaptionTok>(8);
+    let p_pool2 = arena.alloc_typed::<u8>(256);
+    let toks2 = unsafe { view_mut(p_toks2, 8) };
+    let pool2 = unsafe { view_mut(p_pool2, 256) };
+    let res2 = parse_srt(sers, toks2, pool2);
+    emit_caption_result(out, pos, res2, toks2, pool2)
+}
+
+fn emit_generated_srt(out: &mut [u8], pos_in: usize, arena: &mut PageArena, n: usize) -> usize {
+    let cap = n * 64 + 64;
+    let p_in = arena.alloc_typed::<u8>(cap);
+    let inbuf = unsafe { view_mut(p_in, cap) };
+    let in_len = build_srt_cues(inbuf, n);
+    let input = unsafe { view(p_in as *const u8, in_len) };
+    let p_toks = arena.alloc_typed::<CaptionTok>(n);
+    let p_pool = arena.alloc_typed::<u8>(n * 16 + 64);
+    let toks = unsafe { view_mut(p_toks, n) };
+    let pool = unsafe { view_mut(p_pool, n * 16 + 64) };
+    let res = parse_srt(input, toks, pool);
+    emit_caption_result(out, pos_in, res, toks, pool)
+}
+
+fn emit_vtt_tests(out: &mut [u8], pos_in: usize, arena: &mut PageArena) -> usize {
+    let p_toks = arena.alloc_typed::<CaptionTok>(8);
+    let p_pool = arena.alloc_typed::<u8>(128);
+    let toks = unsafe { view_mut(p_toks, 8) };
+    let pool = unsafe { view_mut(p_pool, 128) };
+    let res = parse_vtt(
+        b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello <00:00:01.500>world <00:00:02.250>again\n",
+        toks, pool,
+    );
+    let mut pos = emit_caption_result(out, pos_in, res, toks, pool);
+    let packed = unsafe { view(p_toks as *const CaptionTok, res.count) };
+    let times: [i64; 8] = [999, 1000, 1499, 1500, 2249, 2250, 2999, 3000];
+    let mut i: usize = 0;
+    while i < 8 {
+        pos = put_i64_le(out, pos, opt_idx_i64(active_token(packed, times[i])));
+        i += 1;
+    }
+    let p_toks2 = arena.alloc_typed::<CaptionTok>(8);
+    let p_pool2 = arena.alloc_typed::<u8>(128);
+    let toks2 = unsafe { view_mut(p_toks2, 8) };
+    let pool2 = unsafe { view_mut(p_pool2, 128) };
+    let res2 = parse_vtt(
+        b"WEBVTT\n\nNOTE comment\n\ncue-id\n00:01.000 --> 00:03.000\n<c>alpha</c> <00:01.500><c>beta</c> gamma\n",
+        toks2, pool2,
+    );
+    emit_caption_result(out, pos, res2, toks2, pool2)
+}
+
+fn emit_word_table_tests(out: &mut [u8], pos_in: usize, arena: &mut PageArena) -> usize {
+    let starts: [i64; 3] = [100, 600, 950];
+    let ends: [i64; 3] = [500, 900, 1200];
+    let offs: [u32; 4] = [0, 3, 6, 11];
+    let p_toks = arena.alloc_typed::<CaptionTok>(4);
+    let p_pool = arena.alloc_typed::<u8>(32);
+    let toks = unsafe { view_mut(p_toks, 4) };
+    let pool = unsafe { view_mut(p_pool, 32) };
+    let res = tokens_from_word_table(&starts, &ends, b"onetwothree", &offs, toks, pool);
+    let mut pos = emit_caption_result(out, pos_in, res, toks, pool);
+    let packed = unsafe { view(p_toks as *const CaptionTok, res.count) };
+    let times: [i64; 8] = [99, 100, 499, 500, 600, 900, 950, 1200];
+    let mut i: usize = 0;
+    while i < 8 {
+        pos = put_i64_le(out, pos, opt_idx_i64(active_token(packed, times[i])));
+        i += 1;
+    }
+    pos
+}
+
+fn emit_page_queries(
+    out: &mut [u8], pos_in: usize, packed: &[CaptionTok], pages: &[TikTokPage],
+) -> usize {
+    let atimes: [i64; 9] = [0, 999, 1000, 1050, 2049, 2050, 3150, 3400, 4000];
+    let mut pos = pos_in;
+    let mut i: usize = 0;
+    while i < 9 {
+        pos = put_i64_le(out, pos, opt_idx_i64(active_page(pages, atimes[i])));
+        i += 1;
+    }
+    let gtimes: [i64; 6] = [0, 249, 250, 350, 949, 950];
+    i = 0;
+    while i < 6 {
+        let pg = pages[0];
+        pos = put_i64_le(out, pos, opt_idx_i64(active_token_in_page(packed, pg, gtimes[i])));
+        i += 1;
+    }
+    let htimes: [i64; 6] = [1050, 1299, 1300, 1400, 1999, 2000];
+    i = 0;
+    while i < 6 {
+        let pg = pages[1];
+        pos = put_i64_le(out, pos, opt_idx_i64(active_token_in_page(packed, pg, htimes[i])));
+        i += 1;
+    }
+    pos
+}
+
+fn emit_page_tests(out: &mut [u8], pos_in: usize, arena: &mut PageArena) -> usize {
+    let starts: [i64; 10] = [0, 350, 700, 1050, 1400, 1750, 2100, 2450, 2800, 3150];
+    let ends: [i64; 10] = [250, 600, 950, 1300, 1650, 2000, 2350, 2700, 3050, 3400];
+    let offs: [u32; 11] = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20];
+    let p_toks = arena.alloc_typed::<CaptionTok>(10);
+    let p_pool = arena.alloc_typed::<u8>(64);
+    let toks = unsafe { view_mut(p_toks, 10) };
+    let pool = unsafe { view_mut(p_pool, 64) };
+    let res = tokens_from_word_table(&starts, &ends, b"w0w1w2w3w4w5w6w7w8w9", &offs, toks, pool);
+    let packed = unsafe { view(p_toks as *const CaptionTok, res.count) };
+    let pool_ro = unsafe { view(p_pool as *const u8, res.pool_len) };
+    let p_pages = arena.alloc_typed::<TikTokPage>(16);
+    let p_pbuf = arena.alloc_typed::<u8>(16);
+    let pages = unsafe { view_mut(p_pages, 16) };
+    let pbuf = unsafe { view_mut(p_pbuf, 16) };
+    let pres = create_tiktok_pages(packed, pool_ro, pages, pbuf, 1000);
+    let pages_ro = unsafe { view(p_pages as *const TikTokPage, 16) };
+    let mut pos = put_i64_le(out, pos_in, pres.count as i64);
+    pos = put_i64_le(out, pos, if pres.ok { 1 } else { 0 });
+    let mut i: usize = 0;
+    while i < 8 {
+        if i < pres.count {
+            let pg = pages[i];
+            pos = put_i64_le(out, pos, pg.start_ms);
+            pos = put_i64_le(out, pos, pg.end_ms);
+            pos = put_i64_le(out, pos, pg.tok_start as i64);
+            pos = put_i64_le(out, pos, pg.tok_count as i64);
+        } else {
+            pos = put_i64_le(out, pos, 0);
+            pos = put_i64_le(out, pos, 0);
+            pos = put_i64_le(out, pos, 0);
+            pos = put_i64_le(out, pos, 0);
+        }
+        i += 1;
+    }
+    emit_page_queries(out, pos, packed, pages_ro)
+}
+
+fn emit_captions(out: &mut [u8], pos_in: usize, arena: &mut PageArena) -> usize {
+    let mut pos = emit_srt_tests(out, pos_in, arena);
+    pos = emit_generated_srt(out, pos, arena, 50);
+    pos = emit_generated_srt(out, pos, arena, 400);
+    pos = emit_vtt_tests(out, pos, arena);
+    pos = emit_word_table_tests(out, pos, arena);
+    emit_page_tests(out, pos, arena)
+}
+
+fn main() -> u8 {
+    let mut arena = PageArena::with_slab_bytes(1048576);
+    let ob = arena.alloc_bytes(1048576);
+    let out = unsafe { byte_slice(ob) };
+    let mut pos: usize = 0;
+    pos = put_u32_le(out, pos, 0x44535034u32);
+    pos = emit_rates(out, pos);
+    pos = emit_fft(out, pos, &mut arena);
+    pos = emit_mixer(out, pos, &mut arena);
+    pos = emit_captions(out, pos, &mut arena);
+    let out_base = out.as_mut_ptr() as *const u8;
+    let mut written: usize = 0;
+    while written < pos {
+        let chunk = unsafe { view(out_base.add(written), pos - written) };
+        match write(1, chunk) {
+            Ok(n) => {
+                if n == 0 {
+                    return 1;
+                }
+                written += n;
+            }
+            Err(_) => {
+                return 1;
+            }
+        }
+    }
+    if !arena.ok() {
+        return 2;
+    }
+    0
+}

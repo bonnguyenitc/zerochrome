@@ -1,0 +1,388 @@
+//! Pure-Rattle SFNT / TrueType / TTC table directory and metric-table parsers.
+//!
+//! All readers are big-endian with explicit bounds checks; out-of-range reads
+//! return 0 instead of trapping. Only `glyf`-flavoured TrueType fonts
+//! (`0x00010000` or `true`) expose outlines; CFF `OTTO` fonts still report
+//! metrics and a clear `SFNT_KIND_CFF` kind.
+
+pub const SFNT_INVALID_OFFSET: u32 = 4294967295;
+pub const SFNT_KIND_INVALID: u32 = 0;
+pub const SFNT_KIND_GLYF: u32 = 1;
+pub const SFNT_KIND_CFF: u32 = 2;
+
+pub const TAG_HEAD: u32 = 1751474532;
+pub const TAG_MAXP: u32 = 1835104368;
+pub const TAG_HHEA: u32 = 1751672161;
+pub const TAG_HMTX: u32 = 1752003704;
+pub const TAG_LOCA: u32 = 1819239265;
+pub const TAG_GLYF: u32 = 1735162214;
+pub const TAG_CMAP: u32 = 1668112752;
+pub const TAG_KERN: u32 = 1801810542;
+pub const TAG_CFF: u32 = 1128678944;
+pub const TAG_NAME: u32 = 1851878757;
+
+#[total]
+pub fn read_be_u8(bytes: &[u8], off: usize) -> u32 {
+    if off >= bytes.len() {
+        return 0;
+    }
+    bytes[off] as u32
+}
+
+#[total]
+pub fn read_be_u16(bytes: &[u8], off: usize) -> u32 {
+    if off >= bytes.len() || bytes.len() - off < 2 {
+        return 0;
+    }
+    let hi = bytes[off] as u32;
+    let lo = bytes[off + 1] as u32;
+    (hi << 8) | lo
+}
+
+#[total]
+pub fn read_be_u32(bytes: &[u8], off: usize) -> u32 {
+    if off >= bytes.len() || bytes.len() - off < 4 {
+        return 0;
+    }
+    let b0 = bytes[off] as u32;
+    let b1 = bytes[off + 1] as u32;
+    let b2 = bytes[off + 2] as u32;
+    let b3 = bytes[off + 3] as u32;
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+#[total]
+pub fn read_be_i16(bytes: &[u8], off: usize) -> i64 {
+    if off >= bytes.len() || bytes.len() - off < 2 {
+        return 0;
+    }
+    let raw = read_be_u16(bytes, off) as i64;
+    if raw >= 32768 {
+        raw - 65536
+    } else {
+        raw
+    }
+}
+
+#[total]
+pub fn read_be_i8(bytes: &[u8], off: usize) -> i64 {
+    if off >= bytes.len() {
+        return 0;
+    }
+    let raw = bytes[off] as i64;
+    if raw >= 128 {
+        raw - 256
+    } else {
+        raw
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct SfntInfo {
+    pub offset: u32,
+    pub num_tables: u32,
+    pub kind: u32,
+    pub valid: bool,
+}
+
+#[derive(Copy, Clone)]
+pub struct TableRec {
+    pub offset: u32,
+    pub length: u32,
+    pub found: bool,
+}
+
+#[derive(Copy, Clone)]
+pub struct Head {
+    pub valid: bool,
+    pub units_per_em: u32,
+    pub index_to_loc_format: u32,
+    pub xmin: i64,
+    pub ymin: i64,
+    pub xmax: i64,
+    pub ymax: i64,
+}
+
+#[derive(Copy, Clone)]
+pub struct Maxp {
+    pub valid: bool,
+    pub num_glyphs: u32,
+}
+
+#[derive(Copy, Clone)]
+pub struct Hhea {
+    pub valid: bool,
+    pub num_hmetrics: u32,
+    pub ascent: i64,
+    pub descent: i64,
+    pub line_gap: i64,
+}
+
+/// Returns the SFNT table-directory offset for `ttc_index`.
+///
+/// For a TrueType Collection (`ttcf` magic) the offset is read from the TTC
+/// header's offset array; for a plain SFNT file only index 0 is valid.
+#[total]
+pub fn sfnt_offset_for_index(bytes: &[u8], ttc_index: u32) -> u32 {
+    if bytes.len() < 4 {
+        return SFNT_INVALID_OFFSET;
+    }
+    let is_ttc = bytes[0] == 116 && bytes[1] == 116 && bytes[2] == 99 && bytes[3] == 102;
+    if is_ttc {
+        if bytes.len() < 12 {
+            return SFNT_INVALID_OFFSET;
+        }
+        let n = read_be_u32(bytes, 8);
+        if ttc_index >= n || ttc_index > 1024 {
+            return SFNT_INVALID_OFFSET;
+        }
+        let pos = 12usize + (ttc_index as usize) * 4;
+        if pos >= bytes.len() || bytes.len() - pos < 4 {
+            return SFNT_INVALID_OFFSET;
+        }
+        return read_be_u32(bytes, pos);
+    }
+    if ttc_index == 0 {
+        0
+    } else {
+        SFNT_INVALID_OFFSET
+    }
+}
+
+#[total]
+pub fn sfnt_kind_at(bytes: &[u8], off: u32) -> u32 {
+    let magic = read_be_u32(bytes, off as usize);
+    if magic == 65536 || magic == 1953658213 {
+        return SFNT_KIND_GLYF;
+    }
+    if magic == 1330926671 {
+        return SFNT_KIND_CFF;
+    }
+    SFNT_KIND_INVALID
+}
+
+#[total]
+pub fn sfnt_info(bytes: &[u8], ttc_index: u32) -> SfntInfo {
+    let off = sfnt_offset_for_index(bytes, ttc_index);
+    if off == SFNT_INVALID_OFFSET {
+        return SfntInfo { offset: off, num_tables: 0, kind: SFNT_KIND_INVALID, valid: false };
+    }
+    let o = off as usize;
+    if o >= bytes.len() || bytes.len() - o < 12 {
+        return SfntInfo { offset: off, num_tables: 0, kind: SFNT_KIND_INVALID, valid: false };
+    }
+    let kind = sfnt_kind_at(bytes, off);
+    let num_tables = read_be_u16(bytes, o + 12);
+    let dir_end = (off as u64) + 12 + (num_tables as u64) * 16;
+    let valid = kind != SFNT_KIND_INVALID && num_tables > 0 && dir_end <= bytes.len() as u64;
+    SfntInfo { offset: off, num_tables, kind, valid }
+}
+
+/// Finds a table record by 4-byte big-endian tag (e.g. `TAG_HEAD`) in the
+/// SFNT directory starting at `sfnt_off`.
+#[total]
+pub fn find_table(bytes: &[u8], sfnt_off: u32, tag: u32) -> TableRec {
+    let base_off = (sfnt_off as usize) + 12;
+    let num = read_be_u16(bytes, base_off);
+    let mut i: u32 = 0;
+    while i < num && i < 4096 {
+        let p = base_off + (i as usize) * 16;
+        if p >= bytes.len() || bytes.len() - p < 16 {
+            break;
+        }
+        if read_be_u32(bytes, p) == tag {
+            return TableRec {
+                offset: read_be_u32(bytes, p + 8),
+                length: read_be_u32(bytes, p + 12),
+                found: true,
+            };
+        }
+        i += 1;
+    }
+    TableRec { offset: 0, length: 0, found: false }
+}
+
+#[total]
+pub fn parse_head(bytes: &[u8], off: u32) -> Head {
+    let o = off as usize;
+    if o >= bytes.len() || bytes.len() - o < 54 {
+        return Head { valid: false, units_per_em: 0, index_to_loc_format: 0,
+            xmin: 0, ymin: 0, xmax: 0, ymax: 0 };
+    }
+    let upem = read_be_u16(bytes, o + 18);
+    let ilf_raw = read_be_i16(bytes, o + 50);
+    let ilf = if ilf_raw == 0 || ilf_raw == 1 { ilf_raw as u32 } else { 0 };
+    Head {
+        valid: upem > 0,
+        units_per_em: upem,
+        index_to_loc_format: ilf,
+        xmin: read_be_i16(bytes, o + 36),
+        ymin: read_be_i16(bytes, o + 38),
+        xmax: read_be_i16(bytes, o + 40),
+        ymax: read_be_i16(bytes, o + 42),
+    }
+}
+
+#[total]
+pub fn parse_maxp(bytes: &[u8], off: u32) -> Maxp {
+    let o = off as usize;
+    if o >= bytes.len() || bytes.len() - o < 6 {
+        return Maxp { valid: false, num_glyphs: 0 };
+    }
+    Maxp { valid: true, num_glyphs: read_be_u16(bytes, o + 4) }
+}
+
+#[total]
+pub fn parse_hhea(bytes: &[u8], off: u32) -> Hhea {
+    let o = off as usize;
+    if o >= bytes.len() || bytes.len() - o < 36 {
+        return Hhea { valid: false, num_hmetrics: 0, ascent: 0, descent: 0, line_gap: 0 };
+    }
+    Hhea {
+        valid: true,
+        num_hmetrics: read_be_u16(bytes, o + 34),
+        ascent: read_be_i16(bytes, o + 4),
+        descent: read_be_i16(bytes, o + 6),
+        line_gap: read_be_i16(bytes, o + 8),
+    }
+}
+
+/// Horizontal advance width in font units for `gid` (monospaced last-hMetric
+/// fallback when `gid >= num_hmetrics`).
+#[total]
+pub fn advance_width(bytes: &[u8], hmtx_off: u32, num_hmetrics: u32, gid: u32) -> i64 {
+    if num_hmetrics == 0 {
+        return 0;
+    }
+    let idx = if gid < num_hmetrics { gid } else { num_hmetrics - 1 };
+    let pos = (hmtx_off as usize) + (idx as usize) * 4;
+    read_be_u16(bytes, pos) as i64
+}
+
+#[total]
+pub fn lsb(bytes: &[u8], hmtx_off: u32, num_hmetrics: u32, gid: u32) -> i64 {
+    if num_hmetrics == 0 {
+        return 0;
+    }
+    let base = hmtx_off as usize;
+    if gid < num_hmetrics {
+        return read_be_i16(bytes, base + (gid as usize) * 4 + 2);
+    }
+    let pos = base + (num_hmetrics as usize) * 4 + ((gid - num_hmetrics) as usize) * 2;
+    read_be_i16(bytes, pos)
+}
+
+/// Reads one `loca` offset (bytes relative to `glyf`), scaling short format
+/// (`indexToLocFormat == 0`) entries by 2.
+#[total]
+pub fn loca_entry(bytes: &[u8], loca_off: u32, loca_len: u32, loc_fmt: u32, idx: u32) -> u32 {
+    if idx > 65536 {
+        return SFNT_INVALID_OFFSET;
+    }
+    let base = loca_off as usize;
+    let rel = if loc_fmt == 0 { (idx as usize) * 2 } else { (idx as usize) * 4 };
+    let need = if loc_fmt == 0 { 2usize } else { 4usize };
+    if rel + need > loca_len as usize {
+        return SFNT_INVALID_OFFSET;
+    }
+    let pos = base + rel;
+    if pos >= bytes.len() || bytes.len() - pos < need {
+        return SFNT_INVALID_OFFSET;
+    }
+    if loc_fmt == 0 {
+        read_be_u16(bytes, pos) * 2
+    } else {
+        read_be_u32(bytes, pos)
+    }
+}
+
+/// Computes the `(absolute_start, length, ok)` byte range of glyph `gid`'s
+/// `glyf` record. Empty glyphs (start == end) are valid and have length 0.
+#[total]
+pub fn glyph_range(
+    bytes: &[u8],
+    loca_off: u32, loca_len: u32, loc_fmt: u32,
+    glyf_off: u32, num_glyphs: u32, gid: u32,
+) -> (u32, u32, bool) {
+    if gid >= num_glyphs {
+        return (0, 0, false);
+    }
+    let start = loca_entry(bytes, loca_off, loca_len, loc_fmt, gid);
+    let end = loca_entry(bytes, loca_off, loca_len, loc_fmt, gid + 1);
+    if start == SFNT_INVALID_OFFSET || end == SFNT_INVALID_OFFSET || end < start {
+        return (0, 0, false);
+    }
+    let abs_end = (glyf_off as u64) + (end as u64);
+    if abs_end > bytes.len() as u64 {
+        return (0, 0, false);
+    }
+    let abs_start = (glyf_off as u64) + (start as u64);
+    if abs_start > bytes.len() as u64 {
+        return (0, 0, false);
+    }
+    ((glyf_off + start), end - start, true)
+}
+
+/// Binary-searches a sorted `kern` format-0 pair array for `(left_gid, right_gid)`.
+#[total]
+fn kern_search_pairs(
+    bytes: &[u8], pairs_off: usize, n_pairs: u32,
+    left_gid: u32, right_gid: u32,
+) -> i64 {
+    let key = ((left_gid & 65535) << 16) | (right_gid & 65535);
+    let mut lo: u32 = 0;
+    let mut hi: u32 = n_pairs;
+    let mut guard: u32 = 0;
+    while lo < hi && guard < 64 {
+        let mid = lo + (hi - lo) / 2;
+        let p = pairs_off + (mid as usize) * 6;
+        if p >= bytes.len() || bytes.len() - p < 6 {
+            break;
+        }
+        let lk = (read_be_u16(bytes, p) << 16) | read_be_u16(bytes, p + 2);
+        if lk == key {
+            return read_be_i16(bytes, p + 4);
+        }
+        if lk < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+        guard += 1;
+    }
+    0
+}
+
+/// Horizontal kerning adjustment in font units from a Microsoft v0 `kern`
+/// table (format 0 subtables; binary search on sorted pairs).
+#[total]
+pub fn kern_adjust(bytes: &[u8], kern_off: u32, left_gid: u32, right_gid: u32) -> i64 {
+    let base = kern_off as usize;
+    if base >= bytes.len() || bytes.len() - base < 4 {
+        return 0;
+    }
+    if read_be_u16(bytes, base) != 0 {
+        return 0;
+    }
+    let n_tables = read_be_u16(bytes, base + 2);
+    let mut sub = base + 4;
+    let mut t: u32 = 0;
+    while t < n_tables && t < 64 {
+        if sub >= bytes.len() || bytes.len() - sub < 6 {
+            return 0;
+        }
+        let sub_len = read_be_u16(bytes, sub + 2);
+        let coverage = read_be_u16(bytes, sub + 4);
+        let format = coverage >> 8;
+        if format == 0 && bytes.len() - sub >= 14 {
+            let n_pairs = read_be_u16(bytes, sub + 6);
+            return kern_search_pairs(bytes, sub + 14, n_pairs, left_gid, right_gid);
+        }
+        if sub_len < 6 {
+            return 0;
+        }
+        sub += sub_len as usize;
+        t += 1;
+    }
+    0
+}

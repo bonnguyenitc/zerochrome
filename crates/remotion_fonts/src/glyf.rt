@@ -1,0 +1,734 @@
+//! Pure-Rattle `glyf` outline decoder (simple + composite, all F2Dot14 scale
+//! matrix variants, point-matching alignment) and quadratic-Bezier flattener.
+//!
+//! Decoded point layout in `pts: &mut [i64]` is stride 4 per point:
+//! `[x_q16_font_units, y_q16_font_units, on_curve_flag(0/1), unused]`.
+//! Contour boundaries live in `starts[c]` as absolute point indices.
+
+use crate::sfnt::{glyph_range, read_be_i16, read_be_i8, read_be_u16};
+
+pub const FLATTEN_CURVE_SEGMENTS: i64 = 8;
+
+#[derive(Copy, Clone)]
+pub struct GlyfCtx {
+    pub loca_off: u32,
+    pub loca_len: u32,
+    pub loc_fmt: u32,
+    pub glyf_off: u32,
+    pub num_glyphs: u32,
+}
+
+#[derive(Copy, Clone)]
+pub struct DecodeState {
+    pub n_pts: u32,
+    pub n_contours: u32,
+    pub ok: bool,
+}
+
+#[derive(Copy, Clone)]
+pub struct FlattenResult {
+    pub n_poly: u32,
+    pub n_contours: u32,
+    pub ok: bool,
+}
+
+#[derive(Copy, Clone)]
+pub struct CompSpec {
+    pub flags: u32,
+    pub gid: u32,
+    pub arg1: i64,
+    pub arg2: i64,
+    pub sxx: i64,
+    pub sxy: i64,
+    pub syx: i64,
+    pub syy: i64,
+}
+
+#[total]
+fn bad_state(st: DecodeState) -> DecodeState {
+    DecodeState { n_pts: st.n_pts, n_contours: st.n_contours, ok: false }
+}
+
+#[total]
+fn pt_index_ok(pts: &[i64], p: u32) -> bool {
+    let i = p as usize;
+    if i > 1073741823 {
+        return false;
+    }
+    i * 4 + 1 < pts.len()
+}
+
+/// Decodes `n_pts` run-length-encoded flags into slot 2 of each point.
+#[total]
+fn decode_flags(
+    bytes: &[u8], mut pos: usize, base: u32, n_pts: u32, pts: &mut [i64],
+) -> (usize, u32, bool) {
+    let mut count: u32 = 0;
+    let mut guard: u32 = 0;
+    while count < n_pts && guard < 65536 {
+        if pos >= bytes.len() {
+            return (pos, count, false);
+        }
+        let flag = bytes[pos];
+        pos += 1;
+        let idx = ((base + count) as usize) * 4 + 2;
+        if idx >= pts.len() {
+            return (pos, count, false);
+        }
+        pts[idx] = flag as i64;
+        count += 1;
+        if (flag & 0x08) != 0 {
+            if pos >= bytes.len() {
+                return (pos, count, false);
+            }
+            let rep = bytes[pos] as u32;
+            pos += 1;
+            let mut r: u32 = 0;
+            while r < rep && count < n_pts {
+                let idx2 = ((base + count) as usize) * 4 + 2;
+                if idx2 >= pts.len() {
+                    return (pos, count, false);
+                }
+                pts[idx2] = flag as i64;
+                count += 1;
+                r += 1;
+            }
+        }
+        guard += 1;
+    }
+    (pos, count, count == n_pts)
+}
+
+#[total]
+fn next_delta(bytes: &[u8], pos: usize, flag: i64, short_bit: i64, same_bit: i64) -> (i64, usize, bool) {
+    if (flag & short_bit) != 0 {
+        if pos >= bytes.len() {
+            return (0, pos, false);
+        }
+        let v = bytes[pos] as i64;
+        let signed = if (flag & same_bit) != 0 { v } else { -v };
+        return (signed, pos + 1, true);
+    }
+    if (flag & same_bit) != 0 {
+        return (0, pos, true);
+    }
+    if pos >= bytes.len() || bytes.len() - pos < 2 {
+        return (0, pos, false);
+    }
+    (read_be_i16(bytes, pos), pos + 2, true)
+}
+
+/// Decodes x coordinate deltas into slot 0 (Q16.16 font units).
+#[total]
+fn decode_coords_x(
+    bytes: &[u8], mut pos: usize, base: u32, n_pts: u32, pts: &mut [i64],
+) -> (usize, bool) {
+    let mut cur: i64 = 0;
+    let mut i: u32 = 0;
+    while i < n_pts {
+        let p = (base + i) as usize;
+        if p * 4 + 2 >= pts.len() {
+            return (pos, false);
+        }
+        let flag = pts[p * 4 + 2];
+        let (dx, np, ok) = next_delta(bytes, pos, flag, 0x02, 0x10);
+        if !ok {
+            return (np, false);
+        }
+        pos = np;
+        cur += dx;
+        pts[p * 4] = cur * 65536;
+        i += 1;
+    }
+    (pos, true)
+}
+
+/// Decodes y coordinate deltas into slot 1 (Q16.16 font units).
+#[total]
+fn decode_coords_y(
+    bytes: &[u8], mut pos: usize, base: u32, n_pts: u32, pts: &mut [i64],
+) -> (usize, bool) {
+    let mut cur: i64 = 0;
+    let mut i: u32 = 0;
+    while i < n_pts {
+        let p = (base + i) as usize;
+        if p * 4 + 2 >= pts.len() {
+            return (pos, false);
+        }
+        let flag = pts[p * 4 + 2];
+        let (dy, np, ok) = next_delta(bytes, pos, flag, 0x04, 0x20);
+        if !ok {
+            return (np, false);
+        }
+        pos = np;
+        cur += dy;
+        pts[p * 4 + 1] = cur * 65536;
+        i += 1;
+    }
+    (pos, true)
+}
+
+/// Replaces raw flag bytes in slot 2 with the final ON_CURVE bit (0/1).
+#[total]
+fn finalize_flags(pts: &mut [i64], base: u32, n_pts: u32) -> bool {
+    let mut i: u32 = 0;
+    while i < n_pts {
+        let idx = ((base + i) as usize) * 4 + 2;
+        if idx >= pts.len() {
+            return false;
+        }
+        let raw = pts[idx];
+        pts[idx] = if (raw & 1) != 0 { 1 } else { 0 };
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn decode_simple_points(
+    bytes: &[u8], flags_pos: usize, base: u32, n_new: u32,
+    pts: &mut [i64],
+) -> (usize, bool) {
+    let (pos1, filled, ok1) = decode_flags(bytes, flags_pos, base, n_new, pts);
+    if !ok1 || filled != n_new {
+        return (pos1, false);
+    }
+    let (pos2, ok2) = decode_coords_x(bytes, pos1, base, n_new, pts);
+    if !ok2 {
+        return (pos2, false);
+    }
+    let (pos3, ok3) = decode_coords_y(bytes, pos2, base, n_new, pts);
+    if !ok3 || !finalize_flags(pts, base, n_new) {
+        return (pos3, false);
+    }
+    (pos3, true)
+}
+
+#[total]
+fn decode_simple_starts(
+    bytes: &[u8], end_off: usize, nc: u32, base: u32, c0: u32,
+    starts: &mut [u32],
+) -> bool {
+    let mut c: u32 = 0;
+    let mut prev: u32 = 0;
+    while c < nc {
+        let out_idx = c0 + c;
+        if (out_idx as usize) >= starts.len() {
+            return false;
+        }
+        starts[out_idx as usize] = base + prev;
+        prev = read_be_u16(bytes, end_off + (c as usize) * 2) + 1;
+        c += 1;
+    }
+    true
+}
+
+#[total]
+fn decode_simple(
+    bytes: &[u8], start: u32, nc: u32, st: DecodeState,
+    pts: &mut [i64], starts: &mut [u32],
+) -> DecodeState {
+    let s = start as usize;
+    if s >= bytes.len() || bytes.len() - s < 12 || nc == 0 || nc > 4096 {
+        return bad_state(st);
+    }
+    let end_off = s + 10;
+    if end_off + (nc as usize) * 2 + 2 > bytes.len() {
+        return bad_state(st);
+    }
+    let last_end = read_be_u16(bytes, end_off + ((nc - 1) as usize) * 2);
+    let n_new = last_end + 1;
+    let base = st.n_pts;
+    if (base + n_new) as usize > pts.len() / 4 || (st.n_contours + nc) as usize > starts.len() {
+        return bad_state(st);
+    }
+    let instr_len = read_be_u16(bytes, end_off + (nc as usize) * 2);
+    let flags_pos = end_off + (nc as usize) * 2 + 2 + (instr_len as usize);
+    if flags_pos > bytes.len() {
+        return bad_state(st);
+    }
+    let (_, okp) = decode_simple_points(bytes, flags_pos, base, n_new, pts);
+    if !okp {
+        return bad_state(st);
+    }
+    if !decode_simple_starts(bytes, end_off, nc, base, st.n_contours, starts) {
+        return bad_state(st);
+    }
+    DecodeState { n_pts: base + n_new, n_contours: st.n_contours + nc, ok: true }
+}
+
+/// Reads component arguments (word/byte, signed XY offsets or unsigned point
+/// indices).
+#[total]
+fn read_comp_args(bytes: &[u8], pos: usize, flags: u32) -> (i64, i64, usize, bool) {
+    let words = (flags & 0x0001) != 0;
+    let xy = (flags & 0x0002) != 0;
+    if words {
+        if pos >= bytes.len() || bytes.len() - pos < 4 {
+            return (0, 0, pos, false);
+        }
+        let a1 = if xy { read_be_i16(bytes, pos) } else { read_be_u16(bytes, pos) as i64 };
+        let a2 = if xy { read_be_i16(bytes, pos + 2) } else { read_be_u16(bytes, pos + 2) as i64 };
+        (a1, a2, pos + 4, true)
+    } else {
+        if pos >= bytes.len() || bytes.len() - pos < 2 {
+            return (0, 0, pos, false);
+        }
+        let a1 = if xy { read_be_i8(bytes, pos) } else { bytes[pos] as i64 };
+        let a2 = if xy { read_be_i8(bytes, pos + 1) } else { bytes[pos + 1] as i64 };
+        (a1, a2, pos + 2, true)
+    }
+}
+
+/// Reads the optional F2Dot14 1x1 / 2x1 / 2x2 scale matrix as Q16.16 values.
+#[total]
+fn read_comp_matrix(
+    bytes: &[u8], pos: usize, flags: u32,
+) -> (i64, i64, i64, i64, usize, bool) {
+    if (flags & 0x0008) != 0 {
+        if pos >= bytes.len() || bytes.len() - pos < 2 {
+            return (0, 0, 0, 0, pos, false);
+        }
+        let s = read_be_i16(bytes, pos) * 4;
+        return (s, 0, 0, s, pos + 2, true);
+    }
+    if (flags & 0x0040) != 0 {
+        if pos >= bytes.len() || bytes.len() - pos < 4 {
+            return (0, 0, 0, 0, pos, false);
+        }
+        let sx = read_be_i16(bytes, pos) * 4;
+        let sy = read_be_i16(bytes, pos + 2) * 4;
+        return (sx, 0, 0, sy, pos + 4, true);
+    }
+    if (flags & 0x0080) != 0 {
+        if pos >= bytes.len() || bytes.len() - pos < 8 {
+            return (0, 0, 0, 0, pos, false);
+        }
+        let xx = read_be_i16(bytes, pos) * 4;
+        let xy = read_be_i16(bytes, pos + 2) * 4;
+        let yx = read_be_i16(bytes, pos + 4) * 4;
+        let yy = read_be_i16(bytes, pos + 6) * 4;
+        return (xx, xy, yx, yy, pos + 8, true);
+    }
+    (65536, 0, 0, 65536, pos, true)
+}
+
+#[total]
+fn read_comp_spec(bytes: &[u8], pos: usize, flags: u32) -> (CompSpec, usize, bool) {
+    if pos >= bytes.len() || bytes.len() - pos < 4 {
+        return (CompSpec { flags, gid: 0, arg1: 0, arg2: 0, sxx: 65536, sxy: 0, syx: 0, syy: 65536 }, pos, false);
+    }
+    let gid = read_be_u16(bytes, pos + 2);
+    let (arg1, arg2, pos_a, ok_a) = read_comp_args(bytes, pos + 4, flags);
+    if !ok_a {
+        return (CompSpec { flags, gid, arg1: 0, arg2: 0, sxx: 65536, sxy: 0, syx: 0, syy: 65536 }, pos_a, false);
+    }
+    let (sxx, sxy, syx, syy, pos_m, ok_m) = read_comp_matrix(bytes, pos_a, flags);
+    let spec = CompSpec { flags, gid, arg1, arg2, sxx, sxy, syx, syy };
+    (spec, pos_m, ok_m)
+}
+
+/// Applies the component affine matrix to points `[base, end)`.
+#[total]
+fn transform_points_range(
+    pts: &mut [i64], base: u32, end: u32, sxx: i64, sxy: i64, syx: i64, syy: i64,
+) -> bool {
+    let mut p = base;
+    while p < end {
+        let i = p as usize;
+        if i * 4 + 1 >= pts.len() {
+            return false;
+        }
+        let x = pts[i * 4];
+        let y = pts[i * 4 + 1];
+        let nx = (x * sxx + y * sxy) >> 16;
+        let ny = (y * syy + x * syx) >> 16;
+        pts[i * 4] = nx;
+        pts[i * 4 + 1] = ny;
+        p += 1;
+    }
+    true
+}
+
+#[total]
+fn translate_points_range(pts: &mut [i64], base: u32, end: u32, dx: i64, dy: i64) -> bool {
+    let mut p = base;
+    while p < end {
+        let i = p as usize;
+        if i * 4 + 1 >= pts.len() {
+            return false;
+        }
+        pts[i * 4] += dx;
+        pts[i * 4 + 1] += dy;
+        p += 1;
+    }
+    true
+}
+
+/// Computes component translation (XY offset or point-match alignment) and
+/// appends the transformed component points to the accumulated outline.
+#[total]
+fn apply_component(
+    bytes: &[u8], ctx: GlyfCtx, spec: CompSpec, depth: u32,
+    st: DecodeState, glyph_base: u32,
+    pts: &mut [i64], starts: &mut [u32],
+) -> DecodeState {
+    let base_pts = st.n_pts;
+    let st2 = decode_glyph(bytes, ctx, spec.gid, depth + 1, st, pts, starts);
+    if !st2.ok {
+        return st2;
+    }
+    let end_pts = st2.n_pts;
+    if !transform_points_range(pts, base_pts, end_pts, spec.sxx, spec.sxy, spec.syx, spec.syy) {
+        return bad_state(st2);
+    }
+    let mut dx: i64 = 0;
+    let mut dy: i64 = 0;
+    if (spec.flags & 0x0002) != 0 {
+        dx = spec.arg1 * 65536;
+        dy = spec.arg2 * 65536;
+    } else if spec.arg1 >= 0 && spec.arg2 >= 0 {
+        let acc_n = base_pts - glyph_base;
+        if (spec.arg1 as u32) < acc_n && (spec.arg2 as u32) < (end_pts - base_pts) {
+            let ai = glyph_base + (spec.arg1 as u32);
+            let ci = base_pts + (spec.arg2 as u32);
+            if pt_index_ok(pts, ai) && pt_index_ok(pts, ci) {
+                dx = pts[(ai as usize) * 4] - pts[(ci as usize) * 4];
+                dy = pts[(ai as usize) * 4 + 1] - pts[(ci as usize) * 4 + 1];
+            }
+        }
+    }
+    if !translate_points_range(pts, base_pts, end_pts, dx, dy) {
+        return bad_state(st2);
+    }
+    st2
+}
+
+#[total]
+fn decode_composite(
+    bytes: &[u8], ctx: GlyfCtx, start: u32, depth: u32, st0: DecodeState,
+    pts: &mut [i64], starts: &mut [u32],
+) -> DecodeState {
+    if depth > 8 {
+        return bad_state(st0);
+    }
+    let glyph_base = st0.n_pts;
+    let mut st = st0;
+    let mut pos = (start as usize) + 10;
+    let mut guard: u32 = 0;
+    while guard < 64 {
+        if pos >= bytes.len() || bytes.len() - pos < 4 {
+            return bad_state(st);
+        }
+        let flags = read_be_u16(bytes, pos);
+        let (spec, pos2, ok_s) = read_comp_spec(bytes, pos, flags);
+        if !ok_s {
+            return bad_state(st);
+        }
+        pos = pos2;
+        st = apply_component(bytes, ctx, spec, depth, st, glyph_base, pts, starts);
+        if !st.ok {
+            return st;
+        }
+        if (flags & 0x0020) == 0 {
+            return st;
+        }
+        guard += 1;
+    }
+    st
+}
+
+/// Recursively decodes glyph `gid` (depth guard `<= 8`) appending points and
+/// contours to `pts` / `starts`, starting from state `st`.
+#[total]
+pub fn decode_glyph(
+    bytes: &[u8], ctx: GlyfCtx, gid: u32, depth: u32, st: DecodeState,
+    pts: &mut [i64], starts: &mut [u32],
+) -> DecodeState {
+    if !st.ok || depth > 8 || gid >= ctx.num_glyphs {
+        return bad_state(st);
+    }
+    let (start, len, okr) = glyph_range(
+        bytes, ctx.loca_off, ctx.loca_len, ctx.loc_fmt, ctx.glyf_off, ctx.num_glyphs, gid,
+    );
+    if !okr {
+        return bad_state(st);
+    }
+    if len == 0 {
+        return st;
+    }
+    let s = start as usize;
+    if s >= bytes.len() || bytes.len() - s < 10 {
+        return bad_state(st);
+    }
+    let nc = read_be_i16(bytes, s);
+    if nc == 0 {
+        return st;
+    }
+    if nc > 0 {
+        return decode_simple(bytes, start, nc as u32, st, pts, starts);
+    }
+    decode_composite(bytes, ctx, start, depth, st, pts, starts)
+}
+
+/// Transforms decoded glyph points into canvas pixel Q16.16 coordinates
+/// (y-flipped: `py = baseline - y * scale`).
+#[total]
+pub fn transform_points(
+    pts: &[i64], n_pts: u32, scale_q16: i64, pen_x_q16: i64, baseline_y_q16: i64,
+    out_x: &mut [i64], out_y: &mut [i64],
+) -> bool {
+    if (n_pts as usize) > out_x.len() || (n_pts as usize) > out_y.len() {
+        return false;
+    }
+    if (n_pts as usize) * 4 > pts.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n_pts as usize {
+        let fx = pts[i * 4];
+        let fy = pts[i * 4 + 1];
+        out_x[i] = pen_x_q16 + ((fx * scale_q16) >> 16);
+        out_y[i] = baseline_y_q16 - ((fy * scale_q16) >> 16);
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn on_curve(pts: &[i64], idx: usize) -> bool {
+    if idx > 1073741823 {
+        return false;
+    }
+    let p = idx * 4 + 2;
+    if p >= pts.len() {
+        return false;
+    }
+    pts[p] != 0
+}
+
+#[total]
+fn emit_point(
+    poly_x: &mut [i64], poly_y: &mut [i64], meta: &mut [u32], max_poly: u32,
+    x: i64, y: i64,
+) -> bool {
+    if meta.len() < 2 {
+        return false;
+    }
+    let n = meta[0];
+    if n >= max_poly {
+        return false;
+    }
+    let idx = n as usize;
+    if idx >= poly_x.len() || idx >= poly_y.len() {
+        return false;
+    }
+    poly_x[idx] = x;
+    poly_y[idx] = y;
+    meta[0] = n + 1;
+    true
+}
+
+/// Subdivides a quadratic Bezier `(p0, ctrl, p2)` into 8 line segments
+/// (endpoints at t = 1/8 .. 8/8) using exact integer weights over 64.
+#[total]
+fn emit_quad(
+    poly_x: &mut [i64], poly_y: &mut [i64], meta: &mut [u32], max_poly: u32,
+    x0: i64, y0: i64, cx: i64, cy: i64, x2: i64, y2: i64,
+) -> bool {
+    let mut k: i64 = 1;
+    while k <= FLATTEN_CURVE_SEGMENTS {
+        let a = FLATTEN_CURVE_SEGMENTS - k;
+        let b = k;
+        let w0 = a * a;
+        let w1 = 2 * a * b;
+        let w2 = b * b;
+        let x = (w0 * x0 + w1 * cx + w2 * x2) / 64;
+        let y = (w0 * y0 + w1 * cy + w2 * y2) / 64;
+        if !emit_point(poly_x, poly_y, meta, max_poly, x, y) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Feeds one contour point to the on-curve/off-curve Bezier state machine.
+/// Returns `(ok, cur_x, cur_y, ctrl_x, ctrl_y, have_ctrl)`.
+#[total]
+fn contour_step(
+    px_x: &[i64], px_y: &[i64], pts: &[i64], idx: usize,
+    poly_x: &mut [i64], poly_y: &mut [i64], meta: &mut [u32], max_poly: u32,
+    cur_x: i64, cur_y: i64, ctrl_x: i64, ctrl_y: i64, have_ctrl_in: bool,
+) -> (bool, i64, i64, i64, i64, bool) {
+    let px = px_x[idx];
+    let py = px_y[idx];
+    if on_curve(pts, idx) {
+        if have_ctrl_in {
+            if !emit_quad(poly_x, poly_y, meta, max_poly, cur_x, cur_y, ctrl_x, ctrl_y, px, py) {
+                return (false, cur_x, cur_y, ctrl_x, ctrl_y, false);
+            }
+            return (true, px, py, ctrl_x, ctrl_y, false);
+        }
+        if !emit_point(poly_x, poly_y, meta, max_poly, px, py) {
+            return (false, cur_x, cur_y, ctrl_x, ctrl_y, false);
+        }
+        return (true, px, py, ctrl_x, ctrl_y, false);
+    }
+    if have_ctrl_in {
+        let mx = (ctrl_x + px) / 2;
+        let my = (ctrl_y + py) / 2;
+        if !emit_quad(poly_x, poly_y, meta, max_poly, cur_x, cur_y, ctrl_x, ctrl_y, mx, my) {
+            return (false, cur_x, cur_y, ctrl_x, ctrl_y, false);
+        }
+        return (true, mx, my, px, py, true);
+    }
+    (true, cur_x, cur_y, px, py, true)
+}
+
+/// Walks a contour that has at least one on-curve point, starting at point
+/// `s + k` (cyclic). Emits implied on-curve midpoints between consecutive
+/// off-curve points.
+#[total]
+fn flatten_contour_from_on(
+    px_x: &[i64], px_y: &[i64], pts: &[i64], s: usize, n: usize, k: usize,
+    poly_x: &mut [i64], poly_y: &mut [i64], meta: &mut [u32], max_poly: u32,
+) -> bool {
+    let sx = px_x[s + k];
+    let sy = px_y[s + k];
+    if !emit_point(poly_x, poly_y, meta, max_poly, sx, sy) {
+        return false;
+    }
+    let mut cur_x = sx;
+    let mut cur_y = sy;
+    let mut have_ctrl = false;
+    let mut ctrl_x: i64 = 0;
+    let mut ctrl_y: i64 = 0;
+    let mut j: usize = 1;
+    while j <= n {
+        let idx = s + ((k + j) % n);
+        let (ok, nx, ny, cx, cy, hc) = contour_step(
+            px_x, px_y, pts, idx, poly_x, poly_y, meta, max_poly,
+            cur_x, cur_y, ctrl_x, ctrl_y, have_ctrl,
+        );
+        if !ok {
+            return false;
+        }
+        cur_x = nx;
+        cur_y = ny;
+        ctrl_x = cx;
+        ctrl_y = cy;
+        have_ctrl = hc;
+        j += 1;
+    }
+    true
+}
+
+/// Walks an all-off-curve contour using the implied midpoint of the last and
+/// first points as the synthetic on-curve start.
+#[total]
+fn flatten_contour_all_off(
+    px_x: &[i64], px_y: &[i64], s: usize, n: usize,
+    poly_x: &mut [i64], poly_y: &mut [i64], meta: &mut [u32], max_poly: u32,
+) -> bool {
+    let lx = px_x[s + n - 1];
+    let ly = px_y[s + n - 1];
+    let fx = px_x[s];
+    let fy = px_y[s];
+    let sx = (lx + fx) / 2;
+    let sy = (ly + fy) / 2;
+    if !emit_point(poly_x, poly_y, meta, max_poly, sx, sy) {
+        return false;
+    }
+    let mut cur_x = sx;
+    let mut cur_y = sy;
+    let mut have_ctrl = false;
+    let mut ctrl_x: i64 = 0;
+    let mut ctrl_y: i64 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let px = px_x[s + i];
+        let py = px_y[s + i];
+        if have_ctrl {
+            let mx = (ctrl_x + px) / 2;
+            let my = (ctrl_y + py) / 2;
+            if !emit_quad(poly_x, poly_y, meta, max_poly, cur_x, cur_y, ctrl_x, ctrl_y, mx, my) {
+                return false;
+            }
+            cur_x = mx;
+            cur_y = my;
+            ctrl_x = px;
+            ctrl_y = py;
+        } else {
+            ctrl_x = px;
+            ctrl_y = py;
+            have_ctrl = true;
+        }
+        i += 1;
+    }
+    if have_ctrl {
+        return emit_quad(poly_x, poly_y, meta, max_poly, cur_x, cur_y, ctrl_x, ctrl_y, sx, sy);
+    }
+    true
+}
+
+#[total]
+fn flatten_one_contour(
+    px_x: &[i64], px_y: &[i64], pts: &[i64], s: usize, e: usize,
+    poly_x: &mut [i64], poly_y: &mut [i64], meta: &mut [u32], max_poly: u32,
+) -> bool {
+    let n = e - s;
+    if n == 0 {
+        return true;
+    }
+    let mut k: usize = 0;
+    let mut found = false;
+    while k < n {
+        if on_curve(pts, s + k) {
+            found = true;
+            break;
+        }
+        k += 1;
+    }
+    if found {
+        return flatten_contour_from_on(px_x, px_y, pts, s, n, k, poly_x, poly_y, meta, max_poly);
+    }
+    flatten_contour_all_off(px_x, px_y, s, n, poly_x, poly_y, meta, max_poly)
+}
+
+/// Flattens all decoded contours into polygon vertices (`poly_x`, `poly_y`)
+/// and per-contour start offsets (`poly_starts`). `meta[0]` receives the
+/// polygon vertex count, `meta[1]` the emitted contour count.
+#[total]
+pub fn flatten_contours(
+    px_x: &[i64], px_y: &[i64], pts: &[i64], n_pts: u32,
+    starts: &[u32], n_contours: u32,
+    poly_x: &mut [i64], poly_y: &mut [i64], poly_starts: &mut [u32],
+    meta: &mut [u32], max_poly: u32,
+) -> FlattenResult {
+    if meta.len() < 2 || (n_contours as usize) > starts.len() || (n_pts as usize) > px_x.len() {
+        return FlattenResult { n_poly: 0, n_contours: 0, ok: false };
+    }
+    if (n_pts as usize) > px_y.len() {
+        return FlattenResult { n_poly: 0, n_contours: 0, ok: false };
+    }
+    meta[0] = 0;
+    meta[1] = 0;
+    let mut c: u32 = 0;
+    while c < n_contours {
+        let s = starts[c as usize];
+        let e = if c + 1 < n_contours { starts[(c + 1) as usize] } else { n_pts };
+        if s < e && e <= n_pts {
+            if (meta[1] as usize) >= poly_starts.len() {
+                return FlattenResult { n_poly: meta[0], n_contours: meta[1], ok: false };
+            }
+            poly_starts[meta[1] as usize] = meta[0];
+            meta[1] = meta[1] + 1;
+            if !flatten_one_contour(px_x, px_y, pts, s as usize, e as usize, poly_x, poly_y, meta, max_poly) {
+                return FlattenResult { n_poly: meta[0], n_contours: meta[1], ok: false };
+            }
+        }
+        c += 1;
+    }
+    FlattenResult { n_poly: meta[0], n_contours: meta[1], ok: true }
+}

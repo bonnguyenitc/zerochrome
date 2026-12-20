@@ -1,0 +1,17 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub pixel_offset : ℕ → ℕ → ℕ → ℕ
+pixel_offset w x y = (y * w + x) * 3
+
+abbrev pub blend_u8 : ℕ → ℕ → ℕ → ℕ
+blend_u8 dst src alpha = (dst * (255 - alpha) + src * alpha + 127) / 255
+
+abbrev pub clip_end : ℕ → ℕ → ℕ → ℕ
+clip_end x len bound = min (x + len) bound
+
+abbrev pub wipe_select {ℓ} : {A : Type ℓ} → A → A → ℕ → ℕ → A
+wipe_select a b x threshold = cond (ltb x threshold) a b

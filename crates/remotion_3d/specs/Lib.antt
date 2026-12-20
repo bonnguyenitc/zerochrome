@@ -1,0 +1,16 @@
+-- Crate-level formal specifications for remotion_3d.
+
+from RattleGenerated.Prelude use
+    cond, leb, min, ℕ, ◌*◌, ◌+◌, ◌/◌
+
+abbrev pub shade_u8 : ℕ → ℕ → ℕ → ℕ
+shade_u8 base intensity spec = min ((base * intensity) / 65536 + spec) 255
+
+abbrev pub persp_denom : ℕ → ℕ → ℕ
+persp_denom z cam_z = z + cam_z
+
+abbrev pub depth_swap : ℕ → ℕ → ℕ × ℕ
+depth_swap a b = cond (leb a b) (a, b) (b, a)
+
+abbrev pub lambert_clamp : ℕ → ℕ
+lambert_clamp d = min d 65536

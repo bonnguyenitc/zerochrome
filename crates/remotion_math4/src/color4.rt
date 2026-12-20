@@ -1,0 +1,853 @@
+//! CSS color parser (#hex, rgb/rgba, hsl/hsla, named) and Remotion interpolateColors
+//! port with Srgb / LinearRgb / Hsl / Oklch interpolation spaces (QG: Q24 internals).
+
+use crate::m4math::{
+    ONE_Q24, SCALE_Q16, PI_Q24, HALF_PI_Q24, mul_q24, div_q24, clamp_i64, sqrt_q24, sin_cos_q24,
+    atan2_q24, cbrt_q24, pow_q24,
+};
+
+const HALF_Q24: i64 = 8388608;
+const SIXTH_Q24: i64 = 2796203;
+const THIRD_Q24: i64 = 5592405;
+const TWO_THIRDS_Q24: i64 = 11184811;
+const Q12_92: i64 = 216761631;
+const Q00031308: i64 = 52526;
+const Q004045: i64 = 678638;
+const Q1055: i64 = 17699963;
+const Q0055: i64 = 922747;
+const Q2_4: i64 = 40265318;
+const QINV24: i64 = 6990507;
+const VAL255_Q24: i64 = 4278190080;
+const R255_Q16: i64 = 16711680;
+const P100_Q16: i64 = 6553600;
+const DEG360_Q24: i64 = 6039797760;
+
+// OKLab matrices (Bjorn Ottosson, Q24.24)
+const OK1: i64 = 6649445;
+const OK2: i64 = 3620586;
+const OK3: i64 = -1771025;
+const OK4: i64 = -1071295;
+const OK5: i64 = -1501295;
+const OK6: i64 = -21667532;
+const OK7: i64 = 68396375;
+const OK8: i64 = -55494192;
+const OK9: i64 = 3875032;
+const OK10: i64 = -21280858;
+const OK11: i64 = 43784464;
+const OK12: i64 = -5726389;
+const OK13: i64 = -70399;
+const OK14: i64 = -11801406;
+const OK15: i64 = 28649021;
+const L2O1: i64 = 6915929;
+const L2O2: i64 = 8998167;
+const L2O3: i64 = 863121;
+const L2O4: i64 = 3555151;
+const L2O5: i64 = 11420243;
+const L2O6: i64 = 1801822;
+const L2O7: i64 = 1481469;
+const L2O8: i64 = 4726458;
+const L2O9: i64 = 10569289;
+const L2O10: i64 = 3530836;
+const L2O11: i64 = 13314697;
+const L2O12: i64 = -68318;
+const L2O13: i64 = 33185308;
+const L2O14: i64 = -40745016;
+const L2O15: i64 = 7559708;
+const L2O16: i64 = 434598;
+const L2O17: i64 = 13132731;
+const L2O18: i64 = -13567328;
+
+#[total]
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+#[total]
+fn starts_with_bytes(s: &[u8], lit: &[u8]) -> bool {
+    if s.len() < lit.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < lit.len() {
+        if s[i] != lit[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn is_space_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+#[total]
+fn skip_ws(s: &[u8], start: usize) -> usize {
+    let mut p = start;
+    while p < s.len() && is_space_byte(s[p]) {
+        p += 1;
+    }
+    p
+}
+
+#[total]
+fn skip_sep(s: &[u8], start: usize) -> usize {
+    let mut p = skip_ws(s, start);
+    if p < s.len() && s[p] == b',' {
+        p += 1;
+    }
+    skip_ws(s, p)
+}
+
+#[total]
+fn skip_pct_space(s: &[u8], start: usize) -> usize {
+    let mut p = start;
+    while p < s.len() && (s[p] == b'%' || is_space_byte(s[p])) {
+        p += 1;
+    }
+    p
+}
+
+#[total]
+fn parse_num_q16(s: &[u8], start: usize) -> (i64, usize) {
+    let mut p = skip_ws(s, start);
+    let mut neg = false;
+    if p < s.len() && (s[p] == b'-' || s[p] == b'+') {
+        neg = s[p] == b'-';
+        p += 1;
+    }
+    let mut ip: i64 = 0;
+    let mut digits: i64 = 0;
+    while p < s.len() && s[p] >= b'0' && s[p] <= b'9' && digits < 9 {
+        ip = ip * 10 + ((s[p] - b'0') as i64);
+        p += 1;
+        digits += 1;
+    }
+    let mut fq: i64 = 0;
+    let mut fscale: i64 = 1;
+    let mut fd: i64 = 0;
+    if p < s.len() && s[p] == b'.' {
+        p += 1;
+        while p < s.len() && s[p] >= b'0' && s[p] <= b'9' && fd < 6 {
+            fq = fq * 10 + ((s[p] - b'0') as i64);
+            fscale *= 10;
+            p += 1;
+            fd += 1;
+        }
+    }
+    let mut val = ip * SCALE_Q16 + (fq * SCALE_Q16) / fscale;
+    if neg {
+        val = -val;
+    }
+    (val, p)
+}
+
+#[total]
+fn hex_nibble_low(s: &[u8], idx: usize) -> u8 {
+    let b = s[idx];
+    let v = if b >= b'A' && b <= b'F' { b + 32 } else { b };
+    if v >= b'0' && v <= b'9' {
+        v - b'0'
+    } else if v >= b'a' && v <= b'f' {
+        v - b'a' + 10
+    } else {
+        0
+    }
+}
+
+#[total]
+fn parse_hex_color(s: &[u8]) -> [u8; 4] {
+    let n = s.len() - 1;
+    if n == 3 {
+        let r = hex_nibble_low(s, 1);
+        let g = hex_nibble_low(s, 2);
+        let b = hex_nibble_low(s, 3);
+        return [r * 17, g * 17, b * 17, 255];
+    }
+    if n == 4 {
+        let r = hex_nibble_low(s, 1);
+        let g = hex_nibble_low(s, 2);
+        let b = hex_nibble_low(s, 3);
+        let a = hex_nibble_low(s, 4);
+        return [r * 17, g * 17, b * 17, a * 17];
+    }
+    if n == 6 {
+        let r = hex_nibble_low(s, 1) * 16 + hex_nibble_low(s, 2);
+        let g = hex_nibble_low(s, 3) * 16 + hex_nibble_low(s, 4);
+        let b = hex_nibble_low(s, 5) * 16 + hex_nibble_low(s, 6);
+        return [r, g, b, 255];
+    }
+    if n == 8 {
+        let r = hex_nibble_low(s, 1) * 16 + hex_nibble_low(s, 2);
+        let g = hex_nibble_low(s, 3) * 16 + hex_nibble_low(s, 4);
+        let b = hex_nibble_low(s, 5) * 16 + hex_nibble_low(s, 6);
+        let a = hex_nibble_low(s, 7) * 16 + hex_nibble_low(s, 8);
+        return [r, g, b, a];
+    }
+    [0, 0, 0, 0]
+}
+
+#[total]
+fn named_color_c0(s: &[u8]) -> [u8; 4] {
+    if bytes_eq(s, b"transparent") {
+        return [0, 0, 0, 0];
+    }
+    if bytes_eq(s, b"black") {
+        return [0, 0, 0, 255];
+    }
+    if bytes_eq(s, b"white") {
+        return [255, 255, 255, 255];
+    }
+    if bytes_eq(s, b"red") {
+        return [255, 0, 0, 255];
+    }
+    if bytes_eq(s, b"green") {
+        return [0, 128, 0, 255];
+    }
+    if bytes_eq(s, b"lime") {
+        return [0, 255, 0, 255];
+    }
+    if bytes_eq(s, b"blue") {
+        return [0, 0, 255, 255];
+    }
+    if bytes_eq(s, b"yellow") {
+        return [255, 255, 0, 255];
+    }
+    [0, 0, 0, 0]
+}
+
+#[total]
+fn named_color_c1(s: &[u8]) -> [u8; 4] {
+    if bytes_eq(s, b"cyan") {
+        return [0, 255, 255, 255];
+    }
+    if bytes_eq(s, b"aqua") {
+        return [0, 255, 255, 255];
+    }
+    if bytes_eq(s, b"magenta") {
+        return [255, 0, 255, 255];
+    }
+    if bytes_eq(s, b"fuchsia") {
+        return [255, 0, 255, 255];
+    }
+    if bytes_eq(s, b"gray") {
+        return [128, 128, 128, 255];
+    }
+    if bytes_eq(s, b"grey") {
+        return [128, 128, 128, 255];
+    }
+    if bytes_eq(s, b"silver") {
+        return [192, 192, 192, 255];
+    }
+    if bytes_eq(s, b"maroon") {
+        return [128, 0, 0, 255];
+    }
+    [0, 0, 0, 0]
+}
+
+#[total]
+fn named_color_c2(s: &[u8]) -> [u8; 4] {
+    if bytes_eq(s, b"olive") {
+        return [128, 128, 0, 255];
+    }
+    if bytes_eq(s, b"purple") {
+        return [128, 0, 128, 255];
+    }
+    if bytes_eq(s, b"teal") {
+        return [0, 128, 128, 255];
+    }
+    if bytes_eq(s, b"navy") {
+        return [0, 0, 128, 255];
+    }
+    if bytes_eq(s, b"orange") {
+        return [255, 165, 0, 255];
+    }
+    if bytes_eq(s, b"pink") {
+        return [255, 192, 203, 255];
+    }
+    if bytes_eq(s, b"brown") {
+        return [165, 42, 42, 255];
+    }
+    if bytes_eq(s, b"gold") {
+        return [255, 215, 0, 255];
+    }
+    [0, 0, 0, 0]
+}
+
+#[total]
+fn named_color_c3(s: &[u8]) -> [u8; 4] {
+    if bytes_eq(s, b"indigo") {
+        return [75, 0, 130, 255];
+    }
+    if bytes_eq(s, b"violet") {
+        return [238, 130, 238, 255];
+    }
+    if bytes_eq(s, b"rebeccapurple") {
+        return [102, 51, 153, 255];
+    }
+    if bytes_eq(s, b"tomato") {
+        return [255, 99, 71, 255];
+    }
+    if bytes_eq(s, b"coral") {
+        return [255, 127, 80, 255];
+    }
+    if bytes_eq(s, b"crimson") {
+        return [220, 20, 60, 255];
+    }
+    if bytes_eq(s, b"darkblue") {
+        return [0, 0, 139, 255];
+    }
+    if bytes_eq(s, b"lightblue") {
+        return [173, 216, 230, 255];
+    }
+    [0, 0, 0, 0]
+}
+
+#[total]
+fn named_color_c4(s: &[u8]) -> [u8; 4] {
+    if bytes_eq(s, b"skyblue") {
+        return [135, 206, 235, 255];
+    }
+    if bytes_eq(s, b"steelblue") {
+        return [70, 130, 180, 255];
+    }
+    if bytes_eq(s, b"aliceblue") {
+        return [240, 248, 255, 255];
+    }
+    if bytes_eq(s, b"aquamarine") {
+        return [127, 255, 212, 255];
+    }
+    if bytes_eq(s, b"chocolate") {
+        return [210, 105, 30, 255];
+    }
+    if bytes_eq(s, b"hotpink") {
+        return [255, 105, 180, 255];
+    }
+    if bytes_eq(s, b"khaki") {
+        return [240, 230, 140, 255];
+    }
+    if bytes_eq(s, b"lavender") {
+        return [230, 230, 250, 255];
+    }
+    [0, 0, 0, 0]
+}
+
+#[total]
+fn named_color_c5(s: &[u8]) -> [u8; 4] {
+    if bytes_eq(s, b"plum") {
+        return [221, 160, 221, 255];
+    }
+    if bytes_eq(s, b"salmon") {
+        return [250, 128, 114, 255];
+    }
+    if bytes_eq(s, b"turquoise") {
+        return [64, 224, 208, 255];
+    }
+    if bytes_eq(s, b"beige") {
+        return [245, 245, 220, 255];
+    }
+    if bytes_eq(s, b"ivory") {
+        return [255, 255, 240, 255];
+    }
+    if bytes_eq(s, b"tan") {
+        return [210, 180, 140, 255];
+    }
+    if bytes_eq(s, b"orchid") {
+        return [218, 112, 214, 255];
+    }
+    if bytes_eq(s, b"dodgerblue") {
+        return [30, 144, 255, 255];
+    }
+    [0, 0, 0, 0]
+}
+
+#[total]
+fn named_color_c6(s: &[u8]) -> [u8; 4] {
+    if bytes_eq(s, b"forestgreen") {
+        return [34, 139, 34, 255];
+    }
+    if bytes_eq(s, b"goldenrod") {
+        return [218, 165, 32, 255];
+    }
+    if bytes_eq(s, b"midnightblue") {
+        return [25, 25, 112, 255];
+    }
+    if bytes_eq(s, b"whitesmoke") {
+        return [245, 245, 245, 255];
+    }
+    [0, 0, 0, 0]
+}
+#[total]
+fn parse255_q16(raw: i64) -> u8 {
+    if raw <= 0 {
+        return 0;
+    }
+    if raw >= R255_Q16 {
+        return 255;
+    }
+    ((raw + 32768) / SCALE_Q16) as u8
+}
+
+#[total]
+fn alpha_q16_to_u8(raw: i64) -> u8 {
+    let c = clamp_i64(raw, 0, SCALE_Q16);
+    if c <= 0 {
+        return 0;
+    }
+    ((c * 255 + 32768) / SCALE_Q16) as u8
+}
+
+#[total]
+fn hue_q16_to_turns_q24(raw: i64) -> i64 {
+    let deg24 = raw * 256;
+    let m = deg24 % DEG360_Q24;
+    let p = if m < 0 { m + DEG360_Q24 } else { m };
+    p / 360
+}
+
+#[total]
+fn pct_q16_to_frac_q24(raw: i64) -> i64 {
+    let c = clamp_i64(raw, 0, P100_Q16);
+    (c * 256) / 100
+}
+
+#[total]
+fn parse_rgb_color(s: &[u8], start: usize, has_alpha: bool) -> [u8; 4] {
+    let (rraw, p1) = parse_num_q16(s, start);
+    let (graw, p2) = parse_num_q16(s, skip_sep(s, p1));
+    let (braw, p3) = parse_num_q16(s, skip_sep(s, p2));
+    let mut a: u8 = 255;
+    if has_alpha {
+        let (araw, _p4) = parse_num_q16(s, skip_sep(s, p3));
+        a = alpha_q16_to_u8(araw);
+    }
+    [parse255_q16(rraw), parse255_q16(graw), parse255_q16(braw), a]
+}
+
+#[total]
+fn hue2rgb_q24(p: i64, q: i64, t_in: i64) -> i64 {
+    let mut t = t_in;
+    if t < 0 {
+        t += ONE_Q24;
+    }
+    if t > ONE_Q24 {
+        t -= ONE_Q24;
+    }
+    if t < SIXTH_Q24 {
+        return p + mul_q24(q - p, 6 * t);
+    }
+    if t < HALF_Q24 {
+        return q;
+    }
+    if t < TWO_THIRDS_Q24 {
+        let d = mul_q24(q - p, TWO_THIRDS_Q24 - t);
+        return p + 6 * d;
+    }
+    p
+}
+
+#[total]
+fn hsl_to_rgb_bytes(h: i64, s: i64, l: i64) -> [u8; 4] {
+    let q = if l < HALF_Q24 {
+        mul_q24(l, ONE_Q24 + s)
+    } else {
+        l + s - mul_q24(l, s)
+    };
+    let p = 2 * l - q;
+    let r = hue2rgb_q24(p, q, h + THIRD_Q24);
+    let g = hue2rgb_q24(p, q, h);
+    let b = hue2rgb_q24(p, q, h - THIRD_Q24);
+    [q24_to_byte_q(r), q24_to_byte_q(g), q24_to_byte_q(b), 255]
+}
+
+#[total]
+fn parse_hsl_color(s: &[u8], start: usize, has_alpha: bool) -> [u8; 4] {
+    let (hraw, p1) = parse_num_q16(s, start);
+    let (sraw, p2) = parse_num_q16(s, skip_sep(s, p1));
+    let p2b = skip_pct_space(s, p2);
+    let (lraw, p3) = parse_num_q16(s, skip_sep(s, p2b));
+    let p3b = skip_pct_space(s, p3);
+    let mut a: u8 = 255;
+    if has_alpha {
+        let (araw, _p4) = parse_num_q16(s, skip_sep(s, p3b));
+        a = alpha_q16_to_u8(araw);
+    }
+    let h = hue_q16_to_turns_q24(hraw);
+    let sf = pct_q16_to_frac_q24(sraw);
+    let lf = pct_q16_to_frac_q24(lraw);
+    let rgb = hsl_to_rgb_bytes(h, sf, lf);
+    [rgb[0], rgb[1], rgb[2], a]
+}
+
+#[total]
+fn named_color_lookup(ls: &[u8]) -> [u8; 4] {
+    let mut c = named_color_c0(ls);
+    if c[3] != 0 {
+        return c;
+    }
+    c = named_color_c1(ls);
+    if c[3] != 0 {
+        return c;
+    }
+    c = named_color_c2(ls);
+    if c[3] != 0 {
+        return c;
+    }
+    c = named_color_c3(ls);
+    if c[3] != 0 {
+        return c;
+    }
+    c = named_color_c4(ls);
+    if c[3] != 0 {
+        return c;
+    }
+    c = named_color_c5(ls);
+    if c[3] != 0 {
+        return c;
+    }
+    c = named_color_c6(ls);
+    if c[3] != 0 {
+        return c;
+    }
+    [0, 0, 0, 0]
+}
+
+#[total]
+pub fn parse_color_rgba(s: &[u8]) -> [u8; 4] {
+    if s.len() == 0 {
+        return [0, 0, 0, 0];
+    }
+    if s[0] == b'#' {
+        return parse_hex_color(s);
+    }
+    let mut low = [0u8; 40];
+    let n = if s.len() < 40 { s.len() } else { 40 };
+    let mut i: usize = 0;
+    while i < n {
+        low[i] = lower_byte(s[i]);
+        i += 1;
+    }
+    let ls = low.split_at(n).0;
+    if bytes_eq(ls, b"transparent") {
+        return [0, 0, 0, 0];
+    }
+    let nc = named_color_lookup(ls);
+    if nc[3] != 0 {
+        return nc;
+    }
+    if starts_with_bytes(ls, b"rgba(") {
+        return parse_rgb_color(s, 5, true);
+    }
+    if starts_with_bytes(ls, b"rgb(") {
+        return parse_rgb_color(s, 4, false);
+    }
+    if starts_with_bytes(ls, b"hsla(") {
+        return parse_hsl_color(s, 5, true);
+    }
+    if starts_with_bytes(ls, b"hsl(") {
+        return parse_hsl_color(s, 4, false);
+    }
+    [0, 0, 0, 0]
+}
+
+#[total]
+fn byte_to_q24(b: u8) -> i64 {
+    ((b as i64) * ONE_Q24) / 255
+}
+
+#[total]
+fn q24_to_byte_q(v: i64) -> u8 {
+    if v <= 0 {
+        return 0;
+    }
+    if v >= ONE_Q24 {
+        return 255;
+    }
+    ((v * 255 + HALF_Q24) / ONE_Q24) as u8
+}
+
+#[total]
+fn srgb_to_linear(c_in: i64) -> i64 {
+    let c = clamp_i64(c_in, 0, ONE_Q24);
+    if c <= Q004045 {
+        return div_q24(c, Q12_92);
+    }
+    let t = div_q24(c + Q0055, Q1055);
+    pow_q24(t, Q2_4)
+}
+
+#[total]
+fn linear_to_srgb(c: i64) -> i64 {
+    if c <= Q00031308 {
+        return mul_q24(c, Q12_92);
+    }
+    let cc = clamp_i64(c, 0, ONE_Q24);
+    mul_q24(pow_q24(cc, QINV24), Q1055) - Q0055
+}
+
+#[total]
+fn byte_to_linear_q24(b: u8) -> i64 {
+    srgb_to_linear(byte_to_q24(b))
+}
+
+#[total]
+fn linear_q24_to_byte(v: i64) -> u8 {
+    q24_to_byte_q(linear_to_srgb(v))
+}
+
+#[total]
+fn rgb_bytes_to_hsl(rb: u8, gb: u8, bb: u8) -> (i64, i64, i64) {
+    let r = byte_to_q24(rb);
+    let g = byte_to_q24(gb);
+    let b = byte_to_q24(bb);
+    let mx = if r > g { r } else { g };
+    let maxv = if mx > b { mx } else { b };
+    let mn = if r < g { r } else { g };
+    let minv = if mn < b { mn } else { b };
+    let l = (maxv + minv) / 2;
+    if maxv == minv {
+        return (0, 0, l);
+    }
+    let d = maxv - minv;
+    let s = if l > HALF_Q24 {
+        div_q24(d, 2 * ONE_Q24 - maxv - minv)
+    } else {
+        div_q24(d, maxv + minv)
+    };
+    let mut h = 0;
+    if maxv == r {
+        let t = div_q24(g - b, d);
+        h = (if g < b { t + 6 * ONE_Q24 } else { t }) / 6;
+    } else if maxv == g {
+        h = (div_q24(b - r, d) + 2 * ONE_Q24) / 6;
+    } else {
+        h = (div_q24(r - g, d) + 4 * ONE_Q24) / 6;
+    }
+    (h, s, l)
+}
+
+#[total]
+fn linear_rgb_to_oklab(r: i64, g: i64, b: i64) -> (i64, i64, i64) {
+    let l = mul_q24(L2O1, r) + mul_q24(L2O2, g) + mul_q24(L2O3, b);
+    let m = mul_q24(L2O4, r) + mul_q24(L2O5, g) + mul_q24(L2O6, b);
+    let s = mul_q24(L2O7, r) + mul_q24(L2O8, g) + mul_q24(L2O9, b);
+    let l_ = cbrt_q24(l);
+    let m_ = cbrt_q24(m);
+    let s_ = cbrt_q24(s);
+    let big_l = mul_q24(L2O10, l_) + mul_q24(L2O11, m_) + mul_q24(L2O12, s_);
+    let aa = mul_q24(L2O13, l_) + mul_q24(L2O14, m_) + mul_q24(L2O15, s_);
+    let bb = mul_q24(L2O16, l_) + mul_q24(L2O17, m_) + mul_q24(L2O18, s_);
+    (big_l, aa, bb)
+}
+
+#[total]
+fn oklab_to_linear_rgb(big_l: i64, aa: i64, bb: i64) -> (i64, i64, i64) {
+    let l_ = big_l + mul_q24(OK1, aa) + mul_q24(OK2, bb);
+    let m_ = big_l + mul_q24(OK3, aa) + mul_q24(OK4, bb);
+    let s_ = big_l + mul_q24(OK5, aa) + mul_q24(OK6, bb);
+    let l = mul_q24(mul_q24(l_, l_), l_);
+    let m = mul_q24(mul_q24(m_, m_), m_);
+    let s = mul_q24(mul_q24(s_, s_), s_);
+    let r = mul_q24(OK7, l) + mul_q24(OK8, m) + mul_q24(OK9, s);
+    let g = mul_q24(OK10, l) + mul_q24(OK11, m) + mul_q24(OK12, s);
+    let bl = mul_q24(OK13, l) + mul_q24(OK14, m) + mul_q24(OK15, s);
+    (r, g, bl)
+}
+
+#[total]
+fn rgb_bytes_to_oklch(rb: u8, gb: u8, bb: u8) -> (i64, i64, i64) {
+    let rl = byte_to_linear_q24(rb);
+    let gl = byte_to_linear_q24(gb);
+    let bl = byte_to_linear_q24(bb);
+    let (big_l, aa, bbv) = linear_rgb_to_oklab(rl, gl, bl);
+    let c = sqrt_q24(mul_q24(aa, aa) + mul_q24(bbv, bbv));
+    let h = atan2_q24(bbv, aa);
+    (big_l, c, h)
+}
+
+#[total]
+fn oklch_to_rgb_bytes(big_l: i64, c: i64, h: i64) -> [u8; 4] {
+    let (sin_h, cos_h) = sin_cos_q24(h);
+    let aa = mul_q24(c, cos_h);
+    let bbv = mul_q24(c, sin_h);
+    let (rl, gl, bl) = oklab_to_linear_rgb(big_l, aa, bbv);
+    [linear_q24_to_byte(rl), linear_q24_to_byte(gl), linear_q24_to_byte(bl), 255]
+}
+
+#[total]
+fn lerp_q24(a: i64, b: i64, t: i64) -> i64 {
+    a + mul_q24(b - a, t)
+}
+
+#[total]
+fn lerp_hue_short(a: i64, b: i64, t: i64, period: i64) -> i64 {
+    let half = period / 2;
+    let mut d = b - a;
+    if d > half {
+        d -= period;
+    } else if d < -half {
+        d += period;
+    }
+    a + mul_q24(d, t)
+}
+
+#[total]
+fn interp_byte_lerp(a: u8, b: u8, t_q16: i64) -> u8 {
+    let t = clamp_i64(t_q16, 0, SCALE_Q16);
+    let num = (a as i64) * (SCALE_Q16 - t) + (b as i64) * t + SCALE_Q16 / 2;
+    let v = num / SCALE_Q16;
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+#[total]
+fn interp_space_srgb(c1: [u8; 4], c2: [u8; 4], t_q16: i64) -> [u8; 4] {
+    let r = interp_byte_lerp(c1[0], c2[0], t_q16);
+    let g = interp_byte_lerp(c1[1], c2[1], t_q16);
+    let b = interp_byte_lerp(c1[2], c2[2], t_q16);
+    let a = interp_byte_lerp(c1[3], c2[3], t_q16);
+    [r, g, b, a]
+}
+
+#[total]
+fn interp_space_linear(c1: [u8; 4], c2: [u8; 4], t_q16: i64) -> [u8; 4] {
+    let t = q16_to_t24(clamp_i64(t_q16, 0, SCALE_Q16));
+    let rl = lerp_q24(byte_to_linear_q24(c1[0]), byte_to_linear_q24(c2[0]), t);
+    let gl = lerp_q24(byte_to_linear_q24(c1[1]), byte_to_linear_q24(c2[1]), t);
+    let bl = lerp_q24(byte_to_linear_q24(c1[2]), byte_to_linear_q24(c2[2]), t);
+    let a = interp_byte_lerp(c1[3], c2[3], t_q16);
+    [linear_q24_to_byte(rl), linear_q24_to_byte(gl), linear_q24_to_byte(bl), a]
+}
+
+#[total]
+fn q16_to_t24(t_q16: i64) -> i64 {
+    t_q16 * 256
+}
+
+#[total]
+fn interp_space_hsl(c1: [u8; 4], c2: [u8; 4], t_q16: i64) -> [u8; 4] {
+    let t = q16_to_t24(clamp_i64(t_q16, 0, SCALE_Q16));
+    let (h1, s1, l1) = rgb_bytes_to_hsl(c1[0], c1[1], c1[2]);
+    let (h2, s2, l2) = rgb_bytes_to_hsl(c2[0], c2[1], c2[2]);
+    let h = lerp_hue_short(h1, h2, t, ONE_Q24);
+    let s = lerp_q24(s1, s2, t);
+    let l = lerp_q24(l1, l2, t);
+    let rgb = hsl_to_rgb_bytes(h, s, l);
+    [rgb[0], rgb[1], rgb[2], interp_byte_lerp(c1[3], c2[3], t_q16)]
+}
+
+#[total]
+fn interp_space_oklch(c1: [u8; 4], c2: [u8; 4], t_q16: i64) -> [u8; 4] {
+    let t = q16_to_t24(clamp_i64(t_q16, 0, SCALE_Q16));
+    let (l1, c_1, h1) = rgb_bytes_to_oklch(c1[0], c1[1], c1[2]);
+    let (l2, c_2, h2) = rgb_bytes_to_oklch(c2[0], c2[1], c2[2]);
+    let big_l = lerp_q24(l1, l2, t);
+    let c = lerp_q24(c_1, c_2, t);
+    let h = lerp_hue_short(h1, h2, t, 2 * PI_Q24);
+    let rgb = oklch_to_rgb_bytes(big_l, c, h);
+    [rgb[0], rgb[1], rgb[2], interp_byte_lerp(c1[3], c2[3], t_q16)]
+}
+
+#[total]
+fn interpolate_space(space: u8, c1: [u8; 4], c2: [u8; 4], t_q16: i64) -> [u8; 4] {
+    if space == 1 {
+        interp_space_linear(c1, c2, t_q16)
+    } else if space == 2 {
+        interp_space_hsl(c1, c2, t_q16)
+    } else if space == 3 {
+        interp_space_oklch(c1, c2, t_q16)
+    } else {
+        interp_space_srgb(c1, c2, t_q16)
+    }
+}
+
+#[total]
+fn read_color_at(colors_rgba: &[u8], idx: usize) -> [u8; 4] {
+    let base = idx * 4;
+    if base + 4 > colors_rgba.len() {
+        return [0, 0, 0, 0];
+    }
+    [colors_rgba[base], colors_rgba[base + 1], colors_rgba[base + 2], colors_rgba[base + 3]]
+}
+
+#[total]
+fn color_count_for(inputs_len: usize, colors_len: usize) -> usize {
+    let c = colors_len / 4;
+    if inputs_len < c {
+        inputs_len
+    } else {
+        c
+    }
+}
+
+#[total]
+fn find_color_segment(input: i64, inputs: &[i64], m: usize) -> usize {
+    let mut i: usize = 1;
+    while i + 1 < m {
+        if inputs[i] >= input {
+            break;
+        }
+        i += 1;
+    }
+    i - 1
+}
+
+#[total]
+pub fn interpolate_color_q16(
+    input: i64,
+    inputs: &[i64],
+    colors_rgba: &[u8],
+    space: u8,
+) -> [u8; 4] {
+    let m = color_count_for(inputs.len(), colors_rgba.len());
+    if m == 0 {
+        return [0, 0, 0, 0];
+    }
+    if m == 1 {
+        return read_color_at(colors_rgba, 0);
+    }
+    let seg = find_color_segment(input, inputs, m);
+    let a = inputs[seg];
+    let b = inputs[seg + 1];
+    let mut v = input;
+    if v < a {
+        v = a;
+    }
+    if v > b {
+        v = b;
+    }
+    let t = if b > a { ((v - a) * SCALE_Q16) / (b - a) } else { 0 };
+    let c1 = read_color_at(colors_rgba, seg);
+    let c2 = read_color_at(colors_rgba, seg + 1);
+    interpolate_space(space, c1, c2, t)
+}
+
+#[total]
+pub fn interpolate_color_alpha_lerp(a: u8, b: u8, t_q16: i64) -> u8 {
+    interp_byte_lerp(a, b, t_q16)
+}

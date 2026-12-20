@@ -1,0 +1,16 @@
+RSCENE 4
+# Deliberately Defective Broadcast Scene (Strike F Self-Healing Proof)
+# Defects:
+#  1. Blown-out overexposed BG + clipping GLOW flooding >45% of frame to pure white
+#  2. Clipped / off-margin title violating left & top 5% title-safe boundaries + low contrast on white
+#  3. Low-contrast dark-gray TEXT on dark slate RECT card (WCAG ~1.2:1 FAIL)
+#  4. Two overlapping TEXT lines colliding vertically inside the card
+#  5. Missing opening FADE (abrupt hard start on frame 0)
+CONFIG 1280 720 30 24
+BG 0 24 254 254 255 248 250 255
+GLOW 0 24 640 300 620 255 255 255 255
+RECT 0 24 220 210 220 210 840 310 22 22 26 42 245 0
+TEXT 0 24 210 10 10 5 225 230 242 0 "REMOTION RATTLE LIVE STUDIO"
+TEXT 0 24 640 270 270 4 44 50 68 0 "LOW CONTRAST CARD SUBTITLE"
+TEXT 0 24 640 390 390 4 235 242 255 0 "OVERLAPPING CALLOUT ONE"
+TEXT 0 24 640 400 400 4 125 211 252 0 "OVERLAPPING CALLOUT TWO"

@@ -1,0 +1,329 @@
+//! Pure native Rattle motion-graphics shaders: 3D perspective hexagonal emotion radar,
+//! audio-reactive rounded waveform bars, Fincher backlit rain streaks, 4-point sparkles,
+//! and sweeping white architectural wireframe arcs.
+
+use remotion_animate::fixed::{SCALE, clamp_i64};
+use remotion_animate::trig::{TURN_Q16, sin_q16, cos_q16};
+use remotion_core::random::random_u32;
+use remotion_render::canvas::Canvas;
+use remotion_render::color::{Rgba, BlendMode};
+use remotion_render::shapes::{draw_circle_aa, draw_line, draw_rounded_rect_aa, draw_triangle};
+use crate::cinema::{blend_pixel_additive_fast, draw_pinwheel_orb};
+
+#[total]
+fn proj_hex_pt(
+    cx: i32,
+    cy: i32,
+    radius: i64,
+    idx: usize,
+    scale_pct: i64,
+    yaw_q16: i64,
+    pitch_q16: i64,
+) -> (i32, i32) {
+    let ang = ((idx as i64) * TURN_Q16) / 6 - 16384;
+    let r = (radius * scale_pct) / 100;
+    let lx = (cos_q16(ang) * r) / SCALE;
+    let ly = (sin_q16(ang) * r) / SCALE;
+    let cyw = cos_q16(yaw_q16);
+    let syw = sin_q16(yaw_q16);
+    let cpi = cos_q16(pitch_q16);
+    let spi = sin_q16(pitch_q16);
+    let x1 = (lx * cyw) / SCALE;
+    let z1 = (lx * syw) / SCALE;
+    let y2 = (ly * cpi - z1 * spi) / SCALE;
+    let z2 = (ly * spi + z1 * cpi) / SCALE;
+    let persp = 900 + z2;
+    let denom = if persp < 300 { 300 } else { persp };
+    let px = (cx as i64) + (x1 * 900) / denom;
+    let py = (cy as i64) + (y2 * 900) / denom;
+    (px as i32, py as i32)
+}
+
+#[total]
+fn draw_hex_ring(
+    canvas: &mut Canvas<'_>,
+    cx: i32,
+    cy: i32,
+    radius: i64,
+    scale_pct: i64,
+    yaw_q16: i64,
+    pitch_q16: i64,
+    col: Rgba,
+) {
+    let mut i: usize = 0;
+    while i < 6 {
+        let j = (i + 1) % 6;
+        let (x0, y0) = proj_hex_pt(cx, cy, radius, i, scale_pct, yaw_q16, pitch_q16);
+        let (x1, y1) = proj_hex_pt(cx, cy, radius, j, scale_pct, yaw_q16, pitch_q16);
+        draw_line(canvas, x0, y0, x1, y1, 2, col);
+        i += 1;
+    }
+}
+
+#[total]
+fn emotion_weight_pct(idx: usize, local: u32) -> i64 {
+    let base: [i64; 6] = [88, 64, 58, 72, 62, 54];
+    let phase = (local as i64) * 2600 + (idx as i64) * 11200;
+    let wave = (sin_q16(phase) * 20) / SCALE;
+    let pulse = (cos_q16(phase * 2 / 3) * 10) / SCALE;
+    clamp_i64(base[idx] + wave + pulse, 34, 98)
+}
+
+#[total]
+fn draw_hex_data_poly(
+    canvas: &mut Canvas<'_>,
+    cx: i32,
+    cy: i32,
+    r64: i64,
+    yaw: i64,
+    pitch: i64,
+    local: u32,
+) {
+    let mut pts_x = [0i32; 6];
+    let mut pts_y = [0i32; 6];
+    let mut k: usize = 0;
+    while k < 6 {
+        let w = emotion_weight_pct(k, local);
+        let (px, py) = proj_hex_pt(cx, cy, r64, k, w, yaw, pitch);
+        pts_x[k] = px;
+        pts_y[k] = py;
+        k += 1;
+    }
+    let fill_col = Rgba::rgba(232, 48, 198, 86);
+    let edge_col = Rgba::rgba(255, 110, 236, 235);
+    let mut t: usize = 0;
+    while t < 6 {
+        let n = (t + 1) % 6;
+        draw_triangle(canvas, cx, cy, pts_x[t], pts_y[t], pts_x[n], pts_y[n], fill_col);
+        t += 1;
+    }
+    let mut e: usize = 0;
+    while e < 6 {
+        let n = (e + 1) % 6;
+        draw_line(canvas, pts_x[e], pts_y[e], pts_x[n], pts_y[n], 3, edge_col);
+        draw_circle_aa(canvas, pts_x[e], pts_y[e], 5, Rgba::rgba(255, 224, 255, 245));
+        e += 1;
+    }
+}
+
+#[total]
+pub fn draw_hex_radar(
+    canvas: &mut Canvas<'_>,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    local: u32,
+) {
+    if radius <= 10 {
+        return;
+    }
+    let r64 = radius as i64;
+    let yaw = (sin_q16((local as i64) * 1100) * 5200) / SCALE;
+    let pitch = 3600 + (cos_q16((local as i64) * 850) * 1900) / SCALE;
+    let ring_col = Rgba::rgba(148, 122, 224, 105);
+    let outer_col = Rgba::rgba(182, 152, 248, 155);
+    draw_hex_ring(canvas, cx, cy, r64, 100, yaw, pitch, outer_col);
+    draw_hex_ring(canvas, cx, cy, r64, 68, yaw, pitch, ring_col);
+    draw_hex_ring(canvas, cx, cy, r64, 38, yaw, pitch, ring_col);
+    let mut i: usize = 0;
+    while i < 6 {
+        let (ox, oy) = proj_hex_pt(cx, cy, r64, i, 100, yaw, pitch);
+        draw_line(canvas, cx, cy, ox, oy, 1, Rgba::rgba(138, 108, 212, 85));
+        draw_circle_aa(canvas, ox, oy, 3, Rgba::rgba(220, 200, 255, 195));
+        i += 1;
+    }
+    draw_hex_data_poly(canvas, cx, cy, r64, yaw, pitch, local);
+    let orb_r = if radius / 5 < 16 { 16 } else { radius / 5 };
+    draw_pinwheel_orb(canvas, cx, cy, orb_r, (local as i64) * 2400, 3, 250, 0);
+}
+
+#[total]
+fn bar_color_at(norm_dist: i64) -> (Rgba, Rgba) {
+    let t = clamp_i64(norm_dist, 0, 256);
+    let inv = 256 - t;
+    let r = ((252 * inv + 148 * t) >> 8) as u8;
+    let g = ((248 * inv + 66 * t) >> 8) as u8;
+    let b = ((255 * inv + 244 * t) >> 8) as u8;
+    (Rgba::rgba(r, g, b, 248), Rgba::rgba(156, 72, 255, 58))
+}
+
+#[total]
+pub fn draw_waveform_bars(
+    canvas: &mut Canvas<'_>,
+    cx: i32,
+    cy: i32,
+    width: i32,
+    max_h: i32,
+    local: u32,
+    mode: u8,
+) {
+    let count: i32 = if mode == 0 { 35 } else { 31 };
+    if width < count * 2 || max_h < 6 {
+        return;
+    }
+    let pitch = width / count;
+    let bar_w = if mode == 0 { (pitch * 58) / 100 } else { (pitch * 64) / 100 };
+    let bw = if bar_w < 3 { 3 } else { bar_w };
+    let rad = bw / 2;
+    let start_x = cx - (count * pitch) / 2;
+    let mid = (count / 2) as i64;
+    let mid_div = if mid > 0 { mid } else { 1 };
+    let mut i: i32 = 0;
+    while i < count {
+        let ii = i as i64;
+        let dist = if ii >= mid { ii - mid } else { mid - ii };
+        let norm = (dist * 256) / mid_div;
+        // Speech-organic dome peaking bright white at center (no pinch gap!)
+        let inv_n = 256 - norm;
+        let env = 68 + ((inv_n * 188) >> 8);
+        let ph1 = (local as i64) * 5200 + ii * 14500;
+        let ph2 = (local as i64) * 9400 - ii * 19200;
+        let beat = 195 + (sin_q16((local as i64) * 4400) * 55) / SCALE;
+        let w1 = (sin_q16(ph1) + SCALE) >> 9;
+        let w2 = (cos_q16(ph2) + SCALE) >> 9;
+        let mod_w = 135 + (((w1 * 75 + w2 * 46) >> 8));
+        let amp = (env * mod_w) >> 8;
+        let shaped = (amp * beat) >> 8;
+        let bh_raw = 14 + (((max_h as i64) * shaped) >> 8) as i32;
+        let bh = if bh_raw > max_h { max_h } else { bh_raw };
+        let bx = start_x + i * pitch + (pitch - bw) / 2;
+        let by = cy - bh / 2;
+        let (bar_col, glow_col) = bar_color_at(norm);
+        if mode != 0 {
+            draw_rounded_rect_aa(canvas, bx - 4, by - 5, bw + 8, bh + 10, rad + 4, glow_col);
+        }
+        draw_rounded_rect_aa(canvas, bx, by, bw, bh, rad, bar_col);
+        i += 1;
+    }
+}
+
+#[total]
+pub fn draw_rain_streaks(
+    canvas: &mut Canvas<'_>,
+    local: u32,
+    count: i32,
+    slant: i32,
+    alpha: u8,
+) {
+    if count <= 0 || alpha == 0 || canvas.width == 0 || canvas.height == 0 {
+        return;
+    }
+    let w = canvas.width as i32;
+    let h = canvas.height as i32;
+    let mut i: i32 = 0;
+    while i < count {
+        let h1 = random_u32((i as u32).wrapping_mul(2654435761).wrapping_add(17));
+        let h2 = random_u32(h1.wrapping_mul(2246822519).wrapping_add(97));
+        let near = (h1 & 3) == 0;
+        let speed = if near { 38 } else { 22 };
+        let len = if near { 64 + ((h2 % 40) as i32) } else { 36 + ((h2 % 28) as i32) };
+        let x0 = (((h1 % (w as u32 + 240)) as i32) - 80 - ((local as i32) * slant) / 4) % (w + 240);
+        let sx = if x0 < -80 { x0 + w + 240 } else { x0 };
+        let sy = ((((h2 % (h as u32 + 120)) as i32) + (local as i32) * speed) % (h + 120)) - 60;
+        let dx = -(len * slant) / 100;
+        let a = if near { alpha } else { ((alpha as u32) * 58 / 100) as u8 };
+        let col = if near { Rgba::rgba(218, 226, 255, a) } else { Rgba::rgba(146, 152, 218, a) };
+        let thick = if near { 2 } else { 1 };
+        draw_line(canvas, sx, sy, sx + dx, sy + len, thick, col);
+        i += 1;
+    }
+}
+
+#[total]
+fn draw_star_flare(canvas: &mut Canvas<'_>, cx: i32, cy: i32, rad: i32, col: Rgba, peak_a: u8) {
+    if rad <= 1 || peak_a == 0 {
+        return;
+    }
+    let mut dy: i32 = -rad;
+    while dy <= rad {
+        let ay = (if dy < 0 { -dy } else { dy }) as i64;
+        let mut dx: i32 = -rad;
+        while dx <= rad {
+            let ax = (if dx < 0 { -dx } else { dx }) as i64;
+            let r64 = rad as i64;
+            // Crisp 4-pointed diamond star spike + warm glowing core
+            let spike_h = if ay <= 3 { ((r64 - ax) * (255 - ay * 60)) / r64 } else { 0 };
+            let spike_v = if ax <= 3 { ((r64 - ay) * (255 - ax * 60)) / r64 } else { 0 };
+            let dist2 = ax * ax + ay * ay;
+            let halo_lim = (r64 * r64) / 2;
+            let halo = if dist2 < halo_lim { ((halo_lim - dist2) * 140) / halo_lim } else { 0 };
+            let best = if spike_h > spike_v { spike_h } else { spike_v };
+            let sum = best + halo;
+            if sum > 10 {
+                let clamped = if sum > 255 { 255 } else { sum };
+                let a = ((clamped * (peak_a as i64)) >> 8) as u8;
+                blend_pixel_additive_fast(canvas, cx + dx, cy + dy, col.with_alpha(a));
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
+#[total]
+fn draw_wire_arcs(canvas: &mut Canvas<'_>, local: u32, alpha: u8) {
+    let w = canvas.width as i64;
+    let h = canvas.height as i64;
+    let t = (local as i64) * 1800;
+    let col = Rgba::rgba(248, 248, 255, alpha);
+    let mut curve: i64 = 0;
+    while curve < 4 {
+        let mut s: i64 = 0;
+        let mut px: i32 = 0;
+        let mut py: i32 = 0;
+        while s <= 32 {
+            let u = (s * w) / 32;
+            let base_y = (h * (20 + curve * 20)) / 100;
+            let wave = (sin_q16(s * 2400 + t + curve * 14000) * (h / 7)) / SCALE;
+            let nx = u as i32;
+            let ny = (base_y + wave) as i32;
+            if s > 0 {
+                draw_line(canvas, px, py, nx, ny, 2, col);
+            }
+            px = nx;
+            py = ny;
+            s += 1;
+        }
+        curve += 1;
+    }
+}
+
+#[total]
+pub fn draw_sparkle_field(canvas: &mut Canvas<'_>, local: u32, preset: u8, alpha: u8) {
+    if alpha == 0 {
+        return;
+    }
+    if preset == 2 {
+        draw_wire_arcs(canvas, local, alpha);
+        return;
+    }
+    if preset == 0 {
+        let xs: [i32; 6] = [348, 386, 902, 938, 424, 868];
+        let ys: [i32; 6] = [286, 426, 280, 422, 232, 466];
+        let rs: [i32; 6] = [28, 20, 26, 30, 16, 18];
+        let mut i: usize = 0;
+        while i < 6 {
+            let tw = 165 + (sin_q16((local as i64) * 5800 + (i as i64) * 12500) * 90) / SCALE;
+            let a = clamp_i64(((alpha as i64) * tw) >> 8, 0, 255) as u8;
+            let col = if (i & 1) == 0 { Rgba::rgb(255, 224, 112) } else { Rgba::rgb(255, 246, 206) };
+            draw_star_flare(canvas, xs[i], ys[i], rs[i], col, a);
+            i += 1;
+        }
+        return;
+    }
+    let mut i: u32 = 0;
+    while i < 18 {
+        let h1 = random_u32(i.wrapping_mul(1664525).wrapping_add(1013904223));
+        let ang = ((h1 & 0xFFFF) as i64) + (local as i64) * 280;
+        let rad = 212 + ((h1 >> 16) % 130) as i64;
+        let x = 640 + ((cos_q16(ang) * rad) / SCALE) as i32;
+        let y = 300 + ((sin_q16(ang) * (rad * 84 / 100)) / SCALE) as i32;
+        let tw = 110 + (sin_q16((local as i64) * 7200 + (i as i64) * 8900) * 140) / SCALE;
+        let a = clamp_i64(((alpha as i64) * tw) >> 8, 0, 255) as u8;
+        canvas.blend_pixel_mode(x, y, Rgba::rgba(255, 255, 255, a), BlendMode::Normal);
+        if (i & 3) == 0 {
+            draw_circle_aa(canvas, x, y, 2, Rgba::rgba(255, 245, 255, a));
+        }
+        i += 1;
+    }
+}

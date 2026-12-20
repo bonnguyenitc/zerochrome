@@ -1,0 +1,128 @@
+//! Deterministic Q16.16 fixed-point trigonometry (Bhaskara I) and 2D affine transforms.
+
+use crate::fixed::{SCALE, clamp_i64, mul_q16};
+
+pub const TURN_Q16: i64 = 65536;
+
+const HALF_TURN_Q16: i64 = 32768;
+const QUARTER_TURN_Q16: i64 = 16384;
+
+#[total]
+pub fn sin_q16(angle_turns_q16: i64) -> i64 {
+    let rem = angle_turns_q16 % TURN_Q16;
+    let a = (rem + TURN_Q16) % TURN_Q16;
+    let neg = a >= HALF_TURN_Q16;
+    let u = if neg { a - HALF_TURN_Q16 } else { a };
+    let p = u * (HALF_TURN_Q16 - u);
+    let num = 16 * p * SCALE;
+    let den = 5 * HALF_TURN_Q16 * HALF_TURN_Q16 - 4 * p;
+    let mag = if den == 0 { 0 } else { num / den };
+    let clamped = clamp_i64(mag, 0, SCALE);
+    if neg {
+        -clamped
+    } else {
+        clamped
+    }
+}
+
+#[total]
+pub fn cos_q16(angle_turns_q16: i64) -> i64 {
+    let rem = angle_turns_q16 % TURN_Q16;
+    let a = (rem + TURN_Q16) % TURN_Q16;
+    sin_q16(a + QUARTER_TURN_Q16)
+}
+
+#[derive(Copy, Clone)]
+pub struct Transform2D {
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+    pub d: i64,
+    pub tx: i64,
+    pub ty: i64,
+}
+
+impl Transform2D {
+    #[total]
+    pub fn identity() -> Transform2D {
+        Transform2D {
+            a: SCALE,
+            b: 0,
+            c: 0,
+            d: SCALE,
+            tx: 0,
+            ty: 0,
+        }
+    }
+
+    #[total]
+    pub fn translate(dx: i64, dy: i64) -> Transform2D {
+        Transform2D {
+            a: SCALE,
+            b: 0,
+            c: 0,
+            d: SCALE,
+            tx: dx,
+            ty: dy,
+        }
+    }
+
+    #[total]
+    pub fn scale(sx_q16: i64, sy_q16: i64) -> Transform2D {
+        Transform2D {
+            a: sx_q16,
+            b: 0,
+            c: 0,
+            d: sy_q16,
+            tx: 0,
+            ty: 0,
+        }
+    }
+
+    #[total]
+    pub fn rotate(angle_turns_q16: i64) -> Transform2D {
+        let cs = cos_q16(angle_turns_q16);
+        let sn = sin_q16(angle_turns_q16);
+        Transform2D {
+            a: cs,
+            b: -sn,
+            c: sn,
+            d: cs,
+            tx: 0,
+            ty: 0,
+        }
+    }
+
+    #[total]
+    pub fn compose(self, other: Transform2D) -> Transform2D {
+        Transform2D {
+            a: mul_q16(self.a, other.a) + mul_q16(self.b, other.c),
+            b: mul_q16(self.a, other.b) + mul_q16(self.b, other.d),
+            c: mul_q16(self.c, other.a) + mul_q16(self.d, other.c),
+            d: mul_q16(self.c, other.b) + mul_q16(self.d, other.d),
+            tx: mul_q16(self.a, other.tx) + mul_q16(self.b, other.ty) + self.tx,
+            ty: mul_q16(self.c, other.tx) + mul_q16(self.d, other.ty) + self.ty,
+        }
+    }
+
+    #[total]
+    pub fn apply_i32(&self, x: i32, y: i32) -> (i32, i32) {
+        let xi = x as i64;
+        let yi = y as i64;
+        let nx = (self.a * xi + self.b * yi + self.tx) / SCALE;
+        let ny = (self.c * xi + self.d * yi + self.ty) / SCALE;
+        let cx = clamp_i64(nx, -2147483648, 2147483647) as i32;
+        let cy = clamp_i64(ny, -2147483648, 2147483647) as i32;
+        (cx, cy)
+    }
+
+    #[total]
+    pub fn rotate_around(cx: i32, cy: i32, angle_turns_q16: i64) -> Transform2D {
+        let dx = (cx as i64) * SCALE;
+        let dy = (cy as i64) * SCALE;
+        let t_to = Transform2D::translate(dx, dy);
+        let rot = Transform2D::rotate(angle_turns_q16);
+        let t_back = Transform2D::translate(-dx, -dy);
+        t_to.compose(rot).compose(t_back)
+    }
+}

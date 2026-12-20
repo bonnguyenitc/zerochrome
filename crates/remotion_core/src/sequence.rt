@@ -1,0 +1,153 @@
+//! Timeline primitives: Sequence, Loop, Freeze, and Series scheduling.
+
+#[derive(Copy, Clone)]
+pub struct Sequence {
+    pub from: u32,
+    pub duration_in_frames: u32,
+}
+
+impl Sequence {
+    #[total]
+    pub fn new(from: u32, duration_in_frames: u32) -> Sequence
+        ensures { (result.from ≡ from) × (result.duration_in_frames ≡ duration_in_frames) }
+    {
+        Sequence {
+            from,
+            duration_in_frames,
+        }
+    }
+
+    #[total]
+    pub fn local_frame(&self, global_frame: u32) -> Option<u32>
+        ensures { result ≡ specs.seq_local_frame self.now.from self.now.duration_in_frames global_frame }
+    {
+        if global_frame < self.from {
+            return None;
+        }
+        let local = global_frame - self.from;
+        if local < self.duration_in_frames {
+            Some(local)
+        } else {
+            None
+        }
+    }
+
+    #[total]
+    pub fn is_active(&self, global_frame: u32) -> bool
+        ensures { result ≡ specs.seq_is_active self.now.from self.now.duration_in_frames global_frame }
+    {
+        if global_frame < self.from {
+            return false;
+        }
+        global_frame - self.from < self.duration_in_frames
+    }
+
+    #[total]
+    pub fn end_frame(&self) -> u32
+        ensures { result ≡ min (self.now.from + self.now.duration_in_frames) (2 ^ 32 - 1) }
+    {
+        self.from.saturating_add(self.duration_in_frames)
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct Loop {
+    pub duration_in_frames: u32,
+    pub times: u32,
+}
+
+impl Loop {
+    #[total]
+    pub fn new(duration_in_frames: u32, times: u32) -> Loop
+        ensures { (result.duration_in_frames ≡ duration_in_frames) × (result.times ≡ times) }
+    {
+        Loop {
+            duration_in_frames,
+            times,
+        }
+    }
+
+    #[total]
+    pub fn loop_frame(&self, frame: u32) -> Option<u32>
+        ensures { result ≡ specs.loop_local_frame self.now.duration_in_frames self.now.times frame }
+    {
+        if self.duration_in_frames == 0 {
+            return None;
+        }
+        if self.times > 0 && frame / self.duration_in_frames >= self.times {
+            return None;
+        }
+        Some(frame % self.duration_in_frames)
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct Freeze {
+    pub frame: u32,
+}
+
+impl Freeze {
+    #[total]
+    pub fn new(frame: u32) -> Freeze
+        ensures { result.frame ≡ frame }
+    {
+        Freeze { frame }
+    }
+
+    #[total]
+    pub fn frozen_frame(&self, _global_frame: u32) -> u32
+        ensures { result ≡ self.now.frame }
+    {
+        self.frame
+    }
+}
+
+#[total]
+fn apply_offset(cursor: u32, offset: i32) -> u32 {
+    if offset >= 0 {
+        cursor.saturating_add(offset as u32)
+    } else {
+        let mag = (-(offset as i64)) as u32;
+        cursor.saturating_sub(mag)
+    }
+}
+
+#[total]
+pub fn series_start(durations: &[u32], offsets: &[i32], index: usize) -> u32 {
+    let mut cursor: u32 = 0;
+    let mut i: usize = 0;
+    let limit = if index < durations.len() {
+        index
+    } else {
+        durations.len()
+    };
+    while i < limit {
+        let off = if i < offsets.len() { offsets[i] } else { 0 };
+        let start = apply_offset(cursor, off);
+        cursor = start.saturating_add(durations[i]);
+        i += 1;
+    }
+    if index < offsets.len() {
+        apply_offset(cursor, offsets[index])
+    } else {
+        cursor
+    }
+}
+
+#[total]
+pub fn series_total_duration(durations: &[u32], offsets: &[i32]) -> u32 {
+    let mut cursor: u32 = 0;
+    let mut max_end: u32 = 0;
+    let mut i: usize = 0;
+    while i < durations.len() {
+        let off = if i < offsets.len() { offsets[i] } else { 0 };
+        let start = apply_offset(cursor, off);
+        let end = start.saturating_add(durations[i]);
+        cursor = end;
+        if end > max_end {
+            max_end = end;
+        }
+        i += 1;
+    }
+    max_end
+}

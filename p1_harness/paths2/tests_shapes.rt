@@ -1,0 +1,169 @@
+//! Shape builder stats (`@remotion/shapes` equivalents) emitted as text lines.
+
+use crate::hbuf::{
+    pcms_ptr, segs_ptr, t_flush, t_pair_i, t_pair_s, txt_new,
+};
+use remotion_paths2::{
+    flatten_path, make_circle, make_ellipse, make_heart, make_pie, make_polygon, make_rect,
+    make_rect_rx_ry, make_star, make_triangle, PCmd, Seg2, QTR_Q16, SCALE_Q16,
+    DEFAULT_FLATTEN_TOL_Q16,
+};
+use std::arena::{view_mut, PageArena};
+
+fn shapes_polygon(arena: &mut PageArena) {
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 2048), 2048) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 8192), 8192) };
+    let mut t = txt_new();
+    t_pair_s(&mut t, b"case", b"polygon");
+    let so = make_polygon(cmds, 32, 128 * SCALE_Q16, 128 * SCALE_Q16, 100 * SCALE_Q16, 0);
+    if !so.ok {
+        t_pair_i(&mut t, b"ok", 0);
+        t_flush(&mut t);
+        return;
+    }
+    let c: &[PCmd] = cmds.split_at(so.count).0;
+    let f = flatten_path(c, segs, DEFAULT_FLATTEN_TOL_Q16);
+    let so2 = make_polygon(cmds, 32, 128 * SCALE_Q16, 128 * SCALE_Q16, 100 * SCALE_Q16, 16384);
+    t_pair_i(&mut t, b"cnt", so.count as i64);
+    t_pair_i(&mut t, b"rcnt", so2.count as i64);
+    t_pair_i(&mut t, b"w", so.width);
+    t_pair_i(&mut t, b"h", so.height);
+    t_pair_i(&mut t, b"ox", so.origin_x);
+    t_pair_i(&mut t, b"oy", so.origin_y);
+    t_pair_i(&mut t, b"len", f.total_len);
+    t_pair_i(&mut t, b"ok", 1);
+    t_flush(&mut t);
+}
+
+fn shapes_star(arena: &mut PageArena) {
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 1024), 1024) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 4096), 4096) };
+    let mut t = txt_new();
+    t_pair_s(&mut t, b"case", b"star");
+    let so = make_star(cmds, 40 * SCALE_Q16, 100 * SCALE_Q16, 20, 0);
+    if !so.ok {
+        t_pair_i(&mut t, b"ok", 0);
+        t_flush(&mut t);
+        return;
+    }
+    let c: &[PCmd] = cmds.split_at(so.count).0;
+    let f = flatten_path(c, segs, DEFAULT_FLATTEN_TOL_Q16);
+    let so2 = make_star(cmds, 40 * SCALE_Q16, 100 * SCALE_Q16, 20, 16384);
+    t_pair_i(&mut t, b"cnt", so.count as i64);
+    t_pair_i(&mut t, b"rcnt", so2.count as i64);
+    t_pair_i(&mut t, b"w", so.width);
+    t_pair_i(&mut t, b"h", so.height);
+    t_pair_i(&mut t, b"len", f.total_len);
+    t_pair_i(&mut t, b"ok", 1);
+    t_flush(&mut t);
+}
+
+fn shapes_rect(arena: &mut PageArena) {
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 128), 128) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 8192), 8192) };
+    let mut t = txt_new();
+    t_pair_s(&mut t, b"case", b"rect");
+    let x = 40 * SCALE_Q16;
+    let y = 30 * SCALE_Q16;
+    let w = 160 * SCALE_Q16;
+    let h = 120 * SCALE_Q16;
+    let cr = 24 * SCALE_Q16;
+    let so = make_rect(cmds, x, y, w, h, cr);
+    if !so.ok {
+        t_pair_i(&mut t, b"ok", 0);
+        t_flush(&mut t);
+        return;
+    }
+    let c: &[PCmd] = cmds.split_at(so.count).0;
+    let f = flatten_path(c, segs, DEFAULT_FLATTEN_TOL_Q16);
+    let sharp = make_rect_rx_ry(cmds, x, y, w, h, 0, 0);
+    let ell = make_rect_rx_ry(cmds, x, y, w, h, 24 * SCALE_Q16, 12 * SCALE_Q16);
+    let c2: &[PCmd] = cmds.split_at(ell.count).0;
+    let f2 = flatten_path(c2, segs, DEFAULT_FLATTEN_TOL_Q16);
+    t_pair_i(&mut t, b"cnt", so.count as i64);
+    t_pair_i(&mut t, b"scnt", sharp.count as i64);
+    t_pair_i(&mut t, b"ecnt", ell.count as i64);
+    t_pair_i(&mut t, b"w", so.width);
+    t_pair_i(&mut t, b"h", so.height);
+    t_pair_i(&mut t, b"ox", so.origin_x);
+    t_pair_i(&mut t, b"oy", so.origin_y);
+    t_pair_i(&mut t, b"len", f.total_len);
+    t_pair_i(&mut t, b"elen", f2.total_len);
+    t_pair_i(&mut t, b"ok", 1);
+    t_flush(&mut t);
+}
+
+fn shapes_ellipse_tri(arena: &mut PageArena) {
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 256), 256) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 8192), 8192) };
+    let mut t = txt_new();
+    t_pair_s(&mut t, b"case", b"ellipse_tri");
+    let ci = make_circle(cmds, 100 * SCALE_Q16, 100 * SCALE_Q16, 80 * SCALE_Q16);
+    if !ci.ok {
+        t_pair_i(&mut t, b"ok", 0);
+        t_flush(&mut t);
+        return;
+    }
+    let cc: &[PCmd] = cmds.split_at(ci.count).0;
+    let fc = flatten_path(cc, segs, DEFAULT_FLATTEN_TOL_Q16);
+    let el = make_ellipse(cmds, 100 * SCALE_Q16, 100 * SCALE_Q16, 80 * SCALE_Q16, 40 * SCALE_Q16);
+    let ec: &[PCmd] = cmds.split_at(el.count).0;
+    let fe = flatten_path(ec, segs, DEFAULT_FLATTEN_TOL_Q16);
+    let tr = make_triangle(cmds, 160 * SCALE_Q16, 140 * SCALE_Q16, 0);
+    let tc: &[PCmd] = cmds.split_at(tr.count).0;
+    let ft = flatten_path(tc, segs, DEFAULT_FLATTEN_TOL_Q16);
+    let tr2 = make_triangle(cmds, 160 * SCALE_Q16, 140 * SCALE_Q16, 13107);
+    t_pair_i(&mut t, b"ccnt", ci.count as i64);
+    t_pair_i(&mut t, b"clen", fc.total_len);
+    t_pair_i(&mut t, b"ecnt", el.count as i64);
+    t_pair_i(&mut t, b"elen", fe.total_len);
+    t_pair_i(&mut t, b"tcnt", tr.count as i64);
+    t_pair_i(&mut t, b"tlen", ft.total_len);
+    t_pair_i(&mut t, b"trcnt", tr2.count as i64);
+    t_pair_i(&mut t, b"tw", tr.width);
+    t_pair_i(&mut t, b"th", tr.height);
+    t_pair_i(&mut t, b"ok", 1);
+    t_flush(&mut t);
+}
+
+fn shapes_pie_heart(arena: &mut PageArena) {
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 512), 512) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 8192), 8192) };
+    let mut t = txt_new();
+    t_pair_s(&mut t, b"case", b"pie_heart");
+    let pie = make_pie(
+        cmds, 128 * SCALE_Q16, 128 * SCALE_Q16, 90 * SCALE_Q16, 0, QTR_Q16, true,
+    );
+    if !pie.ok {
+        t_pair_i(&mut t, b"ok", 0);
+        t_flush(&mut t);
+        return;
+    }
+    let pc: &[PCmd] = cmds.split_at(pie.count).0;
+    let fp = flatten_path(pc, segs, DEFAULT_FLATTEN_TOL_Q16);
+    let open = make_pie(
+        cmds, 128 * SCALE_Q16, 128 * SCALE_Q16, 90 * SCALE_Q16, -QTR_Q16, QTR_Q16, false,
+    );
+    let heart = make_heart(cmds, 160 * SCALE_Q16, 140 * SCALE_Q16);
+    let hc: &[PCmd] = cmds.split_at(heart.count).0;
+    let fh = flatten_path(hc, segs, DEFAULT_FLATTEN_TOL_Q16);
+    t_pair_i(&mut t, b"pcnt", pie.count as i64);
+    t_pair_i(&mut t, b"plen", fp.total_len);
+    t_pair_i(&mut t, b"pw", pie.width);
+    t_pair_i(&mut t, b"ph", pie.height);
+    t_pair_i(&mut t, b"ocnt", open.count as i64);
+    t_pair_i(&mut t, b"hcnt", heart.count as i64);
+    t_pair_i(&mut t, b"hlen", fh.total_len);
+    t_pair_i(&mut t, b"hw", heart.width);
+    t_pair_i(&mut t, b"hh", heart.height);
+    t_pair_i(&mut t, b"ok", 1);
+    t_flush(&mut t);
+}
+
+pub fn run_shapes(arena: &mut PageArena) {
+    shapes_polygon(arena);
+    shapes_star(arena);
+    shapes_rect(arena);
+    shapes_ellipse_tri(arena);
+    shapes_pie_heart(arena);
+}

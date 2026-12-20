@@ -1,0 +1,412 @@
+//! Pure-Rattle separable RGBA32 resampler: bilinear, bicubic (Catmull-Rom),
+//! and Lanczos-3 kernels with Q16.16 integer weights, alpha premultiplied
+//! filtering (halo-free at alpha edges), and arbitrary scale factors.
+
+/// Lanczos-3 kernel table over distance [0, 3] at 1024 intervals (step 3/1024).
+/// Values are `round(L(x) * 65536)`; symmetric lookup with linear interpolation.
+const LANCZOS3: [i32; 1025] = [
+    65536, 65535, 65532, 65527, 65520, 65510, 65499, 65486, 65470, 65453, 65433, 65412,
+    65388, 65362, 65335, 65305, 65273, 65239, 65203, 65166, 65126, 65084, 65040, 64994,
+    64946, 64896, 64843, 64789, 64733, 64675, 64615, 64553, 64489, 64423, 64355, 64285,
+    64213, 64139, 64063, 63985, 63905, 63823, 63739, 63654, 63566, 63476, 63385, 63291,
+    63196, 63099, 62999, 62898, 62795, 62691, 62584, 62475, 62365, 62252, 62138, 62022,
+    61904, 61785, 61663, 61540, 61415, 61288, 61159, 61029, 60897, 60763, 60627, 60489,
+    60350, 60209, 60066, 59922, 59776, 59628, 59478, 59327, 59174, 59020, 58864, 58706,
+    58547, 58385, 58223, 58059, 57893, 57725, 57556, 57386, 57214, 57040, 56865, 56688,
+    56510, 56330, 56149, 55967, 55783, 55597, 55410, 55222, 55032, 54841, 54648, 54454,
+    54259, 54062, 53864, 53665, 53464, 53262, 53059, 52854, 52648, 52441, 52233, 52023,
+    51812, 51600, 51387, 51173, 50957, 50740, 50523, 50304, 50083, 49862, 49640, 49417,
+    49192, 48967, 48740, 48512, 48284, 48054, 47824, 47592, 47360, 47126, 46892, 46657,
+    46421, 46184, 45946, 45707, 45467, 45227, 44986, 44744, 44501, 44257, 44013, 43768,
+    43522, 43275, 43028, 42780, 42531, 42282, 42032, 41782, 41530, 41279, 41026, 40773,
+    40520, 40266, 40011, 39756, 39500, 39244, 38988, 38731, 38473, 38215, 37957, 37698,
+    37439, 37180, 36920, 36660, 36400, 36139, 35878, 35616, 35355, 35093, 34831, 34568,
+    34306, 34043, 33780, 33517, 33254, 32991, 32727, 32463, 32200, 31936, 31672, 31408,
+    31144, 30880, 30616, 30352, 30088, 29825, 29561, 29297, 29033, 28769, 28506, 28243,
+    27979, 27716, 27453, 27190, 26928, 26665, 26403, 26141, 25879, 25618, 25356, 25096,
+    24835, 24574, 24314, 24055, 23795, 23536, 23278, 23019, 22762, 22504, 22247, 21991,
+    21734, 21479, 21224, 20969, 20715, 20461, 20208, 19955, 19703, 19451, 19200, 18950,
+    18700, 18451, 18202, 17954, 17707, 17461, 17215, 16969, 16725, 16481, 16237, 15995,
+    15753, 15512, 15272, 15032, 14793, 14556, 14318, 14082, 13846, 13612, 13378, 13145,
+    12913, 12681, 12451, 12221, 11993, 11765, 11538, 11312, 11087, 10863, 10640, 10418,
+    10196, 9976, 9757, 9539, 9321, 9105, 8890, 8676, 8463, 8251, 8039, 7829,
+    7621, 7413, 7206, 7000, 6796, 6592, 6390, 6188, 5988, 5789, 5591, 5395,
+    5199, 5005, 4811, 4619, 4428, 4239, 4050, 3863, 3677, 3492, 3308, 3125,
+    2944, 2764, 2585, 2407, 2231, 2056, 1882, 1709, 1538, 1368, 1199, 1032,
+    865, 700, 536, 374, 213, 53, -106, -263, -419, -573, -727, -879,
+    -1030, -1179, -1327, -1474, -1619, -1763, -1906, -2048, -2188, -2326, -2464, -2600,
+    -2735, -2868, -3000, -3131, -3260, -3388, -3515, -3640, -3764, -3887, -4008, -4128,
+    -4247, -4364, -4480, -4595, -4708, -4820, -4930, -5039, -5147, -5254, -5359, -5462,
+    -5565, -5666, -5766, -5864, -5961, -6057, -6151, -6244, -6336, -6426, -6515, -6603,
+    -6689, -6774, -6858, -6940, -7021, -7101, -7180, -7257, -7333, -7407, -7480, -7552,
+    -7623, -7692, -7760, -7827, -7893, -7957, -8020, -8081, -8142, -8201, -8259, -8315,
+    -8371, -8425, -8478, -8529, -8580, -8629, -8677, -8723, -8769, -8813, -8856, -8898,
+    -8939, -8978, -9016, -9053, -9089, -9124, -9158, -9190, -9221, -9251, -9280, -9308,
+    -9335, -9360, -9385, -9408, -9430, -9451, -9471, -9490, -9508, -9525, -9540, -9555,
+    -9569, -9581, -9593, -9603, -9612, -9621, -9628, -9634, -9640, -9644, -9647, -9650,
+    -9651, -9651, -9651, -9649, -9647, -9643, -9639, -9633, -9627, -9620, -9612, -9603,
+    -9593, -9583, -9571, -9558, -9545, -9531, -9516, -9500, -9483, -9466, -9447, -9428,
+    -9408, -9388, -9366, -9344, -9321, -9297, -9272, -9247, -9221, -9194, -9167, -9138,
+    -9109, -9080, -9049, -9018, -8987, -8954, -8921, -8888, -8854, -8819, -8783, -8747,
+    -8710, -8673, -8635, -8597, -8557, -8518, -8478, -8437, -8396, -8354, -8311, -8268,
+    -8225, -8181, -8137, -8092, -8047, -8001, -7955, -7908, -7861, -7813, -7765, -7717,
+    -7668, -7619, -7569, -7519, -7469, -7418, -7367, -7315, -7264, -7211, -7159, -7106,
+    -7053, -7000, -6946, -6892, -6838, -6783, -6728, -6673, -6618, -6562, -6507, -6450,
+    -6394, -6338, -6281, -6224, -6167, -6110, -6052, -5995, -5937, -5879, -5821, -5763,
+    -5705, -5646, -5588, -5529, -5470, -5411, -5353, -5294, -5234, -5175, -5116, -5057,
+    -4997, -4938, -4879, -4819, -4760, -4700, -4641, -4581, -4522, -4463, -4403, -4344,
+    -4284, -4225, -4166, -4107, -4047, -3988, -3929, -3870, -3811, -3753, -3694, -3635,
+    -3577, -3519, -3460, -3402, -3344, -3286, -3229, -3171, -3113, -3056, -2999, -2942,
+    -2885, -2829, -2772, -2716, -2660, -2604, -2548, -2493, -2437, -2382, -2328, -2273,
+    -2219, -2164, -2110, -2057, -2003, -1950, -1897, -1845, -1792, -1740, -1688, -1636,
+    -1585, -1534, -1483, -1433, -1382, -1333, -1283, -1234, -1185, -1136, -1088, -1039,
+    -992, -944, -897, -850, -804, -758, -712, -666, -621, -577, -532, -488,
+    -444, -401, -358, -315, -273, -231, -189, -148, -107, -67, -27, 13,
+    53, 92, 130, 168, 206, 244, 281, 318, 354, 390, 426, 461,
+    495, 530, 564, 597, 631, 664, 696, 728, 760, 791, 822, 852,
+    882, 912, 941, 970, 998, 1026, 1054, 1081, 1108, 1135, 1161, 1186,
+    1211, 1236, 1261, 1285, 1308, 1332, 1355, 1377, 1399, 1421, 1442, 1463,
+    1483, 1503, 1523, 1542, 1561, 1580, 1598, 1616, 1633, 1650, 1667, 1683,
+    1699, 1714, 1729, 1744, 1758, 1772, 1786, 1799, 1812, 1824, 1836, 1848,
+    1859, 1870, 1881, 1891, 1901, 1910, 1920, 1928, 1937, 1945, 1953, 1960,
+    1967, 1974, 1981, 1987, 1993, 1998, 2003, 2008, 2012, 2017, 2020, 2024,
+    2027, 2030, 2033, 2035, 2037, 2038, 2040, 2041, 2042, 2042, 2042, 2042,
+    2042, 2041, 2040, 2039, 2038, 2036, 2034, 2031, 2029, 2026, 2023, 2020,
+    2016, 2012, 2008, 2004, 1999, 1995, 1990, 1984, 1979, 1973, 1967, 1961,
+    1955, 1948, 1942, 1935, 1928, 1920, 1913, 1905, 1897, 1889, 1881, 1872,
+    1863, 1855, 1845, 1836, 1827, 1817, 1808, 1798, 1788, 1778, 1768, 1757,
+    1747, 1736, 1725, 1714, 1703, 1692, 1680, 1669, 1657, 1646, 1634, 1622,
+    1610, 1598, 1585, 1573, 1561, 1548, 1536, 1523, 1510, 1497, 1485, 1472,
+    1459, 1445, 1432, 1419, 1406, 1392, 1379, 1366, 1352, 1339, 1325, 1311,
+    1298, 1284, 1270, 1257, 1243, 1229, 1215, 1202, 1188, 1174, 1160, 1146,
+    1133, 1119, 1105, 1091, 1077, 1063, 1050, 1036, 1022, 1008, 995, 981,
+    967, 954, 940, 927, 913, 899, 886, 873, 859, 846, 833, 819,
+    806, 793, 780, 767, 754, 741, 729, 716, 703, 691, 678, 666,
+    653, 641, 629, 617, 605, 593, 581, 569, 557, 546, 534, 523,
+    512, 501, 489, 478, 468, 457, 446, 435, 425, 415, 404, 394,
+    384, 374, 364, 355, 345, 336, 326, 317, 308, 299, 290, 282,
+    273, 264, 256, 248, 240, 232, 224, 216, 209, 201, 194, 187,
+    180, 173, 166, 159, 153, 146, 140, 134, 128, 122, 117, 111,
+    106, 100, 95, 90, 85, 81, 76, 71, 67, 63, 59, 55,
+    51, 48, 44, 41, 37, 34, 31, 29, 26, 23, 21, 19,
+    16, 14, 13, 11, 9, 8, 6, 5, 4, 3, 2, 2,
+    1, 1, 0, 0, 0,
+];
+
+const MAX_TAPS: i64 = 512;
+const MAX_PREMUL_Q16: i64 = 4261478400;
+
+#[derive(Copy, Clone)]
+struct AxisCfg {
+    center_q16: i64,
+    scale_q16: i64,
+    i_start: i64,
+    i_end: i64,
+    taps: i64,
+}
+
+#[total]
+fn floor_div_q16(v: i64) -> i64 {
+    let q = v / 65536;
+    let r = v % 65536;
+    if r < 0 {
+        q - 1
+    } else {
+        q
+    }
+}
+
+#[total]
+fn div_round_i64(num: i64, den: i64) -> i64 {
+    if den <= 0 {
+        return 0;
+    }
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        -((-num + den / 2) / den)
+    }
+}
+
+#[total]
+fn clamp_u8_i64(v: i64) -> u8 {
+    if v <= 0 {
+        0
+    } else if v >= 255 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+#[total]
+fn kernel_radius(kind: u8) -> usize {
+    if kind == 0 {
+        1
+    } else if kind == 1 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Evaluate kernel `kind` at signed distance `dist_q16` (kernel pixel units).
+#[total]
+fn kernel_weight(kind: u8, dist_q16: i64) -> i64 {
+    let d = if dist_q16 < 0 { -dist_q16 } else { dist_q16 };
+    if kind == 0 {
+        if d >= 65536 {
+            return 0;
+        }
+        return 65536 - d;
+    }
+    if kind == 1 {
+        if d >= 131072 {
+            return 0;
+        }
+        let x2 = (d * d) >> 16;
+        let x3 = (x2 * d) >> 16;
+        if d < 65536 {
+            return (3 * x3 - 5 * x2) / 2 + 65536;
+        }
+        return (-x3 + 5 * x2 - 8 * d + 4 * 65536) / 2;
+    }
+    if d >= 196608 {
+        return 0;
+    }
+    let idx = d / 192;
+    if idx >= 1024 || idx < 0 {
+        return 0;
+    }
+    let frac = d % 192;
+    let iu = idx as usize;
+    let v0 = LANCZOS3[iu] as i64;
+    let v1 = LANCZOS3[iu + 1] as i64;
+    v0 + ((v1 - v0) * frac) / 192
+}
+
+#[total]
+fn axis_cfg(in_len: usize, out_len: usize, o: usize, radius: usize) -> AxisCfg {
+    if in_len == 0 || out_len == 0 {
+        return AxisCfg { center_q16: 0, scale_q16: 0, i_start: 0, i_end: -1, taps: 0 };
+    }
+    let scale_q16: i64 = ((in_len as i64) << 16) / (out_len as i64);
+    let center_q16: i64 = (((2 * (o as i64) + 1) * (in_len as i64) * 32768) / (out_len as i64)) - 32768;
+    let rad_q16: i64 = if scale_q16 > 65536 {
+        (radius as i64) * scale_q16
+    } else {
+        (radius as i64) * 65536
+    };
+    let i_start: i64 = floor_div_q16(center_q16 - rad_q16) - 1;
+    let i_end: i64 = floor_div_q16(center_q16 + rad_q16) + 1;
+    let taps: i64 = i_end - i_start + 1;
+    AxisCfg { center_q16, scale_q16, i_start, i_end, taps }
+}
+
+#[total]
+fn axis_tap_weight(cfg: AxisCfg, kind: u8, i: i64) -> i64 {
+    if cfg.scale_q16 <= 0 {
+        return 0;
+    }
+    let delta: i64 = i * 65536 - cfg.center_q16;
+    let arg: i64 = if cfg.scale_q16 > 65536 {
+        (delta * 65536) / cfg.scale_q16
+    } else {
+        delta
+    };
+    kernel_weight(kind, arg)
+}
+
+#[total]
+fn tap_weight_sum(cfg: AxisCfg, kind: u8, in_len: usize) -> i64 {
+    if cfg.scale_q16 <= 0 || cfg.taps < 1 || cfg.taps > MAX_TAPS {
+        return 0;
+    }
+    let mut sum: i64 = 0;
+    let mut i = cfg.i_start;
+    while i <= cfg.i_end {
+        if i >= 0 && (i as usize) < in_len {
+            sum += axis_tap_weight(cfg, kind, i);
+        }
+        i += 1;
+    }
+    sum
+}
+
+#[total]
+fn pack_premul_q16(sum: i64, wsum: i64) -> u32 {
+    if wsum <= 0 {
+        return 0;
+    }
+    let v = div_round_i64(sum * 65536, wsum);
+    if v <= 0 {
+        0
+    } else if v >= MAX_PREMUL_Q16 {
+        MAX_PREMUL_Q16 as u32
+    } else {
+        v as u32
+    }
+}
+
+#[total]
+fn h_row_accum(in_rgba: &[u8], in_w: usize, y: usize, cfgx: AxisCfg, kind: u8, wsum: i64, tmp: &mut [u32], out_w: usize, ox: usize) -> bool {
+    let mut sr: i64 = 0;
+    let mut sg: i64 = 0;
+    let mut sb: i64 = 0;
+    let mut sa: i64 = 0;
+    let mut i = cfgx.i_start;
+    while i <= cfgx.i_end {
+        let w = axis_tap_weight(cfgx, kind, i);
+        if w != 0 && i >= 0 && (i as usize) < in_w {
+            let ix = i as usize;
+            let off = (y * in_w + ix) * 4;
+            if off + 3 >= in_rgba.len() {
+                return false;
+            }
+            let r = in_rgba[off] as i64;
+            let g = in_rgba[off + 1] as i64;
+            let b = in_rgba[off + 2] as i64;
+            let a = in_rgba[off + 3] as i64;
+            sr += w * (r * a);
+            sg += w * (g * a);
+            sb += w * (b * a);
+            sa += w * (a * 255);
+        }
+        i += 1;
+    }
+    let toff = (y * out_w + ox) * 4;
+    if toff + 3 >= tmp.len() {
+        return false;
+    }
+    tmp[toff] = pack_premul_q16(sr, wsum);
+    tmp[toff + 1] = pack_premul_q16(sg, wsum);
+    tmp[toff + 2] = pack_premul_q16(sb, wsum);
+    tmp[toff + 3] = pack_premul_q16(sa, wsum);
+    true
+}
+
+#[total]
+fn h_plane(in_rgba: &[u8], in_w: usize, in_h: usize, out_w: usize, kind: u8, radius: usize, tmp: &mut [u32]) -> bool {
+    let mut ox: usize = 0;
+    while ox < out_w {
+        let cfgx = axis_cfg(in_w, out_w, ox, radius);
+        if cfgx.scale_q16 <= 0 || cfgx.taps < 1 || cfgx.taps > MAX_TAPS {
+            return false;
+        }
+        let wsum = tap_weight_sum(cfgx, kind, in_w);
+        if wsum <= 0 {
+            return false;
+        }
+        let mut y: usize = 0;
+        while y < in_h {
+            if !h_row_accum(in_rgba, in_w, y, cfgx, kind, wsum, tmp, out_w, ox) {
+                return false;
+            }
+            y += 1;
+        }
+        ox += 1;
+    }
+    true
+}
+
+#[total]
+fn v_pixel(tmp: &[u32], out_w: usize, in_h: usize, cfg: AxisCfg, kind: u8, wsum: i64, x: usize) -> (u8, u8, u8, u8) {
+    let mut sr: i64 = 0;
+    let mut sg: i64 = 0;
+    let mut sb: i64 = 0;
+    let mut sa: i64 = 0;
+    let mut i = cfg.i_start;
+    while i <= cfg.i_end {
+        let w = axis_tap_weight(cfg, kind, i);
+        if w != 0 && i >= 0 && (i as usize) < in_h {
+            let off = ((i as usize) * out_w + x) * 4;
+            if off + 3 < tmp.len() {
+                sr += w * (tmp[off] as i64);
+                sg += w * (tmp[off + 1] as i64);
+                sb += w * (tmp[off + 2] as i64);
+                sa += w * (tmp[off + 3] as i64);
+            }
+        }
+        i += 1;
+    }
+    let mut vr = div_round_i64(sr, wsum);
+    let mut vg = div_round_i64(sg, wsum);
+    let mut vb = div_round_i64(sb, wsum);
+    let mut va = div_round_i64(sa, wsum);
+    if vr < 0 { vr = 0; } else if vr > MAX_PREMUL_Q16 { vr = MAX_PREMUL_Q16; }
+    if vg < 0 { vg = 0; } else if vg > MAX_PREMUL_Q16 { vg = MAX_PREMUL_Q16; }
+    if vb < 0 { vb = 0; } else if vb > MAX_PREMUL_Q16 { vb = MAX_PREMUL_Q16; }
+    if va < 0 { va = 0; } else if va > MAX_PREMUL_Q16 { va = MAX_PREMUL_Q16; }
+    let pr = (vr + 32768) >> 16;
+    let pg = (vg + 32768) >> 16;
+    let pb = (vb + 32768) >> 16;
+    let pa = (va + 32768) >> 16;
+    let a_out = clamp_u8_i64((pa + 127) / 255);
+    if pa <= 0 {
+        return (0, 0, 0, a_out);
+    }
+    let r_out = clamp_u8_i64((pr * 255 + pa / 2) / pa);
+    let g_out = clamp_u8_i64((pg * 255 + pa / 2) / pa);
+    let b_out = clamp_u8_i64((pb * 255 + pa / 2) / pa);
+    (r_out, g_out, b_out, a_out)
+}
+
+#[total]
+fn v_plane(tmp: &[u32], out_w: usize, in_h: usize, out_h: usize, kind: u8, radius: usize, out_rgba: &mut [u8]) -> bool {
+    let mut oy: usize = 0;
+    while oy < out_h {
+        let cfgy = axis_cfg(in_h, out_h, oy, radius);
+        if cfgy.scale_q16 <= 0 || cfgy.taps < 1 || cfgy.taps > MAX_TAPS {
+            return false;
+        }
+        let wsum = tap_weight_sum(cfgy, kind, in_h);
+        if wsum <= 0 {
+            return false;
+        }
+        let mut x: usize = 0;
+        while x < out_w {
+            let (r, g, b, a) = v_pixel(tmp, out_w, in_h, cfgy, kind, wsum, x);
+            let off = (oy * out_w + x) * 4;
+            if off + 3 >= out_rgba.len() {
+                return false;
+            }
+            out_rgba[off] = r;
+            out_rgba[off + 1] = g;
+            out_rgba[off + 2] = b;
+            out_rgba[off + 3] = a;
+            x += 1;
+        }
+        oy += 1;
+    }
+    true
+}
+
+/// Resample RGBA32 image with bilinear (0), bicubic Catmull-Rom (1), or
+/// Lanczos-3 (2). `tmp` must hold `out_w * in_h * 4` `u32` premultiplied Q16 values.
+#[total]
+pub fn resample_rgba(in_rgba: &[u8], in_w: u32, in_h: u32, out_rgba: &mut [u8], out_w: u32, out_h: u32, kernel_kind: u8, tmp: &mut [u32]) -> bool {
+    if in_w == 0 || in_h == 0 || out_w == 0 || out_h == 0 || kernel_kind > 2 {
+        return false;
+    }
+    if in_w > 32768 || in_h > 32768 || out_w > 32768 || out_h > 32768 {
+        return false;
+    }
+    let iw = in_w as usize;
+    let ih = in_h as usize;
+    let ow = out_w as usize;
+    let oh = out_h as usize;
+    if (iw as u64) * (ih as u64) * 4 > in_rgba.len() as u64 {
+        return false;
+    }
+    if (ow as u64) * (oh as u64) * 4 > out_rgba.len() as u64 {
+        return false;
+    }
+    if (ow as u64) * (ih as u64) * 4 > tmp.len() as u64 {
+        return false;
+    }
+    let radius = kernel_radius(kernel_kind);
+    if !h_plane(in_rgba, iw, ih, ow, kernel_kind, radius, tmp) {
+        return false;
+    }
+    v_plane(tmp, ow, ih, oh, kernel_kind, radius, out_rgba)
+}

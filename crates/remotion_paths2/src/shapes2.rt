@@ -1,0 +1,512 @@
+//! Pure-Rattle equivalents of `@remotion/shapes` path builders.
+//!
+//! Every builder writes into a caller-sized `PCmd` slice and reports the
+//! nominal bounding box in `ShapeOut`. Sizes are arbitrary (no vertex cap).
+//! `edge_roundness` and radii are Q16.16; coordinates are Q16.16.
+
+use crate::math2::{
+    clamp_q16, qdiv, qmul, qsqrt, sincos_turn, turn_to_rad_q16, abs_i64, QTR_Q16, TURN_Q16, SCALE_Q16,
+};
+use crate::types2::{
+    PCmd, ShapeOut, pc_cubic, pc_move, pc_push_close, pc_push_cubic, pc_push_line, pc_push_move,
+};
+
+/// Cubic control length for a quarter circle: 0.5522847498 * 65536 = 36194.5.
+pub const KAPPA_Q16: i64 = 36195;
+const ARC_STEP_Q16: i64 = 364;
+const POLY_MAX_STEPS: i64 = 256;
+
+#[derive(Copy, Clone)]
+struct PolySpec {
+    is_star: bool,
+    cx: i64,
+    cy: i64,
+    r_outer: i64,
+    r_inner: i64,
+    n_vertices: u32,
+    edge_roundness: i64,
+}
+
+#[derive(Copy, Clone)]
+struct Corner {
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+    c1x: i64,
+    c1y: i64,
+    c2x: i64,
+    c2y: i64,
+}
+
+#[total]
+fn shape_bad() -> ShapeOut {
+    ShapeOut { count: 0, width: 0, height: 0, origin_x: 0, origin_y: 0, ok: false }
+}
+
+#[total]
+fn shape_ok(n: usize, w: i64, h: i64, ox: i64, oy: i64) -> ShapeOut {
+    if n == 0 {
+        shape_bad()
+    } else {
+        ShapeOut { count: n, width: w, height: h, origin_x: ox, origin_y: oy, ok: true }
+    }
+}
+
+#[total]
+fn sline(out: &mut [PCmd], n: usize, x: i64, y: i64) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let (nn, ok) = pc_push_line(out, n, x, y);
+    if ok { nn } else { 0 }
+}
+
+#[total]
+fn scubic(
+    out: &mut [PCmd], n: usize,
+    c1x: i64, c1y: i64, c2x: i64, c2y: i64, x: i64, y: i64,
+) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let (nn, ok) = pc_push_cubic(out, n, c1x, c1y, c2x, c2y, x, y);
+    if ok { nn } else { 0 }
+}
+
+#[total]
+fn sclose(out: &mut [PCmd], n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let (nn, ok) = pc_push_close(out, n);
+    if ok { nn } else { 0 }
+}
+
+#[total]
+fn emit_rect_sharp(out: &mut [PCmd], x: i64, y: i64, w: i64, h: i64) -> usize {
+    let (mut n, ok) = pc_push_move(out, 0, x, y);
+    if !ok {
+        return 0;
+    }
+    n = sline(out, n, x + w, y);
+    n = sline(out, n, x + w, y + h);
+    n = sline(out, n, x, y + h);
+    sclose(out, n)
+}
+
+#[total]
+fn emit_rect_round(
+    out: &mut [PCmd], x: i64, y: i64, w: i64, h: i64, rx: i64, ry: i64,
+) -> usize {
+    let kx = qmul(rx, KAPPA_Q16);
+    let ky = qmul(ry, KAPPA_Q16);
+    let (mut n, ok) = pc_push_move(out, 0, x + rx, y);
+    if !ok {
+        return 0;
+    }
+    n = sline(out, n, x + w - rx, y);
+    n = scubic(out, n, x + w - rx + kx, y, x + w, y + ry - ky, x + w, y + ry);
+    n = sline(out, n, x + w, y + h - ry);
+    n = scubic(out, n, x + w, y + h - ry + ky, x + w - rx + kx, y + h, x + w - rx, y + h);
+    n = sline(out, n, x + rx, y + h);
+    n = scubic(out, n, x + rx - kx, y + h, x, y + h - ry + ky, x, y + h - ry);
+    n = sline(out, n, x, y + ry);
+    n = scubic(out, n, x, y + ry - ky, x + rx - kx, y, x + rx, y);
+    sclose(out, n)
+}
+
+/// Rounded rectangle with separate elliptical corner radii `rx`, `ry`.
+#[total]
+pub fn make_rect_rx_ry(
+    out: &mut [PCmd], x: i64, y: i64, w: i64, h: i64, rx_in: i64, ry_in: i64,
+) -> ShapeOut {
+    if w <= 0 || h <= 0 {
+        return shape_bad();
+    }
+    let rx = clamp_q16(rx_in, 0, w / 2);
+    let ry = clamp_q16(ry_in, 0, h / 2);
+    let n = if rx == 0 || ry == 0 {
+        emit_rect_sharp(out, x, y, w, h)
+    } else {
+        emit_rect_round(out, x, y, w, h, rx, ry)
+    };
+    shape_ok(n, w, h, x, y)
+}
+
+/// Rect with one Q16 corner radius (`0` = sharp corners).
+#[total]
+pub fn make_rect(out: &mut [PCmd], x: i64, y: i64, w: i64, h: i64, corner_radius: i64) -> ShapeOut {
+    make_rect_rx_ry(out, x, y, w, h, corner_radius, corner_radius)
+}
+
+#[total]
+fn emit_ellipse(out: &mut [PCmd], cx: i64, cy: i64, rx: i64, ry: i64) -> usize {
+    let kx = qmul(rx, KAPPA_Q16);
+    let ky = qmul(ry, KAPPA_Q16);
+    let (mut n, ok) = pc_push_move(out, 0, cx + rx, cy);
+    if !ok {
+        return 0;
+    }
+    n = scubic(out, n, cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
+    n = scubic(out, n, cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
+    n = scubic(out, n, cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
+    n = scubic(out, n, cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+    sclose(out, n)
+}
+
+#[total]
+pub fn make_circle(out: &mut [PCmd], cx: i64, cy: i64, r: i64) -> ShapeOut {
+    if r <= 0 {
+        return shape_bad();
+    }
+    let n = emit_ellipse(out, cx, cy, r, r);
+    shape_ok(n, 2 * r, 2 * r, cx - r, cy - r)
+}
+
+#[total]
+pub fn make_ellipse(out: &mut [PCmd], cx: i64, cy: i64, rx: i64, ry: i64) -> ShapeOut {
+    if rx <= 0 || ry <= 0 {
+        return shape_bad();
+    }
+    let n = emit_ellipse(out, cx, cy, rx, ry);
+    shape_ok(n, 2 * rx, 2 * ry, cx - rx, cy - ry)
+}
+
+#[total]
+fn corner_from_pts(
+    px: i64, py: i64, vx: i64, vy: i64, nx: i64, ny: i64, er: i64,
+) -> Corner {
+    let dpx = px - vx;
+    let dpy = py - vy;
+    let dnx = nx - vx;
+    let dny = ny - vy;
+    let lp = qsqrt(qmul(dpx, dpx) + qmul(dpy, dpy));
+    let ln = qsqrt(qmul(dnx, dnx) + qmul(dny, dny));
+    if lp <= 0 || ln <= 0 {
+        return Corner {
+            ax: vx, ay: vy, bx: vx, by: vy,
+            c1x: vx, c1y: vy, c2x: vx, c2y: vy,
+        };
+    }
+    let min_side = if lp < ln { lp } else { ln };
+    let r = qmul(er, min_side / 2);
+    let ax = vx + qmul(dpx, qdiv(r, lp));
+    let ay = vy + qmul(dpy, qdiv(r, lp));
+    let bx = vx + qmul(dnx, qdiv(r, ln));
+    let by = vy + qmul(dny, qdiv(r, ln));
+    let c1x = ax + qmul(vx - ax, KAPPA_Q16);
+    let c1y = ay + qmul(vy - ay, KAPPA_Q16);
+    let c2x = bx + qmul(vx - bx, KAPPA_Q16);
+    let c2y = by + qmul(vy - by, KAPPA_Q16);
+    Corner { ax, ay, bx, by, c1x, c1y, c2x, c2y }
+}
+
+#[total]
+fn spec_vertex(spec: PolySpec, idx: usize) -> (i64, i64) {
+    let n = spec.n_vertices as usize;
+    if n == 0 {
+        return (spec.cx, spec.cy);
+    }
+    let i = idx % n;
+    let ang = -QTR_Q16 + ((i as i64) * TURN_Q16) / (n as i64);
+    let (s, c) = sincos_turn(ang);
+    let rad = if spec.is_star {
+        if (i % 2) == 0 { spec.r_outer } else { spec.r_inner }
+    } else {
+        spec.r_outer
+    };
+    (spec.cx + qmul(rad, c), spec.cy + qmul(rad, s))
+}
+
+#[total]
+fn spec_corner(spec: PolySpec, idx: usize) -> Corner {
+    let n = spec.n_vertices as usize;
+    let prev = if idx == 0 { n - 1 } else { idx - 1 };
+    let next = if idx + 1 >= n { 0 } else { idx + 1 };
+    let (vx, vy) = spec_vertex(spec, idx);
+    let (px, py) = spec_vertex(spec, prev);
+    let (nx, ny) = spec_vertex(spec, next);
+    corner_from_pts(px, py, vx, vy, nx, ny, spec.edge_roundness)
+}
+
+#[total]
+fn emit_poly_sharp(out: &mut [PCmd], spec: PolySpec) -> usize {
+    let n = spec.n_vertices as usize;
+    if n < 3 {
+        return 0;
+    }
+    let (x0, y0) = spec_vertex(spec, 0);
+    let (mut cnt, ok) = pc_push_move(out, 0, x0, y0);
+    if !ok {
+        return 0;
+    }
+    let mut i: usize = 1;
+    while i < n {
+        let (x, y) = spec_vertex(spec, i);
+        cnt = sline(out, cnt, x, y);
+        if cnt == 0 {
+            return 0;
+        }
+        i += 1;
+    }
+    sclose(out, cnt)
+}
+
+#[total]
+fn emit_poly_round(out: &mut [PCmd], spec: PolySpec) -> usize {
+    let n = spec.n_vertices as usize;
+    if n < 3 {
+        return 0;
+    }
+    let c0 = spec_corner(spec, 0);
+    let (mut cnt, ok) = pc_push_move(out, 0, c0.ax, c0.ay);
+    if !ok {
+        return 0;
+    }
+    cnt = scubic(out, cnt, c0.c1x, c0.c1y, c0.c2x, c0.c2y, c0.bx, c0.by);
+    if cnt == 0 {
+        return 0;
+    }
+    let mut i: usize = 1;
+    while i < n {
+        let c = spec_corner(spec, i);
+        cnt = sline(out, cnt, c.ax, c.ay);
+        if cnt == 0 {
+            return 0;
+        }
+        cnt = scubic(out, cnt, c.c1x, c.c1y, c.c2x, c.c2y, c.bx, c.by);
+        if cnt == 0 {
+            return 0;
+        }
+        i += 1;
+    }
+    cnt = sline(out, cnt, c0.ax, c0.ay);
+    if cnt == 0 {
+        return 0;
+    }
+    sclose(out, cnt)
+}
+
+/// Regular N-gon (`sides >= 3`) centered at `(cx,cy)` with circumradius `r`.
+/// `edge_roundness` in `[0, SCALE]` rounds corners with radius
+/// `edge_roundness * 0.5 * min(adjacent_side)`, so fillets never self-intersect.
+#[total]
+pub fn make_polygon(
+    out: &mut [PCmd], sides: u32, cx: i64, cy: i64, r: i64, edge_roundness: i64,
+) -> ShapeOut {
+    if sides < 3 || sides > 1000000 || r <= 0 {
+        return shape_bad();
+    }
+    let er = clamp_q16(edge_roundness, 0, SCALE_Q16);
+    let spec = PolySpec {
+        is_star: false, cx, cy, r_outer: r, r_inner: r,
+        n_vertices: sides, edge_roundness: er,
+    };
+    let n = if er == 0 { emit_poly_sharp(out, spec) } else { emit_poly_round(out, spec) };
+    shape_ok(n, 2 * r, 2 * r, cx - r, cy - r)
+}
+
+/// Star centered at `(0,0)` with `points >= 2` tips (no 8 or 16 cap).
+#[total]
+pub fn make_star(
+    out: &mut [PCmd], inner_r: i64, outer_r: i64, points: u32, edge_roundness: i64,
+) -> ShapeOut {
+    if points < 2 || inner_r <= 0 || outer_r <= 0 || points > 1000000 {
+        return shape_bad();
+    }
+    let er = clamp_q16(edge_roundness, 0, SCALE_Q16);
+    let spec = PolySpec {
+        is_star: true, cx: 0, cy: 0, r_outer: outer_r, r_inner: inner_r,
+        n_vertices: points * 2, edge_roundness: er,
+    };
+    let n = if er == 0 { emit_poly_sharp(out, spec) } else { emit_poly_round(out, spec) };
+    shape_ok(n, 2 * outer_r, 2 * outer_r, -outer_r, -outer_r)
+}
+
+#[total]
+fn tri_corner(xs: &[i64], ys: &[i64], idx: usize, er: i64) -> Corner {
+    let prev = if idx == 0 { 2 } else { idx - 1 };
+    let next = if idx + 1 >= 3 { 0 } else { idx + 1 };
+    corner_from_pts(xs[prev], ys[prev], xs[idx], ys[idx], xs[next], ys[next], er)
+}
+
+#[total]
+pub fn make_triangle(out: &mut [PCmd], w: i64, h: i64, edge_roundness: i64) -> ShapeOut {
+    if w <= 0 || h <= 0 {
+        return shape_bad();
+    }
+    let xs: [i64; 3] = [w / 2, w, 0];
+    let ys: [i64; 3] = [0, h, h];
+    let xsl = xs.split_at(3).0;
+    let ysl = ys.split_at(3).0;
+    let er = clamp_q16(edge_roundness, 0, SCALE_Q16);
+    let mut n: usize = 0;
+    if er == 0 {
+        let (nn, ok) = pc_push_move(out, 0, xsl[0], ysl[0]);
+        if !ok {
+            return shape_bad();
+        }
+        n = sline(out, nn, xsl[1], ysl[1]);
+        n = sline(out, n, xsl[2], ysl[2]);
+        n = sclose(out, n);
+    } else {
+        let c0 = tri_corner(xsl, ysl, 0, er);
+        let (nn, ok) = pc_push_move(out, 0, c0.ax, c0.ay);
+        if !ok {
+            return shape_bad();
+        }
+        n = scubic(out, nn, c0.c1x, c0.c1y, c0.c2x, c0.c2y, c0.bx, c0.by);
+        let mut i: usize = 1;
+        while i < 3 && n != 0 {
+            let c = tri_corner(xsl, ysl, i, er);
+            n = sline(out, n, c.ax, c.ay);
+            n = scubic(out, n, c.c1x, c.c1y, c.c2x, c.c2y, c.bx, c.by);
+            i += 1;
+        }
+        n = sline(out, n, c0.ax, c0.ay);
+        n = sclose(out, n);
+    }
+    shape_ok(n, w, h, 0, 0)
+}
+
+#[total]
+fn pie_steps(sweep: i64) -> i64 {
+    let abs_s = abs_i64(sweep);
+    let n = (abs_s + ARC_STEP_Q16 - 1) / ARC_STEP_Q16;
+    if n < 1 {
+        1
+    } else if n > POLY_MAX_STEPS {
+        POLY_MAX_STEPS
+    } else {
+        n
+    }
+}
+
+#[total]
+fn circle_pt(cx: i64, cy: i64, r: i64, angle_turn: i64) -> (i64, i64) {
+    let (s, c) = sincos_turn(angle_turn);
+    (cx + qmul(r, c), cy + qmul(r, s))
+}
+
+#[total]
+fn emit_circle_arc_cubics(
+    out: &mut [PCmd], start_n: usize, cx: i64, cy: i64, r: i64,
+    a_start: i64, sweep: i64, steps: i64, x0: i64, y0: i64,
+) -> usize {
+    let mut n = start_n;
+    let mut px = x0;
+    let mut py = y0;
+    let mut k: i64 = 0;
+    while k < steps {
+        let k1 = k + 1;
+        let a0 = a_start + (sweep * k) / steps;
+        let a1 = if k1 >= steps { a_start + sweep } else { a_start + (sweep * k1) / steps };
+        let (ex, ey) = if k1 >= steps { circle_pt(cx, cy, r, a_start + sweep) } else { circle_pt(cx, cy, r, a1) };
+        let (s0, c0) = sincos_turn(a0);
+        let (s1, c1) = sincos_turn(a1);
+        let da = turn_to_rad_q16(a1 - a0) / 3;
+        let c1x = px + qmul(da, -qmul(r, s0));
+        let c1y = py + qmul(da, qmul(r, c0));
+        let c2x = ex - qmul(da, -qmul(r, s1));
+        let c2y = ey - qmul(da, qmul(r, c1));
+        n = scubic(out, n, c1x, c1y, c2x, c2y, ex, ey);
+        if n == 0 {
+            return 0;
+        }
+        px = ex;
+        py = ey;
+        k = k1;
+    }
+    n
+}
+
+#[total]
+fn pie_start(out: &mut [PCmd], cx: i64, cy: i64, sx: i64, sy: i64, close: bool) -> usize {
+    if close {
+        let (nn, ok) = pc_push_move(out, 0, cx, cy);
+        if !ok {
+            return 0;
+        }
+        sline(out, nn, sx, sy)
+    } else {
+        let (nn, ok) = pc_push_move(out, 0, sx, sy);
+        if ok { nn } else { 0 }
+    }
+}
+
+/// Pie slice of radius `r` from `start_angle_q16` to `end_angle_q16` turns.
+/// `close_to_center` adds center lines and `Z`; otherwise the path is an open arc.
+#[total]
+pub fn make_pie(
+    out: &mut [PCmd], cx: i64, cy: i64, r: i64,
+    start_angle_q16: i64, end_angle_q16: i64, close_to_center: bool,
+) -> ShapeOut {
+    if r <= 0 {
+        return shape_bad();
+    }
+    let mut sweep = end_angle_q16 - start_angle_q16;
+    if sweep > TURN_Q16 {
+        sweep = TURN_Q16;
+    } else if sweep < -TURN_Q16 {
+        sweep = -TURN_Q16;
+    }
+    if sweep == 0 {
+        return shape_bad();
+    }
+    let steps = pie_steps(sweep);
+    let (sx, sy) = circle_pt(cx, cy, r, start_angle_q16);
+    let mut n = pie_start(out, cx, cy, sx, sy, close_to_center);
+    if n == 0 {
+        return shape_bad();
+    }
+    n = emit_circle_arc_cubics(out, n, cx, cy, r, start_angle_q16, sweep, steps, sx, sy);
+    if n == 0 {
+        return shape_bad();
+    }
+    if close_to_center {
+        n = sline(out, n, cx, cy);
+        n = sclose(out, n);
+    }
+    shape_ok(n, 2 * r, 2 * r, cx - r, cy - r)
+}
+
+#[total]
+fn heart_cubic(
+    out: &mut [PCmd], n: usize, w: i64, h: i64,
+    c1x: i64, c1y: i64, c2x: i64, c2y: i64, ex: i64, ey: i64,
+) -> usize {
+    let nx = qmul(w, c1x);
+    let ny = qmul(h, c1y);
+    let px = qmul(w, c2x);
+    let py = qmul(h, c2y);
+    let qx = qmul(w, ex);
+    let qy = qmul(h, ey);
+    scubic(out, n, nx, ny, px, py, qx, qy)
+}
+
+/// Heart curve in the box `[0,w] x [0,h]` using seven symmetric cubics.
+#[total]
+pub fn make_heart(out: &mut [PCmd], w: i64, h: i64) -> ShapeOut {
+    if w <= 0 || h <= 0 {
+        return shape_bad();
+    }
+    let (mut n, ok) = pc_push_move(out, 0, qmul(w, 32768), h);
+    if !ok {
+        return shape_bad();
+    }
+    n = heart_cubic(out, n, w, h, 22938, 58982, 0, 42598, 0, 22938);
+    if n == 0 { return shape_bad(); }
+    n = heart_cubic(out, n, w, h, 0, 9830, 9830, 0, 20972, 0);
+    if n == 0 { return shape_bad(); }
+    n = heart_cubic(out, n, w, h, 28180, 0, 31457, 4588, 32768, 9830);
+    if n == 0 { return shape_bad(); }
+    n = heart_cubic(out, n, w, h, 34079, 4588, 37356, 0, 44564, 0);
+    if n == 0 { return shape_bad(); }
+    n = heart_cubic(out, n, w, h, 55706, 0, 65536, 9830, 65536, 22938);
+    if n == 0 { return shape_bad(); }
+    n = heart_cubic(out, n, w, h, 65536, 42598, 42598, 58982, 32768, 65536);
+    if n == 0 { return shape_bad(); }
+    n = sclose(out, n);
+    shape_ok(n, w, h, 0, 0)
+}

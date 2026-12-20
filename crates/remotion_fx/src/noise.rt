@@ -1,0 +1,184 @@
+//! Deterministic Q16.16 2D/3D value noise, fBm, and animated procedural noise fields.
+
+use remotion_animate::fixed::{SCALE, clamp_i64, mul_q16};
+use remotion_core::random::random_u32;
+use remotion_render::canvas::Canvas;
+use remotion_render::color::{Rgba, lerp_color};
+
+#[total]
+fn coord_to_u32(v: i64) -> u32 {
+    let m = v % 2147483647;
+    if m >= 0 {
+        m as u32
+    } else {
+        ((-m) as u32) ^ 0x8000_0000u32
+    }
+}
+
+#[total]
+fn split_q16(v: i64) -> (i64, i64) {
+    let mut ix = v / SCALE;
+    let mut fx = v - ix * SCALE;
+    if fx < 0 {
+        ix -= 1;
+        fx += SCALE;
+    }
+    (ix, clamp_i64(fx, 0, SCALE))
+}
+
+#[total]
+fn fade_q16(t: i64) -> i64 {
+    let tc = clamp_i64(t, 0, SCALE);
+    let t2 = mul_q16(tc, tc);
+    clamp_i64(mul_q16(t2, 3 * SCALE - 2 * tc), 0, SCALE)
+}
+
+#[total]
+fn mix_q16(a: i64, b: i64, t: i64) -> i64 {
+    a + ((b - a) * t) / SCALE
+}
+
+#[total]
+fn hash_2d_q16(ix: i64, iy: i64, seed: u32) -> i64 {
+    let ux = coord_to_u32(ix).wrapping_mul(374761393);
+    let uy = coord_to_u32(iy).wrapping_mul(668265263);
+    let h = random_u32(seed ^ ux ^ uy);
+    (h & 0xFFFF) as i64
+}
+
+#[total]
+fn hash_3d_q16(ix: i64, iy: i64, iz: i64, seed: u32) -> i64 {
+    let ux = coord_to_u32(ix).wrapping_mul(374761393);
+    let uy = coord_to_u32(iy).wrapping_mul(668265263);
+    let uz = coord_to_u32(iz).wrapping_mul(2147483647);
+    let h = random_u32(seed ^ ux ^ uy ^ uz);
+    (h & 0xFFFF) as i64
+}
+
+#[total]
+pub fn noise_2d_q16(x_q16: i64, y_q16: i64, seed: u32) -> i64 {
+    let (ix, fx) = split_q16(x_q16);
+    let (iy, fy) = split_q16(y_q16);
+    let ux = fade_q16(fx);
+    let uy = fade_q16(fy);
+    let n00 = hash_2d_q16(ix, iy, seed);
+    let n10 = hash_2d_q16(ix + 1, iy, seed);
+    let n01 = hash_2d_q16(ix, iy + 1, seed);
+    let n11 = hash_2d_q16(ix + 1, iy + 1, seed);
+    let nx0 = mix_q16(n00, n10, ux);
+    let nx1 = mix_q16(n01, n11, ux);
+    clamp_i64(mix_q16(nx0, nx1, uy), 0, SCALE)
+}
+
+#[total]
+fn noise_3d_slice(ix: i64, iy: i64, iz: i64, ux: i64, uy: i64, seed: u32) -> i64 {
+    let n00 = hash_3d_q16(ix, iy, iz, seed);
+    let n10 = hash_3d_q16(ix + 1, iy, iz, seed);
+    let n01 = hash_3d_q16(ix, iy + 1, iz, seed);
+    let n11 = hash_3d_q16(ix + 1, iy + 1, iz, seed);
+    let nx0 = mix_q16(n00, n10, ux);
+    let nx1 = mix_q16(n01, n11, ux);
+    mix_q16(nx0, nx1, uy)
+}
+
+#[total]
+pub fn noise_3d_q16(x_q16: i64, y_q16: i64, z_q16: i64, seed: u32) -> i64 {
+    let (ix, fx) = split_q16(x_q16);
+    let (iy, fy) = split_q16(y_q16);
+    let (iz, fz) = split_q16(z_q16);
+    let ux = fade_q16(fx);
+    let uy = fade_q16(fy);
+    let uz = fade_q16(fz);
+    let s0 = noise_3d_slice(ix, iy, iz, ux, uy, seed);
+    let s1 = noise_3d_slice(ix, iy, iz + 1, ux, uy, seed);
+    clamp_i64(mix_q16(s0, s1, uz), 0, SCALE)
+}
+
+#[total]
+pub fn fbm_2d_q16(x_q16: i64, y_q16: i64, seed: u32, octaves: u32) -> i64 {
+    let oct = if octaves == 0 { 1u32 } else if octaves > 4 { 4u32 } else { octaves };
+    let mut sum: i64 = 0;
+    let mut norm: i64 = 0;
+    let mut amp: i64 = SCALE;
+    let mut fx = x_q16;
+    let mut fy = y_q16;
+    let mut i: u32 = 0;
+    while i < oct {
+        let s = seed.wrapping_add(i.wrapping_mul(1013));
+        let n = noise_2d_q16(fx, fy, s);
+        sum += (n * amp) / SCALE;
+        norm += amp;
+        fx *= 2;
+        fy *= 2;
+        amp /= 2;
+        i += 1;
+    }
+    if norm <= 0 {
+        0
+    } else {
+        clamp_i64((sum * SCALE) / norm, 0, SCALE)
+    }
+}
+
+#[total]
+fn noise_step_q16(scale_shift: u32) -> i64 {
+    let sh = if scale_shift > 10 { 10u32 } else { scale_shift };
+    let mut div: i64 = 1;
+    let mut k: u32 = 0;
+    while k < sh {
+        div *= 2;
+        k += 1;
+    }
+    if div <= 0 { SCALE } else { SCALE / div }
+}
+
+#[total]
+fn draw_block_2x2(canvas: &mut Canvas<'_>, px: i32, py: i32, c: Rgba) {
+    let w = canvas.width as i32;
+    let h = canvas.height as i32;
+    canvas.blend_pixel(px, py, c);
+    if px + 1 < w {
+        canvas.blend_pixel(px + 1, py, c);
+    }
+    if py + 1 < h {
+        canvas.blend_pixel(px, py + 1, c);
+        if px + 1 < w {
+            canvas.blend_pixel(px + 1, py + 1, c);
+        }
+    }
+}
+
+#[total]
+pub fn draw_noise_field(
+    canvas: &mut Canvas<'_>,
+    seed: u32,
+    time_q16: i64,
+    scale_shift: u32,
+    color_a: Rgba,
+    color_b: Rgba,
+    alpha: u8,
+) {
+    if alpha == 0 || canvas.width == 0 || canvas.height == 0 {
+        return;
+    }
+    let step = noise_step_q16(scale_shift);
+    let w = canvas.width as i32;
+    let h = canvas.height as i32;
+    let drift_x = time_q16 / 2;
+    let drift_y = time_q16 / 3;
+    let mut py: i32 = 0;
+    while py < h {
+        let ny = (py as i64) * step;
+        let mut px: i32 = 0;
+        while px < w {
+            let nx = (px as i64) * step;
+            let n0 = noise_3d_q16(nx + drift_x, ny - drift_y, time_q16, seed);
+            let n1 = noise_2d_q16(nx * 2 - time_q16, ny * 2 + drift_x, seed.wrapping_add(97));
+            let val = clamp_i64((n0 * 3 + n1) / 4, 0, SCALE);
+            let col = lerp_color(color_a, color_b, val).with_alpha(alpha);
+            draw_block_2x2(canvas, px, py, col);
+            px += 2;
+        }
+        py += 2;
+    }
+}

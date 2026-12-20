@@ -1,0 +1,163 @@
+{
+  "strike": "Strike G: Full ElevenLabs v3 Cinema .rscene -> Unified --gpu Vulkan WGSL Render",
+  "adapter": {
+    "backend": "Vulkan",
+    "name": "llvmpipe (LLVM 20.1.2, 256 bits)",
+    "vendor": 65541,
+    "device": 0,
+    "device_type": "Cpu",
+    "driver": "llvmpipe",
+    "driver_info": "Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2)"
+  },
+  "validation": {
+    "ok": true,
+    "backend": "Vulkan",
+    "device": "llvmpipe (LLVM 20.1.2, 256 bits)",
+    "shader": "ui_compositor.wgsl",
+    "pipelines": [
+      "clear_bg",
+      "composite_tiled",
+      "roi_blur",
+      "pack_rgba8"
+    ],
+    "cinema_pipelines": [
+      "mesh_bg",
+      "orb",
+      "hex_radar",
+      "waveform",
+      "rain",
+      "sparkle"
+    ],
+    "tile_size": 16
+  },
+  "note": "Executed on real Vulkan SPIR-V compute pipelines via Mesa llvmpipe (CPU-emulated Vulkan because /dev/dri is absent on this VM). Identical WGSL/SPIR-V pipelines run natively on physical GPUs.",
+  "full_540f_720p_render": {
+    "output_mp4": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_g_demo/eleven_v3_full_gpu.mp4",
+    "size_bytes": 7715959,
+    "width": 1280,
+    "height": 720,
+    "fps": 30,
+    "frames": 540,
+    "duration_sec": 18.0,
+    "video_codec": "h264",
+    "audio_codec": "aac",
+    "audio_sample_rate": 44100,
+    "audio_channels": 2,
+    "avg_gpu_ms_per_frame": 60.91,
+    "wall_seconds": 46.587,
+    "end_to_end_fps": 11.591,
+    "rgb24_temp_files_created": 0
+  },
+  "speed_comparison_540f_720p": {
+    "stage0_cpu_serial": {
+      "wall_seconds": 357.0,
+      "fps": 1.51,
+      "gpu_speedup_x": 7.68
+    },
+    "strike_a_cpu_concurrency_4": {
+      "wall_seconds": 162.0,
+      "fps": 3.33,
+      "gpu_speedup_x": 3.48
+    },
+    "official_remotion_4_0_550": {
+      "fps": 4.92,
+      "gpu_speedup_x": 2.36
+    },
+    "strike_g_unified_gpu_vulkan": {
+      "wall_seconds": 46.587,
+      "fps": 11.591
+    }
+  },
+  "cpu_vs_gpu_parity_6frames": {
+    "frames": {
+      "15": {
+        "frame": 15,
+        "psnr_db": 33.33,
+        "ssim": 0.95803,
+        "mean_abs_diff": 1.85
+      },
+      "120": {
+        "frame": 120,
+        "psnr_db": 38.44,
+        "ssim": 0.96465,
+        "mean_abs_diff": 2.197
+      },
+      "150": {
+        "frame": 150,
+        "psnr_db": 30.96,
+        "ssim": 0.95077,
+        "mean_abs_diff": 2.325
+      },
+      "215": {
+        "frame": 215,
+        "psnr_db": 33.65,
+        "ssim": 0.95532,
+        "mean_abs_diff": 2.257
+      },
+      "285": {
+        "frame": 285,
+        "psnr_db": 39.94,
+        "ssim": 0.9581,
+        "mean_abs_diff": 1.732
+      },
+      "488": {
+        "frame": 488,
+        "psnr_db": 24.24,
+        "ssim": 0.89932,
+        "mean_abs_diff": 6.245
+      }
+    },
+    "mean_psnr_db": 33.43,
+    "mean_ssim": 0.9477
+  },
+  "ai_director_audit": {
+    "quality_score": 88.2,
+    "grade": "B",
+    "broadcast_ready": true,
+    "critical_issues": 0,
+    "pillar_scores": {
+      "luminance": 100.0,
+      "contrast": 81.8,
+      "layout": 70.0,
+      "temporal": 92.0,
+      "audio": 100.0
+    },
+    "audio_lufs": -20.2,
+    "audio_true_peak_dbtp": -3.5,
+    "audio_score": 100.0
+  },
+  "uhd_4k_proof": {
+    "resolution": "3840x2160",
+    "rscene": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_g_demo/eleven_v3_4k.rscene",
+    "warm_gpu_ms": {
+      "150": 730.2,
+      "215": 351.94,
+      "285": 233.56
+    },
+    "sha256": {
+      "150": "69466e6fcdf4599dd73ab55711350de8275300ad34537f954d33f7d12460c3f5",
+      "215": "e7fcd795374033233f19ccd0b0aae44e823f4b92fcd410c0a429a24f25d54236",
+      "285": "218edb43cc56ddb212bd011b49fedb32e871468b9ed6c54fb43808eeb695f22d"
+    },
+    "bit_exact_repeat_f285": true,
+    "pngs": {
+      "f150": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_g_demo/eleven_v3_4k_f150.png",
+      "f215": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_g_demo/eleven_v3_4k_f215.png",
+      "f285": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_g_demo/eleven_v3_4k_f285.png"
+    }
+  },
+  "determinism_720p_f150": {
+    "run1_sha256": "4c6add0a377d7d3ae60fb3a6facdf437e12a0b19185c136740f469201d3c4cbd",
+    "run2_sha256": "4c6add0a377d7d3ae60fb3a6facdf437e12a0b19185c136740f469201d3c4cbd",
+    "bit_exact": true
+  },
+  "artifacts": {
+    "mp4": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_g_demo/eleven_v3_full_gpu.mp4",
+    "contact_sheet": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_g_demo/gpu_full_contact_sheet.png",
+    "cpu_vs_gpu_sheet": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_g_demo/eleven_v3_cpu_vs_gpu.png",
+    "uhd_4k_f150": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_g_demo/eleven_v3_4k_f150.png",
+    "uhd_4k_f215": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_g_demo/eleven_v3_4k_f215.png",
+    "uhd_4k_f285": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_g_demo/eleven_v3_4k_f285.png",
+    "director_audit_json": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_g_demo/director_audit.json"
+  }
+}

@@ -1,0 +1,156 @@
+//! Pure-Rattle WOFF 1.0 header + table-directory parser.
+//!
+//! WOFF1 wraps SFNT tables in optionally zlib-compressed streams. This module
+//! parses the 44-byte `wOFF` header and 20-byte table records, and can extract:
+//! - uncompressed tables (`compLength == origLength` passthrough), and
+//! - tables whose zlib stream consists of a single stored (uncompressed
+//!   DEFLATE BTYPE=00) block.
+//! Huffman-compressed DEFLATE tables (BTYPE 01/10) return `false` (clear
+//! unsupported): full WOFF1/WOFF2 decompression is handled host-side by
+//! FreeType's `FT_New_Face` in the C FFI bridge (`tools/fonts_ffi`).
+//! WOFF2 (`wOF2`) is host-side FreeType only; the pure-Rattle SFNT parser
+//! rejects `wOFF`/`wOF2` magic as `SFNT_KIND_INVALID`.
+
+use crate::sfnt::{SFNT_INVALID_OFFSET, read_be_u16, read_be_u32};
+
+pub const WOFF1_MAGIC: u32 = 2001684038;
+
+#[derive(Copy, Clone)]
+pub struct Woff1Info {
+    pub valid: bool,
+    pub flavor: u32,
+    pub length: u32,
+    pub num_tables: u32,
+    pub total_sfnt_size: u32,
+}
+
+#[derive(Copy, Clone)]
+pub struct Woff1Table {
+    pub found: bool,
+    pub offset: u32,
+    pub comp_len: u32,
+    pub orig_len: u32,
+    pub uncompressed: bool,
+}
+
+#[total]
+pub fn woff1_parse_header(bytes: &[u8]) -> Woff1Info {
+    if bytes.len() < 44 {
+        return Woff1Info {
+            valid: false, flavor: 0, length: 0, num_tables: 0, total_sfnt_size: 0,
+        };
+    }
+    let magic = read_be_u32(bytes, 0);
+    let num_tables = read_be_u16(bytes, 12);
+    let dir_end = 44u64 + (num_tables as u64) * 20u64;
+    let valid = magic == WOFF1_MAGIC && num_tables > 0 && num_tables <= 4096
+        && dir_end <= bytes.len() as u64;
+    Woff1Info {
+        valid,
+        flavor: read_be_u32(bytes, 4),
+        length: read_be_u32(bytes, 8),
+        num_tables,
+        total_sfnt_size: read_be_u32(bytes, 16),
+    }
+}
+
+/// Finds a WOFF1 table record by 4-byte tag (e.g. `TAG_HEAD`).
+#[total]
+pub fn woff1_find_table(bytes: &[u8], tag: u32) -> Woff1Table {
+    let info = woff1_parse_header(bytes);
+    if !info.valid {
+        return Woff1Table {
+            found: false, offset: 0, comp_len: 0, orig_len: 0, uncompressed: false,
+        };
+    }
+    let mut i: u32 = 0;
+    while i < info.num_tables {
+        let p = 44 + (i as usize) * 20;
+        if p >= bytes.len() || bytes.len() - p < 20 {
+            break;
+        }
+        if read_be_u32(bytes, p) == tag {
+            let off = read_be_u32(bytes, p + 4);
+            let comp = read_be_u32(bytes, p + 8);
+            let orig = read_be_u32(bytes, p + 12);
+            return Woff1Table {
+                found: true,
+                offset: off,
+                comp_len: comp,
+                orig_len: orig,
+                uncompressed: comp == orig,
+            };
+        }
+        i += 1;
+    }
+    Woff1Table {
+        found: false, offset: 0, comp_len: 0, orig_len: 0, uncompressed: false,
+    }
+}
+
+#[total]
+fn woff1_copy_raw(bytes: &[u8], src: usize, out: &mut [u8], n: usize) -> bool {
+    if n > out.len() || src > bytes.len() || bytes.len() - src < n {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        out[i] = bytes[src + i];
+        i += 1;
+    }
+    true
+}
+
+/// Extracts a table payload into `out` for uncompressed tables and single
+/// stored-block zlib streams; returns `false` for Huffman-compressed streams
+/// or bounds/size mismatches.
+#[total]
+pub fn woff1_extract_table(
+    bytes: &[u8], tbl: Woff1Table, out: &mut [u8],
+) -> bool {
+    if !tbl.found {
+        return false;
+    }
+    let orig = tbl.orig_len as usize;
+    if orig > out.len() || tbl.offset == SFNT_INVALID_OFFSET {
+        return false;
+    }
+    let off = tbl.offset as usize;
+    if tbl.comp_len == tbl.orig_len {
+        return woff1_copy_raw(bytes, off, out, orig);
+    }
+    if off > bytes.len() || bytes.len() - off < 3 {
+        return false;
+    }
+    if tbl.comp_len < 7 {
+        return false;
+    }
+    let cmf = bytes[off] as u32;
+    let flg = bytes[off + 1] as u32;
+    if (cmf & 15) != 8 || (((cmf << 8) | flg) % 31) != 0 || (flg & 32) != 0 {
+        return false;
+    }
+    let d0 = bytes[off + 2] as u32;
+    let bfinal = d0 & 1;
+    let btype = (d0 >> 1) & 3;
+    if btype != 0 || bfinal != 1 {
+        return false;
+    }
+    if off > bytes.len() || bytes.len() - off < 7 {
+        return false;
+    }
+    let len = read_be_u16_le(bytes, off + 3);
+    let nlen = read_be_u16_le(bytes, off + 5);
+    if (len ^ nlen) != 65535 || (len as usize) != orig {
+        return false;
+    }
+    woff1_copy_raw(bytes, off + 7, out, orig)
+}
+
+#[total]
+fn read_be_u16_le(bytes: &[u8], off: usize) -> u32 {
+    if off >= bytes.len() || bytes.len() - off < 2 {
+        return 0;
+    }
+    (bytes[off] as u32) | ((bytes[off + 1] as u32) << 8)
+}

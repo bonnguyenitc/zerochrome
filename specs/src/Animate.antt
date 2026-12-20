@@ -1,0 +1,197 @@
+-- Formally verified specifications and machine-checked proofs for remotion_animate.
+-- Covers Q16.16 fixed-point clamping, linear interpolation, easing curves,
+-- color channel interpolation, and overshoot-clamped spring physics.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from native.Bool use leb, ltb
+from native.Nat use
+    div-le_of_le-mul, le_of_mul-le-mul_left, mul-div-le, mul-div_cancel, mul-le-mul,
+    mul-le-mul_left, mul-le-mul_right, mul-zero, mul_assoc, mul_comm, zero-div
+from std.Bool use Bool, cond, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+-- Q16.16 fixed-point unit scale (1.0 = 65536).
+abbrev pub SCALE : ℕ
+SCALE = 65536
+
+-- Clamping over native naturals.
+abbrev pub clamp_nat : ℕ → ℕ → ℕ → ℕ
+clamp_nat x lo hi = cond (ltb x lo) lo (cond (ltb hi x) hi x)
+
+pub clamp_in_bounds : (x lo hi : ℕ) → lo ≤ hi → (lo ≤ clamp_nat x lo hi) × (clamp_nat x lo hi ≤ hi)
+clamp_in_bounds x lo hi h = grind
+
+-- Linear interpolation in Q16.16 fixed-point for a ≤ b and t ∈ [0, SCALE].
+abbrev pub lerp_nat : ℕ → ℕ → ℕ → ℕ
+lerp_nat a b t = a + (b - a) * t / SCALE
+
+pub lerp_zero : (a b : ℕ) → lerp_nat a b 0 ≡ a
+lerp_zero a b =
+    let z1 : (b - a) * 0 ≡ 0 = mul-zero (b - a) in
+    let z2 : 0 / SCALE ≡ 0 = zero-div SCALE in
+    grind only (z1, z2)
+
+pub lerp_one : (a b : ℕ) → a ≤ b → lerp_nat a b SCALE ≡ b
+lerp_one a b h =
+    let c : (b - a) * SCALE / SCALE ≡ b - a = mul-div_cancel (b - a) omega in
+    omega c
+
+pub lerp_bounds :
+    (a b t : ℕ) → a ≤ b → t ≤ SCALE → (a ≤ lerp_nat a b t) × (lerp_nat a b t ≤ b)
+lerp_bounds a b t hab ht =
+    let step1 : (b - a) * t ≤ (b - a) * SCALE = mul-le-mul_left (b - a) ht in
+    let step2 : (b - a) * SCALE ≡ SCALE * (b - a) = mul_comm (b - a) SCALE in
+    let step3 : (b - a) * t ≤ SCALE * (b - a) = rw (← step2) step1 in
+    let step4 : (b - a) * t / SCALE ≤ b - a = div-le_of_le-mul SCALE step3 in
+    (omega, omega step4)
+
+-- Q16.16 easing curves over [0, SCALE].
+abbrev pub ease_quad_in : ℕ → ℕ
+ease_quad_in t = t * t / SCALE
+
+pub ease_quad_in_zero : ease_quad_in 0 ≡ 0
+ease_quad_in_zero = refl
+
+pub ease_quad_in_one : ease_quad_in SCALE ≡ SCALE
+ease_quad_in_one = refl
+
+pub ease_quad_in_bounds : (t : ℕ) → t ≤ SCALE → ease_quad_in t ≤ SCALE
+ease_quad_in_bounds t ht = div-le_of_le-mul SCALE (mul-le-mul ht ht)
+
+abbrev pub ease_quad_out : ℕ → ℕ
+ease_quad_out t = SCALE - (SCALE - t) * (SCALE - t) / SCALE
+
+pub ease_quad_out_zero : ease_quad_out 0 ≡ 0
+ease_quad_out_zero = refl
+
+pub ease_quad_out_one : ease_quad_out SCALE ≡ SCALE
+ease_quad_out_one = refl
+
+pub ease_quad_out_bounds : (t : ℕ) → t ≤ SCALE → ease_quad_out t ≤ SCALE
+ease_quad_out_bounds t ht = omega
+
+abbrev pub ease_cubic_in : ℕ → ℕ
+ease_cubic_in t = (t * t / SCALE) * t / SCALE
+
+pub ease_cubic_in_zero : ease_cubic_in 0 ≡ 0
+ease_cubic_in_zero = refl
+
+pub ease_cubic_in_one : ease_cubic_in SCALE ≡ SCALE
+ease_cubic_in_one = refl
+
+pub ease_cubic_in_bounds : (t : ℕ) → t ≤ SCALE → ease_cubic_in t ≤ SCALE
+ease_cubic_in_bounds t ht =
+    let sq : t * t / SCALE ≤ SCALE = ease_quad_in_bounds t ht in
+    div-le_of_le-mul SCALE (mul-le-mul sq ht)
+
+abbrev pub ease_smoothstep : ℕ → ℕ
+ease_smoothstep t = (t * t / SCALE) * (3 * SCALE - 2 * t) / SCALE
+
+pub ease_smoothstep_zero : ease_smoothstep 0 ≡ 0
+ease_smoothstep_zero = refl
+
+pub ease_smoothstep_one : ease_smoothstep SCALE ≡ SCALE
+ease_smoothstep_one = refl
+
+pub ease_smoothstep_bounds : (t : ℕ) → t ≤ SCALE → ease_smoothstep t ≤ SCALE
+ease_smoothstep_bounds t ht =
+    let d : ℕ = SCALE - t in
+    let h_sum : t + d ≡ SCALE = omega in
+    let h_lin : 3 * SCALE - 2 * t ≡ t + 3 * d = omega in
+    let poly : t * t * (t + 3 * d) ≤ (t + d) * (t + d) * (t + d) = omega in
+    let h_cube : t * t * (3 * SCALE - 2 * t) ≤ SCALE * (SCALE * SCALE) =
+        grind only (h_sum, h_lin, poly) in
+    let h_div : SCALE * (t * t / SCALE) ≤ t * t = mul-div-le (t * t) SCALE in
+    let h_mul : (SCALE * (t * t / SCALE)) * (3 * SCALE - 2 * t) ≤ t * t * (3 * SCALE - 2 * t) =
+        mul-le-mul_right (3 * SCALE - 2 * t) h_div in
+    let h_assoc : SCALE * ((t * t / SCALE) * (3 * SCALE - 2 * t)) ≤ SCALE * (SCALE * SCALE) =
+        rw (← mul_assoc SCALE (t * t / SCALE) (3 * SCALE - 2 * t)) (omega (h_mul, h_cube)) in
+    let h_num : (t * t / SCALE) * (3 * SCALE - 2 * t) ≤ SCALE * SCALE =
+        le_of_mul-le-mul_left h_assoc omega in
+    div-le_of_le-mul SCALE h_num
+
+-- Color channel interpolation in Q16.16 fixed-point: (a * (SCALE - t) + b * t) / SCALE.
+abbrev pub interp_channel : ℕ → ℕ → ℕ → ℕ
+interp_channel a b t = (a * (SCALE - t) + b * t) / SCALE
+
+pub interp_channel_zero : (a b : ℕ) → interp_channel a b 0 ≡ a
+interp_channel_zero a b =
+    let z : b * 0 ≡ 0 = mul-zero b in
+    let c : a * SCALE / SCALE ≡ a = mul-div_cancel a omega in
+    grind only (z, c)
+
+pub interp_channel_one : (a b : ℕ) → interp_channel a b SCALE ≡ b
+interp_channel_one a b =
+    let z : a * 0 ≡ 0 = mul-zero a in
+    let c : b * SCALE / SCALE ≡ b = mul-div_cancel b omega in
+    grind only (z, c)
+
+pub interp_channel_u8 :
+    (a b t : ℕ) → a ≤ 255 → b ≤ 255 → t ≤ SCALE → interp_channel a b t ≤ 255
+interp_channel_u8 a b t ha hb ht =
+    let pa : a * (SCALE - t) ≤ 255 * (SCALE - t) = mul-le-mul_right (SCALE - t) ha in
+    let pb : b * t ≤ 255 * t = mul-le-mul_right t hb in
+    let sum_bound : a * (SCALE - t) + b * t ≤ SCALE * 255 = omega (pa, pb) in
+    div-le_of_le-mul SCALE sum_bound
+
+-- Overshoot-clamped spring position step.
+abbrev pub clamp_spring_pos : Bool → ℕ → ℕ
+clamp_spring_pos clamp x = cond clamp (cond (leb x SCALE) x SCALE) x
+
+pub spring_clamp_step : (x : ℕ) → clamp_spring_pos true x ≤ SCALE
+spring_clamp_step x = grind
+
+-- 1D Bernstein cubic Bezier curve with fixed endpoints p0 = 0 and p3 = SCALE.
+abbrev pub cubic_bezier_nat : ℕ → ℕ → ℕ → ℕ
+cubic_bezier_nat t p1 p2 =
+    let u : ℕ = SCALE - t in
+    (3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * SCALE) / (SCALE * SCALE * SCALE)
+
+pub cubic_bezier_zero : (p1 p2 : ℕ) → cubic_bezier_nat 0 p1 p2 ≡ 0
+cubic_bezier_zero p1 p2 = omega
+
+pub cubic_bezier_one : (p1 p2 : ℕ) → cubic_bezier_nat SCALE p1 p2 ≡ SCALE
+cubic_bezier_one p1 p2 = omega
+
+-- Bhaskara I half-turn Q16.16 sine approximation for u ∈ [0, 32768] (angle in [0, π]).
+abbrev pub bhaskara_sin_half : ℕ → ℕ
+bhaskara_sin_half u =
+    let p : ℕ = u * (32768 - u) in
+    (16 * p * SCALE) / (5 * 32768 * 32768 - 4 * p)
+
+pub bhaskara_sin_zero : bhaskara_sin_half 0 ≡ 0
+bhaskara_sin_zero = refl
+
+pub bhaskara_sin_quarter : bhaskara_sin_half 16384 ≡ 65536
+bhaskara_sin_quarter = refl
+
+pub bhaskara_sin_half_turn : bhaskara_sin_half 32768 ≡ 0
+bhaskara_sin_half_turn = refl
+
+pub bhaskara_sin_bounds : (u : ℕ) → u ≤ 32768 → bhaskara_sin_half u ≤ SCALE
+bhaskara_sin_bounds u hu =
+    let step : (x k : ℕ) → 4 * (x * (x + k)) ≤ (x + (x + k)) * (x + (x + k)) = λ x k. omega in
+    let go : (a b : ℕ) → a + b ≡ 32768 → 4 * (a * b) ≤ 32768 * 32768 =
+        λ a b hsum.
+          let cases : (a ≤ b) ⊎ (b ≤ a) = omega in
+          elim cases [
+            inl hab ↦
+              let k : ℕ = b - a in
+              let hb : a + k ≡ b = omega in
+              let h1 : 4 * (a * (a + k)) ≤ (a + (a + k)) * (a + (a + k)) = step a k in
+              grind only (hb, hsum, h1)
+          | inr hba ↦
+              let k : ℕ = a - b in
+              let ha : b + k ≡ a = omega in
+              let h1 : 4 * (b * (b + k)) ≤ (b + (b + k)) * (b + (b + k)) = step b k in
+              let hcomm : b * a ≡ a * b = mul_comm b a in
+              let hsum2 : b + a ≡ 32768 = omega in
+              grind only (ha, hcomm, hsum2, h1)
+          ] in
+    let hp : 4 * (u * (32768 - u)) ≤ 32768 * 32768 = go u (32768 - u) omega in
+    let hnum : 16 * (u * (32768 - u)) ≤ 5 * 32768 * 32768 - 4 * (u * (32768 - u)) = omega hp in
+    let hmul :
+        (16 * (u * (32768 - u))) * SCALE ≤ (5 * 32768 * 32768 - 4 * (u * (32768 - u))) * SCALE =
+        mul-le-mul_right SCALE hnum in
+    div-le_of_le-mul (5 * 32768 * 32768 - 4 * (u * (32768 - u))) hmul

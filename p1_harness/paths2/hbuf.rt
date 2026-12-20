@@ -1,0 +1,205 @@
+//! Stdout framing and decimal text helpers for the paths2 harness.
+
+use remotion_paths2::{Crossing2, PCmd, Seg2};
+use std::arena::PageArena;
+
+pub fn pcms_ptr(arena: &mut PageArena, cap: usize) -> *mut PCmd {
+    arena.alloc_typed::<PCmd>(cap)
+}
+
+pub fn segs_ptr(arena: &mut PageArena, cap: usize) -> *mut Seg2 {
+    arena.alloc_typed::<Seg2>(cap)
+}
+
+pub fn i64_ptr(arena: &mut PageArena, cap: usize) -> *mut i64 {
+    arena.alloc_typed::<i64>(cap)
+}
+
+pub fn cross_ptr(arena: &mut PageArena, cap: usize) -> *mut Crossing2 {
+    arena.alloc_typed::<Crossing2>(cap)
+}
+
+pub fn bytes_ptr(arena: &mut PageArena, n: usize) -> *mut u8 {
+    let b = arena.alloc_bytes(n);
+    b.ptr_addr as *mut u8
+}
+
+#[derive(Drop)]
+pub struct Txt {
+    pub buf: [u8; 768],
+    pub n: usize,
+}
+
+pub fn txt_new() -> Txt {
+    Txt { buf: [32; 768], n: 0 }
+}
+
+pub fn t_byte(t: &mut Txt, b: u8) {
+    if t.n < 768 {
+        t.buf[t.n] = b;
+        t.n += 1;
+    }
+}
+
+pub fn t_str(t: &mut Txt, s: &[u8]) {
+    let mut i: usize = 0;
+    while i < s.len() {
+        t_byte(t, s[i]);
+        i += 1;
+    }
+}
+
+pub fn t_u64(t: &mut Txt, mut v: u64) {
+    let mut digits: [u8; 24] = [0; 24];
+    let mut cnt: usize = 0;
+    if v == 0 {
+        digits[0] = b'0';
+        cnt = 1;
+    } else {
+        while v > 0 && cnt < 24 {
+            digits[cnt] = b'0' + ((v % 10) as u8);
+            v /= 10;
+            cnt += 1;
+        }
+    }
+    let mut i = cnt;
+    while i > 0 {
+        i -= 1;
+        t_byte(t, digits[i]);
+    }
+}
+
+pub fn t_i64(t: &mut Txt, v: i64) {
+    if v < 0 {
+        t_byte(t, b'-');
+        t_u64(t, (-v) as u64);
+    } else {
+        t_u64(t, v as u64);
+    }
+}
+
+pub fn t_pair_i(t: &mut Txt, key: &[u8], v: i64) {
+    t_byte(t, b' ');
+    t_str(t, key);
+    t_byte(t, b'=');
+    t_i64(t, v);
+}
+
+pub fn t_pair_is(t: &mut Txt, prefix: &[u8], suffix: u8, v: i64) {
+    t_byte(t, b' ');
+    t_str(t, prefix);
+    t_byte(t, suffix);
+    t_byte(t, b'=');
+    t_i64(t, v);
+}
+
+pub fn t_pair_s(t: &mut Txt, key: &[u8], val: &[u8]) {
+    t_byte(t, b' ');
+    t_str(t, key);
+    t_byte(t, b'=');
+    t_str(t, val);
+}
+
+pub fn write_all_fd(fd: u32, data: &[u8]) -> bool {
+    let mut rest = data;
+    while rest.len() > 0 {
+        match std::io::write(fd, rest) {
+            Ok(count) => {
+                if count == 0 || count > rest.len() {
+                    return false;
+                }
+                rest = rest.split_at(count).1;
+            }
+            Err(err) => {
+                if err.code == 4 {
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn put_block(tag: &[u8], data: &[u8]) -> bool {
+    let mut hdr: [u8; 16] = [0; 16];
+    let mut i: usize = 0;
+    while i < 8 && i < tag.len() {
+        hdr[i] = tag[i];
+        i += 1;
+    }
+    let mut len: u64 = data.len() as u64;
+    let mut j: usize = 0;
+    while j < 8 {
+        hdr[8 + j] = (len % 256) as u8;
+        len /= 256;
+        j += 1;
+    }
+    if !write_all_fd(1, hdr.split_at(16).0) {
+        return false;
+    }
+    write_all_fd(1, data)
+}
+
+pub fn t_flush(t: &mut Txt) {
+    t_byte(t, b'\n');
+    put_block(b"TXT00000", t.buf.split_at(t.n).0);
+    t.n = 0;
+}
+
+pub fn put_img_frame(idx: u32, w: u32, h: u32, pixels: &[u8]) -> bool {
+    let mut hdr: [u8; 16] = [0; 16];
+    hdr[0] = b'I';
+    hdr[1] = b'M';
+    hdr[2] = b'G';
+    let mut v = idx;
+    let mut div: u32 = 10000;
+    let mut p: usize = 3;
+    while p < 8 {
+        hdr[p] = b'0' + ((v / div) % 10) as u8;
+        div /= 10;
+        p += 1;
+    }
+    let plen: u64 = (8 + pixels.len()) as u64;
+    let mut len = plen;
+    let mut j: usize = 0;
+    while j < 8 {
+        hdr[8 + j] = (len % 256) as u8;
+        len /= 256;
+        j += 1;
+    }
+    let mut wh: [u8; 8] = [0; 8];
+    wh[0] = (w % 256) as u8;
+    wh[1] = ((w / 256) % 256) as u8;
+    wh[2] = ((w / 65536) % 256) as u8;
+    wh[3] = ((w / 16777216) % 256) as u8;
+    wh[4] = (h % 256) as u8;
+    wh[5] = ((h / 256) % 256) as u8;
+    wh[6] = ((h / 65536) % 256) as u8;
+    wh[7] = ((h / 16777216) % 256) as u8;
+    if !write_all_fd(1, hdr.split_at(16).0) {
+        return false;
+    }
+    if !write_all_fd(1, wh.split_at(8).0) {
+        return false;
+    }
+    write_all_fd(1, pixels)
+}
+
+pub fn finish_frame(
+    idx: u32, name: &[u8], w: u32, h: u32, pixels: &[u8], touched: usize, ok: bool,
+) {
+    let mut t = txt_new();
+    t_pair_i(&mut t, b"img", idx as i64);
+    t_pair_s(&mut t, b"name", name);
+    t_pair_i(&mut t, b"w", w as i64);
+    t_pair_i(&mut t, b"h", h as i64);
+    t_pair_i(&mut t, b"touched", touched as i64);
+    if ok {
+        t_pair_i(&mut t, b"ok", 1);
+    } else {
+        t_pair_i(&mut t, b"ok", 0);
+    }
+    t_flush(&mut t);
+    put_img_frame(idx, w, h, pixels);
+}

@@ -1,0 +1,224 @@
+//! Linear-light sRGB conversion and motion-blur / trail accumulation on premultiplied RGBA32.
+
+use crate::premul2::{px_scale_alpha, px_to_straight, source_over, Px};
+use crate::util2::{clamp_q16, clamp_u8_i64};
+
+/// Fixed-point sRGB electro-optical transfer: returns Q16 linear light (65536 = 1.0).
+/// Quadratic linear toe for c <= 10, then a fixed-point fifth-root Newton iteration
+/// for the 2.4 power (`x^2.4 = x^2 * (x^2)^0.2`). Max absolute error < 3e-5 of full
+/// scale (max relative error 0.55% at the darkest non-zero codes, <0.1% for c >= 16).
+#[total]
+pub fn srgb_to_linear_q16(c: u8) -> u64 {
+    let ci = c as u64;
+    if ci <= 10 {
+        return (ci * 6553600 + 164730) / 329460;
+    }
+    let xq = (ci * 65536 + 127) / 255;
+    let base = ((xq + 3604) * 65536 + 34570) / 69140;
+    let base2 = (base * base + 32768) / 65536;
+    let mut y: u64 = 65536;
+    let mut it: u32 = 0;
+    while it < 14 {
+        let y2 = (y * y + 32768) / 65536;
+        let y4 = (y2 * y2 + 32768) / 65536;
+        if y4 == 0 {
+            it = 14;
+        } else {
+            let q = (base2 * 65536) / y4;
+            y = (4 * y + q + 2) / 5;
+            it += 1;
+        }
+    }
+    let r = (base2 * y + 32768) / 65536;
+    if r > 65536 { 65536 } else { r }
+}
+
+/// Builds the 256-entry Q16 linear-light LUT (values are in `0..65536`).
+#[total]
+pub fn srgb_lut_build(lut: &mut [u32]) -> bool {
+    if lut.len() < 256 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 256 {
+        lut[i] = srgb_to_linear_q16(i as u8) as u32;
+        i += 1;
+    }
+    true
+}
+
+/// Inverse sRGB transfer by monotone binary search over the exact forward LUT.
+#[total]
+pub fn linear_q16_to_srgb(x_q16: u64) -> u8 {
+    if x_q16 == 0 {
+        return 0;
+    }
+    if x_q16 >= 65536 {
+        return 255;
+    }
+    let mut lo: u64 = 0;
+    let mut hi: u64 = 255;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if srgb_to_linear_q16(mid as u8) <= x_q16 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let vlo = srgb_to_linear_q16(lo as u8);
+    let vhi = srgb_to_linear_q16(hi as u8);
+    if x_q16 - vlo <= vhi - x_q16 {
+        lo as u8
+    } else {
+        hi as u8
+    }
+}
+
+/// Accumulates one premultiplied RGBA32 sample into a linear-light u64 accumulator
+/// (`acc` has 4 u64 lanes per pixel; one weight per pixel). Returns false on size mismatch.
+#[total]
+pub fn mblur_sample_accum(acc: &mut [u64], src_rgba: &[u8], shutter_weight_q16: i64) -> bool {
+    if acc.len() < src_rgba.len() {
+        return false;
+    }
+    let npx = src_rgba.len() / 4;
+    let w = clamp_q16(shutter_weight_q16) as u64;
+    let mut p: usize = 0;
+    while p < npx {
+        let idx = p * 4;
+        let sp = Px {
+            r: src_rgba[idx], g: src_rgba[idx + 1], b: src_rgba[idx + 2], a: src_rgba[idx + 3],
+        };
+        let st = px_to_straight(sp);
+        let a = st[3] as u64;
+        if a > 0 && w > 0 {
+            let aq = (a * 65536 + 127) / 255;
+            let mut ch: usize = 0;
+            while ch < 3 {
+                let lin = srgb_to_linear_q16(st[ch]);
+                let prem = (lin * aq) / 65536;
+                acc[idx + ch] += prem * w;
+                ch += 1;
+            }
+            acc[idx + 3] += aq * w;
+        }
+        p += 1;
+    }
+    true
+}
+
+#[total]
+fn zero_px(out_rgba: &mut [u8], idx: usize) {
+    if idx + 3 < out_rgba.len() {
+        out_rgba[idx] = 0;
+        out_rgba[idx + 1] = 0;
+        out_rgba[idx + 2] = 0;
+        out_rgba[idx + 3] = 0;
+    }
+}
+
+#[total]
+fn resolve_one(acc: &[u64], idx: usize, total_weight_q16: u64, out_rgba: &mut [u8]) {
+    if idx + 3 >= acc.len() || idx + 3 >= out_rgba.len() {
+        return;
+    }
+    let aacc = acc[idx + 3];
+    if aacc == 0 || total_weight_q16 == 0 {
+        zero_px(out_rgba, idx);
+        return;
+    }
+    let avg_a = aacc / total_weight_q16;
+    if avg_a == 0 {
+        zero_px(out_rgba, idx);
+        return;
+    }
+    let oa = clamp_u8_i64(((avg_a * 255 + 32768) / 65536) as i64);
+    let mut ch: usize = 0;
+    while ch < 3 {
+        let avg_lp = acc[idx + ch] / total_weight_q16;
+        let straight_lin = (avg_lp * 65536) / avg_a;
+        let s = linear_q16_to_srgb(straight_lin) as i64;
+        let oc = (s * (oa as i64) + 127) / 255;
+        let lim = oa as i64;
+        let cv = if oc > lim { lim } else { oc };
+        out_rgba[idx + ch] = clamp_u8_i64(cv);
+        ch += 1;
+    }
+    out_rgba[idx + 3] = oa;
+}
+
+/// Resolves linear-light accumulators to premultiplied RGBA32 (divide by total weight).
+#[total]
+pub fn mblur_resolve(acc: &[u64], total_weight_q16: u64, out_rgba: &mut [u8]) -> bool {
+    if acc.len() < out_rgba.len() {
+        return false;
+    }
+    let npx = out_rgba.len() / 4;
+    let mut p: usize = 0;
+    while p < npx {
+        resolve_one(acc, p * 4, total_weight_q16, out_rgba);
+        p += 1;
+    }
+    true
+}
+
+#[total]
+fn trail_composite_layer(
+    out: &mut [u8], layers: &[u8], base: usize, npx: usize, opacity_q16: i64,
+) {
+    let mut p: usize = 0;
+    while p < npx {
+        let idx = p * 4;
+        let si = base + idx;
+        if idx + 3 < out.len() && si + 3 < layers.len() {
+            let sp = Px {
+                r: layers[si], g: layers[si + 1], b: layers[si + 2], a: layers[si + 3],
+            };
+            let dp = Px { r: out[idx], g: out[idx + 1], b: out[idx + 2], a: out[idx + 3] };
+            let scaled = px_scale_alpha(sp, opacity_q16);
+            let o = source_over(dp, scaled, 0);
+            out[idx] = o.r;
+            out[idx + 1] = o.g;
+            out[idx + 2] = o.b;
+            out[idx + 3] = o.a;
+        }
+        p += 1;
+    }
+}
+
+/// Mixes `k` lagged RGBA32 frames (layer 0 = newest) using supplied per-layer opacities,
+/// compositing from oldest to newest with source-over.
+#[total]
+pub fn trail_compose(
+    out: &mut [u8], layers: &[u8], k: u32, w: u32, h: u32, opacities_q16: &[i64],
+) -> bool {
+    if k == 0 || opacities_q16.len() < k as usize {
+        return false;
+    }
+    let total = (w as u64) * (h as u64);
+    if total > 4611686018427387903 {
+        return false;
+    }
+    let bytes = (total as usize) * 4;
+    let need = (bytes as u64) * (k as u64);
+    if need > 4611686018427387903 {
+        return false;
+    }
+    if out.len() < bytes || layers.len() < (need as usize) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < bytes {
+        out[i] = 0;
+        i += 1;
+    }
+    let npx = total as usize;
+    let mut li: i64 = (k as i64) - 1;
+    while li >= 0 {
+        let op = clamp_q16(opacities_q16[li as usize]);
+        trail_composite_layer(out, layers, (li as usize) * bytes, npx, op);
+        li -= 1;
+    }
+    true
+}

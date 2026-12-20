@@ -1,0 +1,187 @@
+//! Premultiplied RGBA32 pixel type, straight conversions, and W3C source-over compositing.
+
+use crate::blend2::blend_rgb_q16;
+use crate::util2::{clamp_q16, clamp_u8_i64, min_i64};
+
+#[derive(Copy, Clone)]
+pub struct Px {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+/// Converts straight (non-premultiplied) RGBA bytes into a premultiplied `Px`.
+#[total]
+pub fn px_from_straight(r: u8, g: u8, b: u8, a: u8) -> Px {
+    let a64 = a as i64;
+    let rp = ((r as i64) * a64 + 127) / 255;
+    let gp = ((g as i64) * a64 + 127) / 255;
+    let bp = ((b as i64) * a64 + 127) / 255;
+    Px {
+        r: clamp_u8_i64(rp),
+        g: clamp_u8_i64(gp),
+        b: clamp_u8_i64(bp),
+        a,
+    }
+}
+
+/// Converts a premultiplied `Px` back to straight RGBA bytes.
+#[total]
+pub fn px_to_straight(p: Px) -> [u8; 4] {
+    if p.a == 0 {
+        return [0, 0, 0, 0];
+    }
+    let a64 = p.a as i64;
+    let r = ((p.r as i64) * 255 + a64 / 2) / a64;
+    let g = ((p.g as i64) * 255 + a64 / 2) / a64;
+    let b = ((p.b as i64) * 255 + a64 / 2) / a64;
+    [clamp_u8_i64(r), clamp_u8_i64(g), clamp_u8_i64(b), p.a]
+}
+
+/// Enforces the premultiplied invariant `r, g, b <= a`.
+#[total]
+pub fn px_clamp_premul(p: Px) -> Px {
+    let a = p.a as i64;
+    let r = min_i64(p.r as i64, a);
+    let g = min_i64(p.g as i64, a);
+    let b = min_i64(p.b as i64, a);
+    Px {
+        r: r as u8,
+        g: g as u8,
+        b: b as u8,
+        a: p.a,
+    }
+}
+
+/// Scales premultiplied pixel channels and alpha by a Q16 opacity factor.
+#[total]
+pub fn px_scale_alpha(p: Px, opacity_q16: i64) -> Px {
+    let op = clamp_q16(opacity_q16);
+    let a64 = ((p.a as i64) * op + 32768) / 65536;
+    let r64 = ((p.r as i64) * op + 32768) / 65536;
+    let g64 = ((p.g as i64) * op + 32768) / 65536;
+    let b64 = ((p.b as i64) * op + 32768) / 65536;
+    let ao = clamp_u8_i64(a64) as i64;
+    Px {
+        r: min_i64(r64, ao) as u8,
+        g: min_i64(g64, ao) as u8,
+        b: min_i64(b64, ao) as u8,
+        a: ao as u8,
+    }
+}
+
+/// Linearly interpolates two premultiplied pixels with Q16 factor `t` (0 = a, 1 = b).
+#[total]
+pub fn px_lerp(a: Px, b: Px, t_q16: i64) -> Px {
+    let t = clamp_q16(t_q16);
+    let inv = 65536 - t;
+    let r = ((a.r as i64) * inv + (b.r as i64) * t + 32768) / 65536;
+    let g = ((a.g as i64) * inv + (b.g as i64) * t + 32768) / 65536;
+    let bl = ((a.b as i64) * inv + (b.b as i64) * t + 32768) / 65536;
+    let al = ((a.a as i64) * inv + (b.a as i64) * t + 32768) / 65536;
+    let ao = clamp_u8_i64(al) as i64;
+    Px {
+        r: min_i64(r, ao) as u8,
+        g: min_i64(g, ao) as u8,
+        b: min_i64(bl, ao) as u8,
+        a: ao as u8,
+    }
+}
+
+#[total]
+fn px_plus_lighter_px(d: Px, s: Px) -> Px {
+    let a = min_i64(255, (d.a as i64) + (s.a as i64));
+    let r = min_i64(a, min_i64(255, (d.r as i64) + (s.r as i64)));
+    let g = min_i64(a, min_i64(255, (d.g as i64) + (s.g as i64)));
+    let b = min_i64(a, min_i64(255, (d.b as i64) + (s.b as i64)));
+    Px {
+        r: r as u8,
+        g: g as u8,
+        b: b as u8,
+        a: a as u8,
+    }
+}
+
+#[total]
+fn px_plus_px(d: Px, s: Px) -> Px {
+    let sa = s.a as i64;
+    let da = d.a as i64;
+    let a = (sa * 255 + da * (255 - sa) + 127) / 255;
+    let r = min_i64(a, min_i64(255, (d.r as i64) + (s.r as i64)));
+    let g = min_i64(a, min_i64(255, (d.g as i64) + (s.g as i64)));
+    let b = min_i64(a, min_i64(255, (d.b as i64) + (s.b as i64)));
+    Px {
+        r: r as u8,
+        g: g as u8,
+        b: b as u8,
+        a: a as u8,
+    }
+}
+
+#[total]
+fn premul_over_normal(d: Px, s: Px) -> Px {
+    let sa = s.a as i64;
+    let da = d.a as i64;
+    let ao = (sa * 255 + da * (255 - sa) + 127) / 255;
+    let r = ((s.r as i64) * 255 + (d.r as i64) * (255 - sa) + 127) / 255;
+    let g = ((s.g as i64) * 255 + (d.g as i64) * (255 - sa) + 127) / 255;
+    let b = ((s.b as i64) * 255 + (d.b as i64) * (255 - sa) + 127) / 255;
+    Px {
+        r: min_i64(r, ao) as u8,
+        g: min_i64(g, ao) as u8,
+        b: min_i64(b, ao) as u8,
+        a: ao as u8,
+    }
+}
+
+/// W3C blending + Porter-Duff source-over compositing in high-precision fixed point.
+/// `Cr = (1 - ab) * Cs + ab * B(Cb, Cs)`, `co = as * Cr + ab * (1 - as) * Cb`.
+#[total]
+fn blend_over_general(d: Px, s: Px, blend: u8) -> Px {
+    let sa = s.a as i64;
+    let da = d.a as i64;
+    let ao = (sa * 255 + da * (255 - sa) + 127) / 255;
+    let srq = ((s.r as i64) * 65536 + sa / 2) / sa;
+    let sgq = ((s.g as i64) * 65536 + sa / 2) / sa;
+    let sbq = ((s.b as i64) * 65536 + sa / 2) / sa;
+    let drq = ((d.r as i64) * 65536 + da / 2) / da;
+    let dgq = ((d.g as i64) * 65536 + da / 2) / da;
+    let dbq = ((d.b as i64) * 65536 + da / 2) / da;
+    let (br, bg, bb) = blend_rgb_q16(blend, drq, dgq, dbq, srq, sgq, sbq);
+    let denom: i64 = 16711680;
+    let half: i64 = 8355840;
+    let rn = (255 - da) * sa * srq + sa * da * br + (255 - sa) * da * drq;
+    let gn = (255 - da) * sa * sgq + sa * da * bg + (255 - sa) * da * dgq;
+    let bn = (255 - da) * sa * sbq + sa * da * bb + (255 - sa) * da * dbq;
+    let r = (rn + half) / denom;
+    let g = (gn + half) / denom;
+    let b = (bn + half) / denom;
+    Px {
+        r: min_i64(r, ao) as u8,
+        g: min_i64(g, ao) as u8,
+        b: min_i64(b, ao) as u8,
+        a: ao as u8,
+    }
+}
+
+/// Composites premultiplied `src` over `dst` with W3C blend mode `blend` (0..17).
+/// Modes 0..15 are W3C separable/nonseparable modes; 16 = PlusLighter, 17 = Plus.
+#[total]
+pub fn source_over(dst: Px, src: Px, blend: u8) -> Px {
+    let d = px_clamp_premul(dst);
+    let s = px_clamp_premul(src);
+    if s.a == 0 {
+        return d;
+    }
+    if blend == 16 {
+        return px_plus_lighter_px(d, s);
+    }
+    if blend == 17 {
+        return px_plus_px(d, s);
+    }
+    if blend == 0 || d.a == 0 {
+        return premul_over_normal(d, s);
+    }
+    blend_over_general(d, s, blend)
+}

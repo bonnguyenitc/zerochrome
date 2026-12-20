@@ -1,0 +1,461 @@
+# `tools/tsx_compiler` — Tier A TSX/React compiler for `remotion-rattle`
+
+Zero-browser (Tier A) compiler that turns genuine Remotion v4 `.tsx` compositions into
+native Rattle `.rscene` scenes, rendered by the `build/remotion-rattle` ELF. An opt-in
+Tier B plugin (`tier_b.mjs`) rasterizes arbitrary HTML/CSS with system headless Chrome
+as an escape hatch — **Tier A never imports or launches any browser**.
+
+Everything lives inside `tools/tsx_compiler/` (code, `node_modules`, fixtures, tests).
+All files are ESM (`.mjs`, `"type": "module"`).
+
+---
+
+## 1. Pipeline
+
+```
+entry.tsx
+  │  src/loader.mjs      TypeScript `ts.transpileModule` -> CommonJS + VM module loader
+  │                      maps "react" -> runtime React shim, "remotion" -> Remotion API shim
+  ▼
+runtime React tree       src/runtime.mjs
+  │  createElement -> virtual nodes; function components invoked directly
+  │  hooks: pure per-frame render scope (see §3)
+  │  Remotion: useCurrentFrame/useVideoConfig, Sequence/Series/Loop/Freeze
+  │  frames, AbsoluteFill, Img, Video, Audio, delayRender barriers
+  │  math: official `remotion` dist/cjs pure-JS modules (random, interpolate,
+  │        Easing, spring, measureSpring, interpolateColors) or exact fallback
+  ▼
+host tree (div/span/img/text/audio/svg/native tags)
+  │  src/style.mjs + src/tailwind.mjs   tailwind classes + inline style -> canonical style
+  │  src/layout.mjs                     Yoga WASM Flexbox layout + op emission
+  │  src/assets.mjs                     PNG/JPG/... -> lossless RGBA QOI, video -> PPM, audio -> WAV
+  ▼
+Scene IR (plain JSON)  { width, height, fps, durationInFrames, frame, ops: [...], audioOps }
+  │  src/compiler.mjs   irToRscene() -> .rscene directives (from=frame, dur=1)
+  ▼
+.rscene text -> build/remotion-rattle ELF (stdin `RENDER raw start end`) -> raw RGB24
+  │  src/render.mjs    raw RGB -> PNG (zlib encoder) / ffmpeg -> MP4 (h264|vp9) / WAV
+  ▼
+still.png / out.mp4
+```
+
+### npm dependencies (installed inside `tools/tsx_compiler/node_modules`)
+
+| package | version | role |
+|---|---|---|
+| `typescript` | 5.9.3 | real `.tsx`/`.ts` -> CommonJS transpile (`jsx: React`) |
+| `yoga-layout` | 3.2.1 | real Flexbox layout engine (WASM, `setMeasureFunc` text measure) |
+| `remotion` | 4.0.550 | official pure-JS animation math required from `dist/cjs/` (`random.js`, `interpolate.js`, `easing.js`, `spring/index.js`, `interpolate-colors.js`) — untouched official implementations, no DOM/React needed |
+| `zod` | 3.25.76 (optionalDependencies) | real Zod v3 for composition `schema` validation; loaded lazily only when a TSX module imports `"zod"` / `"@remotion/zod-types"` |
+
+If `remotion` cannot be resolved, `src/remotion_math.mjs` falls back to faithful internal
+ports of the same algorithms.
+
+> Note: `typescript@7` (native preview) does not expose `transpileModule` in its Node
+> entry point, so `typescript@5.9.3` is pinned.
+
+---
+
+## 2. CLI
+
+```bash
+node tools/tsx_compiler/cli.mjs compositions <entry.tsx> [--props JSON] [--json]
+node tools/tsx_compiler/cli.mjs validate    <entry.tsx> [--json]
+node tools/tsx_compiler/cli.mjs still       <entry.tsx> --comp <id> --out still.png [--frame N] [--props JSON]
+node tools/tsx_compiler/cli.mjs render      <entry.tsx> --comp <id> --out out.mp4 [--props JSON]
+                                            [--frames A-B] [--codec h264|vp9] [--concurrency N]
+node tools/tsx_compiler/cli.mjs ir          <entry.tsx> --comp <id> [--frame N] [--props JSON] [--rscene]
+```
+
+Extra flags: `--rattle-bin <path>` (default `build/remotion-rattle`), `--asset-root <dir>`
+(default `/` because compiler-generated asset paths are absolute), `--scene-out <file.rscene>`,
+`--cache-dir <dir>` (asset cache, default `tools/tsx_compiler/.cache/assets`).
+`--frames A-B` is `[A, B)` end-exclusive. `--concurrency N` splits the frame range into
+contiguous chunks rendered by parallel Rattle processes, then streams raw RGB to one ffmpeg
+encoder; each frame is independent so output pixels are identical for any concurrency.
+
+Supported entry idioms:
+
+1. **Standard Remotion Root** — `registerRoot(Root)` or `export const Root`, where `Root`
+   returns `<Composition id component width height fps durationInFrames defaultProps/>`,
+   optionally nested in `<Folder name="...">` (nested folders supported; every composition
+   is listed with its `folder` path).
+2. **Config object** — default/named export `{ id, component, width, height, fps,
+   durationInFrames, defaultProps }` (or an array of them / `export const compositions = [...]`).
+
+`compositions`/`validate` print exact metadata. `validate` reports TypeScript/Runtime
+errors with `file:line:column`.
+
+---
+
+## 3. Runtime semantics (deterministic, frame-oriented)
+
+Every rendered frame re-expands the composition tree from scratch with `useCurrentFrame()`
+set to that frame (Components are pure functions of the frame, matching Remotion's
+rendering model). There is **no persistent hook state across frames**:
+
+| hook | Tier A behaviour |
+|---|---|
+| `useCurrentFrame()` | top of the frame stack (local frame inside `Sequence`/`Series.Sequence`/`Loop`, frozen frame inside `Freeze`) |
+| `useVideoConfig()` | `{ id, width, height, fps, durationInFrames, defaultProps, props }` |
+| `useState` / `useReducer` | returns `[initial, noopSetter]` fresh per render |
+| `useMemo(fn)` / `useCallback(fn)` | recomputed per render (`fn()` / `fn`) — deterministic |
+| `useRef(v)` | fresh `{ current: v }` per render |
+| `useEffect` / `useLayoutEffect` | **no-op** (effects never run; frame renders are pure) |
+| `useContext` | reads active `<Context.Provider>` stack |
+| `useId()` | deterministic counter reset per frame |
+| `React.memo` / `forwardRef` | supported (function components) |
+| class components | minimal support (`render()`, `this.props`) |
+
+Remotion components (nested frame stack):
+
+* `<Sequence from durationInFrames layout="absolute-fill"|"none" style>` — active when
+  `0 <= frame - from < durationInFrames`; children see local frame `frame - from`.
+  Negative `from` works (`local = frame - from`), so a sequence can start pre-rolled.
+  Default wrapper is an `AbsoluteFill` (style/className merged). `Series` implemented with
+  `<Series.Sequence durationInFrames offset>` (non-overlapping cumulative starts).
+* `<Loop durationInFrames times>` — hides when `frame >= durationInFrames * times` and
+  exposes `frame % durationInFrames` to children.
+* `<Freeze frame active={true|fn}>` — pushes exactly `frame` as the current frame for its
+  children (independent of an enclosing Sequence, matching Remotion's context math).
+* `<AbsoluteFill>` — absolute-fill flex column div with style/className merge.
+* `<Img src style>` — asset resolved to lossless RGBA `.qoi` (converted via ffprobe/ffmpeg +
+  JS QOI encoder) and drawn with `IMG` / `IMG_MASK` (rounded/circle mask) / `SPRITE`
+  (rotation & scale from `transform`).
+* `<Video>` / `<OffthreadVideo>` — source extracted to a PPM sequence with
+  `ffmpeg -nostdin`; the current local frame maps to `trim + local*playbackRate` (loop
+  aware) and is emitted as an `IMG` of that PPM frame (per-frame model).
+* `<Audio>` / `<Html5Audio>` — WAV-converted track recorded as `AUDIO_FILE` in the IR;
+  `render` runs Rattle with `RENDER audio` and muxes AAC into the MP4.
+* `staticFile(name)` resolves `<entryDir>/public/<name>`; `getInputProps()` returns
+  `defaultProps` merged with `--props` overrides.
+* `delayRender()` / `continueRender()` / `cancelRender()` — synchronous barrier: pending
+  handles after tree expansion throw a clear error; `cancelRender` throws immediately.
+* Extension tags (Rattle-native, exported from `"remotion"` shim): `<Star>`, `<Glow>`,
+  `<Noise>`, `<Mesh3D>` map directly to `STAR`, `GLOW`, `NOISE`, `MESH3D` directives.
+  (`<Star>` rotation speed is not animated in the static per-frame model.)
+
+Extended Remotion ecosystem surface (resolved by the loader, zero browser):
+
+* **`calculateMetadata`** on `<Composition>` (sync or async): after `defaultProps` +
+  `--props` are merged (and schema-validated), `await calculateMetadata({ props, defaultProps })`
+  is called; returned `{ durationInFrames, width, height, fps, props? }` override the
+  resolved composition metadata used by `compositions`, `validate`, `still`, `render`, IR
+  `CONFIG`, and the SDK bridge. `compositions` / `resolveCompositions(inputProps)` are
+  async for this reason.
+* **`<Still id component width height fps defaultProps/>`**: listed with `isStill: true`
+  and `durationInFrames: 1`; `still --frame N` renders the component with `useCurrentFrame()`
+  = `N` (frame 0 by default). Works inside `<Folder>`.
+* **Zod `schema`** on `<Composition>` (or config object): resolved props are validated with
+  `schema.safeParse(mergedProps)` (defaults applied). Invalid props reject with a clear
+  `Zod validation failed for composition "<id>": ...` error (CLI/bridge non-zero exit, no
+  silent render). A `propsSchema` JSON Schema description (object/properties/type/
+  minimum/maximum/default/required/format, `zColor()` → `format: "color"`) is attached to
+  every composition descriptor.
+* **`delayRender()` / `continueRender()` / `cancelRender()`**: the async render path
+  (`still`, `render`, `ir`, SDK bridge) expands the tree; if `delayRender` handles are
+  pending it waits for `continueRender(handle)` (polling, default timeout 1000 ms, override
+  with `--delay-timeout N` / `RATTLE_DELAY_RENDER_TIMEOUT_MS`), then **re-renders** the tree
+  with the freshly loaded data (up to 10 attempts), recording `barrierWaitMs` and
+  `attempts` in render metadata. Unresolved handles fail with `delayRender() timed out...`;
+  `cancelRender(err)` throws `ERR_RENDER_CANCELLED` before the native engine runs. The sync
+  `renderSceneIR` API still throws immediately on pending handles. Because Tier A has no
+  persistent React state, async-loaded data must be stored outside component hooks (e.g.
+  module-level cache), since components are re-invoked per render attempt.
+* **`interpolateColors()`** is the official Remotion implementation
+  (`remotion/dist/cjs/interpolate-colors.js`), verified in Node for hex and CSS named
+  colors; it returns `rgba(r, g, b, a)` strings which `color.mjs` parses directly.
+* **`<TransitionSeries>`** (from the `"@remotion/transitions"` shim):
+  `TransitionSeries.Sequence` (`durationInFrames`, `offset`), `TransitionSeries.Transition`
+  (`presentation`, `timing`). Timeline recurrence = sequences end-to-end with each
+  transition overlapping the tail/head by its duration (total = Σ durations − Σ transitions).
+  At frame `f`: outside overlap only the active sequence renders (local frame = `f - start`);
+  inside overlap window `[start_{i+1}, start_i + dur_i)` both outgoing (local `f - start_i`)
+  and incoming (local `f - start_{i+1}`) are rendered with `progress = timing.getProgress({ frame: t * duration, fps })`,
+  `t = (f - ovStart) / duration` clamped `[0, 1]`:
+  - `fade()` — source-over crossfade: outgoing drawn normally, incoming wrapper opacity =
+    `progress` (Rattle `RECT`/`CIRCLE`/`IMG` alpha params support translucent blending).
+  - `slide({direction})` — parallel slide: outgoing and incoming wrappers translated by
+    `±progress * W/H` around the frame (`from-left`: outgoing `+pW`, incoming `(p-1)W`;
+    `from-right`: outgoing `-pW`, incoming `(1-p)W`; analogous for top/bottom) using the
+    layout affine transform, so every op in each subtree shifts exactly.
+  - `wipe({direction})` — hard-edge directional reveal over solid backgrounds: both scenes
+    are drawn, then a full-canvas cover `RECT` in the outgoing scene's dominant background
+    colour hides the unrevealed portion (`from-left` reveals left→right, `from-right` right→left,
+    `from-top`/`from-bottom` vertical).
+  - `none()` draws both without effect; `flip()` → fade fallback and `clockWipe()` → wipe
+    fallback (warn once, `approximatedWith`).
+  `linearTiming({durationInFrames, easing})` and `springTiming({config, durationInFrames,
+  durationRestThreshold, reverse})` use the exact official formulas backed by the official
+  `interpolate`/`spring`/`measureSpring`.
+
+JSX elements: `div span p h1..h6 button label section header footer main ul ol li` etc. are
+layout containers; an element whose children are only text becomes a measured text leaf.
+Pure-whitespace text nodes between elements are dropped.
+
+---
+
+## 4. Layout, style & Tailwind
+
+* **Yoga Flexbox** (`yoga-layout` WASM): every element is a Yoga node. Plain HTML elements
+  default to block-like column stacking (`flexDirection: column`); `display: flex` /
+  Tailwind `flex` uses CSS default `row`. Supports `flexDirection`, `flexWrap`,
+  `justifyContent`, `alignItems`, `alignSelf`, `gap`/`rowGap`/`columnGap`, `flexGrow`,
+  `flexShrink`, `flexBasis`, `width/height/min/max` (px & `%`), padding/margin (px, `%`,
+  `auto`), `position: absolute|relative` + `top/right/bottom/left/inset` (px/%), borders
+  (layout box), `aspectRatio`, `zIndex` (sibling paint order), `display: none`.
+* **Text**: measured with Rattle's own vector-font metrics
+  (`advance = round(size*0.76)`, `glyph = round(size*0.66)`), greedy word wrapping to the
+  computed Yoga box width. Emitted as `VTEXT` lines (Rattle's vector font). `textAlign`
+  left/center/right, `textTransform`, `lineHeight`, `fontSize`, `color` supported.
+  `fontWeight`/`fontFamily`/`letterSpacing` do not change Rattle's built-in font.
+* **Colors**: `#rgb/#rgba/#rrggbb/#rrggbbaa`, `rgb()/rgba()`, `hsl()/hsla()`, CSS named
+  colors, `transparent`; `opacity` multiplies into alpha for rects/circles/images/borders.
+* **Backgrounds**: solid → `RECT`/`CIRCLE` (rounded `borderRadius`, `50%` → circle). A
+  root `linear-gradient(to bottom, a, b)` becomes `BG` (vertical gradient); other
+  gradients approximate with their average colour (warning).
+* **Shadows**: approximated with a translucent rounded rect behind the box.
+* **Borders**: uniform rounded borders are emulated as outer border-coloured shape + inner
+  background/parent-bg shape; non-uniform widths use edge rects.
+* **Transforms**: `translate(X/Y/%)`, `scale(X/Y)`, `rotate(deg/rad/turn)` composed as 2D
+  affine matrices around the element centre (children inherit the accumulated matrix).
+  - `<Img>` with rotation/scale → `SPRITE` (native rotated/scaled QOI sprite).
+  - Thin rotated boxes (lines/dots) → chain of circles along the rotated axis.
+  - Large rotated boxes: axis-aligned rectangle at the transformed centre (warning).
+  - Rotated text: stays horizontal (warning).
+* **SVG**: simple inline `<svg>` containers with `<rect>`, `<circle>`, `<ellipse>`,
+  `<line>`, `<polyline>`, `<polygon>` (fill + stroke, `viewBox` uniform fit with
+  centering). `<path>`, `<text>`, `<g transform>` are not interpreted (warning / ignored).
+* **Tailwind subset** (`src/tailwind.mjs`, deterministic table, inline `style` overrides):
+  `w-* h-* min-w-* max-w-* min-h-* max-h-* size-*` (spacing scale, fractions, `auto`,
+  `full`, `screen`, arbitrary `[...]`), `flex inline-flex block hidden flex-row/col(-reverse)
+  flex-wrap(-nowrap) flex-1/auto/none grow shrink-0`, `items-* justify-* self-*`,
+  `gap-* gap-x/y-*`, `p-* px-* py-* pt/pr/pb/pl-*`, `m-* mx/my/mt/mr/mb/ml-*`,
+  `absolute relative fixed inset-* top/right/bottom/left-*`, `bg-[#hex] bg-<palette>-<shade>
+  bg-white/black/transparent`, `text-white/black/[..] text-<palette>-<shade>`,
+  `text-xs..9xl text-[Npx] text-left/center/right`, `font-thin..black`, `rounded(-sm/md/lg/
+  xl/2xl/3xl/full/none)/-[..]`, `opacity-*`, `z-*`, `border border-0/2/4/8 border-<color>`,
+  `shadow(-sm/md/lg/xl/2xl/none)`, `uppercase lowercase capitalize`, `overflow-hidden`,
+  `aspect-square/video`, `leading-*`, arbitrary `[property:value]`. Unknown utilities emit a
+  warning (never crash).
+* **Paint order**: ops emitted in tree order; siblings sorted by `zIndex` (stable).
+
+### Scene IR → `.rscene` mapping (per frame, `from = frame`, `dur = 1`)
+
+| IR op | `.rscene` directive |
+|---|---|
+| `bg` | `BG frame 1 r0 g0 b0 r1 g1 b1` |
+| `rect` | `RECT f 1 x y x y w h radius r g b a 0` |
+| `circle` | `CIRCLE f 1 cx cy cx cy r r r g b a 0` |
+| `text` | `VTEXT f 1 cx y y sizePx r g b 0 "text"` |
+| `img` | `IMG f 1 x y x y w h alpha 0 "path.qoi"` |
+| `imgmask` | `IMG_MASK f 1 x y x y w h alpha mask 0 "path.qoi"` |
+| `sprite` | `SPRITE f 1 cx cy cx cy scale scale 0 alpha alpha 0 0 rotDeg "path.qoi"` |
+| `star`/`glow`/`noise`/`mesh3d` | `STAR` / `GLOW` / `NOISE` / `MESH3D` |
+| `audio_file` | `AUDIO_FILE start dur trim volume pan "path.wav"` (timeline-global) |
+
+`renderSceneIR(frame, composition, inputProps)` returns the IR JSON; `irToRscene(ir)` turns
+it into `.rscene` text; `buildFrameRscene()` concatenates `CONFIG` + `RENDER raw start end`
++ per-frame directives (+ audio ops once) for any frame range.
+
+### Ecosystem module shims (loader-resolved, all deterministic / no DOM)
+
+| specifier | implementation |
+|---|---|
+| `zod` | the real `zod@3` npm package (`safeParse`/`parse`/`z.object`/`z.string`/`z.number`/`z.enum`/`z.array`/`.default()`/`.optional()`/`.refine()` … all real) |
+| `@remotion/zod-types` | `zColor()` → `z.string().refine(parseColor, {message:'Invalid color'})` tagged for `format:"color"` (`#hex`, `rgb()/rgba()`, `hsl()/hsla()`, CSS named colours); `zTextarea()` → `z.string()`; `zMatrix()` → `z.array(z.number())` |
+| `@remotion/layout-utils` | `measureText` (object or positional; mirrors Rattle vfont metric at integer `size_px`), `fitText({text, withinWidth|maxWidth, maxFontSize|size})` → largest integer font size fitting (returns a `Number` object carrying `.fontSize`, so `const fs = fitText(...)` and `const { fontSize } = fitText(...)` both work), `fitTextOnNLines({text, maxLines|lines|numberOfLines, maxBoxWidth|withinWidth|maxWidth, maxFontSize|size})` → `{fontSize, lines}` (greedy wrap), `fillTextBox({maxBoxWidth, maxLines})` → `{add(word) -> {exceedsBox, newLine}}` |
+| `@remotion/transitions` (+ `/fade`, `/slide`, `/wipe`, `/none`, `/flip`, `/clock-wipe`) | `TransitionSeries` (+ `.Sequence`, `.Transition`), `linearTiming`, `springTiming`, `fade`, `slide`, `wipe`, `none`, `flip`→fade, `clockWipe`→wipe |
+
+Font sizes are rounded to Rattle's integer `size_px` by both the layout pass and the
+measurement helpers, so `fitText`/`fitTextOnNLines` guarantees `measuredWidth <= target`
+against the actually rasterized glyphs.
+
+---
+
+## 5. Fixtures (`fixtures/`)
+
+20 unmodified Remotion v4-style `.tsx` files (`comp01.tsx` … `comp20.tsx`), each importing
+only from `"react"` and `"remotion"`, plus `fixtures/Root.tsx` (standard
+`registerRoot(Root)` with 20 `<Composition>`s, including `<Folder name="Marketing">` with
+two compositions). Individual files export `Root` returning one `<Composition>` (comp18's
+`Root` is a `<Folder>` with `MultiFolderRoot` + `MultiFolderBadge`).
+
+> **Honesty note:** no preprocessing or edits to the TSX files are performed for Tier A.
+> They import from `"remotion"`/`"react"` exactly like real Remotion projects; the loader
+> resolves those bare specifiers to the compiler's runtime shim modules (standard
+> bundler-alias practice, same as Remotion's own webpack bundler resolving to the Remotion
+> package).
+
+| # | file | id | size | fps | frames |
+|---|---|---|---|---|---|
+| 01 | comp01 | HelloSpring | 640×360 | 30 | 90 |
+| 02 | comp02 | CountUp | 640×360 | 30 | 120 |
+| 03 | comp03 | SlideSequence | 640×360 | 30 | 120 |
+| 04 | comp04 | SeriesSequence | 640×360 | 30 | 120 |
+| 05 | comp05 | LoopingOrbit | 640×360 | 30 | 90 |
+| 06 | comp06 | FreezeFrame | 640×360 | 30 | 90 |
+| 07 | comp07 | StaggeredList | 640×360 | 30 | 120 |
+| 08 | comp08 | GridCards | 800×450 | 30 | 90 |
+| 09 | comp09 | RandomParticles | 640×360 | 30 | 90 |
+| 10 | comp10 | ImageReveal | 640×360 | 30 | 90 |
+| 11 | comp11 | AnimatedCircle | 480×480 | 30 | 90 |
+| 12 | comp12 | TextKaraoke | 1080×1920 | 30 | 120 |
+| 13 | comp13 | WaveBars | 640×360 | 30 | 90 |
+| 14 | comp14 | BezierPath | 640×360 | 30 | 90 |
+| 15 | comp15 | FadeTransition | 1920×1080 | 30 | 75 |
+| 16 | comp16 | DataChart | 800×450 | 30 | 100 |
+| 17 | comp17 | TypographyPoster | 1080×1920 | 30 | 90 |
+| 18 | comp18 | MultiFolderRoot (+ MultiFolderBadge) | 640×360 (+320×180) | 30 | 60 (+40) |
+| 19 | comp19 | InputPropsBadge | 640×360 | 30 | 60 |
+| 20 | comp20 | ThreeDOrbitFallback | 640×360 | 30 | 90 |
+
+`fixtures/public/demo.png` (PNG → converted to QOI at compile time) and `demo.qoi` are
+generated by `scripts/gen_assets.py`. `.rattle-cache/` is created next to the entry when
+the default cache dir is overridden; the default cache is `tools/tsx_compiler/.cache/assets`.
+
+---
+
+## 6. Tier B — opt-in headless-Chromium HTML/CSS layer plugin (`tier_b.mjs`)
+
+Separate module, never imported by `src/`, `cli.mjs` or fixtures. Requires system Chrome
+(`/usr/bin/google-chrome`, `CHROME_BIN`, or macOS Chrome).
+
+```js
+import { checkTierB, renderDomLayerToPng, renderHtmlFragmentToPng, renderDomLayerToQoi } from './tier_b.mjs'
+
+const info = checkTierB() // { available, chrome, chromeVersion, platform }
+const res = renderDomLayerToPng(fullHtmlDoc, 640, 360, 'layer.png') // exact dims, transparent bg default
+const frag = renderHtmlFragmentToPng({ html, css, width: 640, height: 360, outPng: 'card.png' })
+const qoi = await renderDomLayerToQoi(fullHtmlDoc, 640, 360, 'card.qoi') // bridge into Rattle IMG layers
+```
+
+CLI: `node tools/tsx_compiler/tier_b.mjs --check` or
+`node tools/tsx_compiler/tier_b.mjs card.html --width 640 --height 360 --out card.png`.
+Implementation: writes temp HTML, runs `google-chrome --headless=new --no-sandbox
+--disable-gpu --hide-scrollbars --force-device-scale-factor=1 --window-size=W,H
+--screenshot=out.png file:///...` with stdin ignored, 45 s timeout, kills on timeout, verifies
+PNG dimensions. Good for gradients, shadows, filters, web fonts, border-radius, CSS grids.
+
+---
+
+## 7. Known Tier A limitations vs arbitrary DOM/CSS
+
+* No clipping/masking (`overflow: hidden` does not crop children; no `clip-path`, no alpha
+  masks beyond `IMG_MASK` rounded/circle images).
+* No CSS grid, no inline text flow/mixed inline elements (each child is a flex item),
+  no `space-between` multi-line quirks beyond Yoga's implementation, no CSS tables.
+* Rattle has no stroke primitives: borders are emulated with shapes; non-uniform borders
+  use axis-aligned edge rects and ignore rotation.
+* Text: Rattle's built-in vector font is uppercase-only glyphs, ASCII only, no font
+  family/weight/letter-spacing; `VTEXT` is opaque, so `opacity` on text is approximated by
+  blending the colour toward the effective background behind the node. Rotated text stays
+  horizontal. Rich inline runs (`<b>` inside `<p>`) become separate stacked items unless
+  placed in a flex row.
+* `rotate()` is exact only for `<Img>` (`SPRITE`). Thin rects are approximated with dot
+  chains; large rotated boxes fall back to an axis-aligned box at the transformed centre.
+* `scale()` on containers scales descendants' boxes/text sizes approximately (no reflow).
+* `linear-gradient` is native only as the full-canvas vertical `BG`; box gradients use the
+  average colour. `radial-gradient`, `filter`, `backdrop-filter`, `mix-blend-mode`,
+  `transform-origin` overrides, `perspective`, `skew`, `matrix`, CSS animations/transitions
+  and pseudo-elements (`::before/::after`) are unsupported.
+* SVG `<path>`, `<text>`, `<g transform>`, `stroke-dasharray` unsupported.
+* `<Video>` uses JS frame mapping into extracted PPM frames (no `VIDEO` directive emitted).
+* Async data (`fetch`, promises, `delayRender` waiting on timers) cannot block the
+  synchronous render — pending `delayRender` handles fail loudly; use Tier B for async DOM
+  APIs.
+* `useEffect` never runs; refs are not attached to DOM.
+
+---
+
+## 7b. P2-extra fixtures (`fixtures_p2_extra/RootExtra.tsx`, 8 compositions, folder `P2Extra`)
+
+Original `fixtures/Root.tsx` (20 comps) is untouched. `RootExtra.tsx` registers:
+
+| id | file | size @fps, frames | covers |
+|---|---|---|---|
+| TSXTransitionFade | TSXTransitionFade.tsx | 640×360 @30, 50 | `TransitionSeries` + `fade()` + `linearTiming(10)` (30+30−10=50) |
+| TSXTransitionSlide | TSXTransitionSlide.tsx | 640×360 @30, 52 | `TransitionSeries` + `slide({direction:'from-right'})` + linear (32+32−12=52) |
+| TSXColorInterp | TSXColorInterp.tsx | 640×360 @30, 60 | `interpolateColors(frame,[0,40],['#ff0000','#0000ff'])` full-screen bg |
+| TSXFitText | TSXFitText.tsx | 640×360 @30, 30 | `fitText`, `measureText`, `fitTextOnNLines`; `--props {title}` |
+| TSXZodSchema | TSXZodSchema.tsx | 640×360 @30, 60 | real `zod` schema + `zColor()`, `schema` prop, `propsSchema` JSON Schema, validation reject/accept |
+| TSXCalculateMetadata | TSXCalculateMetadata.tsx | 640×360 @30, 60 → override 960×360, 120 | async `calculateMetadata` (`seconds`, `wide` props) |
+| TSXStillCard | TSXStillCard.tsx | 640×360 @30, still | `<Still>` registration (`isStill: true`, duration 1, `--frame N` passed to `useCurrentFrame`) |
+| TSXDelayMedia | TSXDelayMedia.tsx | 480×270 @30, 30 | `delayRender` + `setTimeout(continueRender, 25)` async barrier (`barrierWaitMs`, attempts=2) |
+
+---
+
+## 7c. SDK subprocess JSON bridge (`src/sdk_bridge_cli.mjs`)
+
+Invoked by Node v22 as `node tools/tsx_compiler/src/sdk_bridge_cli.mjs <subcommand>`.
+Reads **one JSON object from stdin**, writes **exactly one JSON object to stdout** (logs
+to stderr only). Always parseable JSON, even on errors (non-zero exit + `{ok:false,error}`).
+
+### `compositions`
+
+stdin: `{ "entry": "/abs/entry.tsx", "inputProps": { ... } }`
+
+stdout (ok):
+```json
+{ "ok": true,
+  "compositions": [
+    { "id": "TSXZodSchema", "width": 640, "height": 360, "fps": 30, "durationInFrames": 60,
+      "defaultProps": { ... }, "propsSchema": { ... } | null, "folder": "P2Extra" | null,
+      "isStill": false }
+  ],
+  "entry": "/abs/entry.tsx",
+  "sha256": "<64-hex sha256 of resolved descriptor JSON {entry, compositions}>",
+  "sourceSha256": "<64-hex sha256 of entry file bytes>" }
+```
+Metadata honours `calculateMetadata` with `inputProps`; Zod validation errors return
+`{ "ok": false, "error": "Zod validation failed ...", "code": "ERR_ZOD_VALIDATION", "issues": [...] }`.
+
+### `render-media`
+
+stdin:
+```json
+{ "entry": "/abs/entry.tsx", "id": "CompId", "inputProps": { ... },
+  "outMp4": "/abs/out.mp4", "frameRange": [start, end] | null,
+  "codec": "h264" | "vp9", "crf": 23 | null, "muted": false,
+  "concurrency": 1, "progressFile": "/abs/progress.ndjson" | null }
+```
+- `frameRange` defaults to `[0, durationInFrames)`; must satisfy
+  `0 <= start < end <= durationInFrames` (validated against resolved metadata, otherwise
+  clean JSON error). Frames stream as raw RGB24 from native Rattle into `ffmpeg -nostdin`
+  (no raw `.rgb24` files on disk; one temp file per concurrency chunk, removed afterwards).
+  If the composition has `<Audio>` and `muted` is false, the WAV track is muxed as AAC.
+- `progressFile` (optional): NDJSON lines appended as frames complete:
+  `{"renderedFrames":1,"totalFrames":N}` … (first frame, then every ~`max(1, N/20)` frames)
+  and a final `{"renderedFrames":N,"totalFrames":N,"done":true}` line (fsync-free
+  `fs.writeSync` per line).
+- Cancellation: if `${progressFile}.cancel` appears on disk before/during the render, the
+  bridge kills the active Rattle/ffmpeg children, removes the partial output file, and
+  exits non-zero with `{"ok":false,"cancelled":true,"error":"render cancelled"}`.
+- stdout (ok):
+  `{"ok":true,"outMp4":"/abs/out.mp4","width":W,"height":H,"fps":fps,"frames":FF,"sha256":"<sha256 of mp4 bytes>"}`
+  (`frames` is verified through ffprobe `-count_frames` when available, else the
+  encoder-side count).
+
+---
+
+## 8. Tests
+
+`python3 tools/tsx_compiler/test_p2_tsx.py` (run inside `tools/tsx_compiler/`) verifies:
+composition discovery (20 comps + folders), validate/line-number errors, all 20 fills
+rendered at 2 frames via Tier A → Rattle, deterministic SHA-256 repeats, pixel/semantic
+checks (frame difference, freeze, loop period, negative `from`, `--props` override, PNG→QOI
+`<Img>`, Tailwind), 6 MP4 renders with ffprobe checks + concurrency equivalence + vp9, an
+audio mux smoke test, Tier B 640×360 complex-CSS render, and Chrome-spy + static grep
+proofs that the Tier A path never launches a browser.
+
+`python3 tools/tsx_compiler/test_p2_extra.py` verifies the P2-extra features and SDK bridge:
+8 new compositions discovery (folders, `isStill`, `propsSchema`), loader-shim unit assertions
+via a real TSX module (`measureText`/`fitText`/`fitTextOnNLines`/`fillTextBox`,
+`linearTiming`/`springTiming`, `fade`/`slide`/`wipe`, `interpolateColors` hex+named, `zod` +
+`zColor`), fade/slide/color/fitText/zod pixel checks, Zod invalid-prop rejection for
+`count>50`/`count<1`/empty title/bad color, async `calculateMetadata` resolved dimensions +
+duration (stills + MP4s + range validation), `<Still>` frame rendering, `delayRender`
+`barrierWaitMs >= 20` / attempts=2 / timeout error / `cancelRender`, and the
+`sdk_bridge_cli.mjs` contract (compositions on both roots, 5 `render-media` MP4s with
+ffprobe + sha256 + progress NDJSON, invalid ranges/props, pre-existing + mid-render
+`.cancel` abort with zero lingering children).

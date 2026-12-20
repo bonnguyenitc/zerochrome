@@ -1,0 +1,274 @@
+//! P1 image-codec harness: reads image bytes on stdin and writes decoded RGBA
+//! frames to stdout (`png`, `gif`, or raw checksum mode `crc` selected by argv[1]).
+
+#![targets("x86_64-linux")]
+
+use remotion_imgcodec::{
+    GifDecodeResult, GifFrameMeta, adler32, crc32_ieee, decode_gif_frames, decode_png, get_gif_info,
+    gif_count_frames, parse_png_info,
+};
+use std::arena::{AllocBuf, PageArena, byte_slice, byte_view, view_mut};
+use std::env::argv_copy;
+
+fn put_u32_le(buf: &mut [u8], off: usize, v: u32) {
+    if off + 3 < buf.len() {
+        buf[off] = (v & 255) as u8;
+        buf[off + 1] = ((v >> 8) & 255) as u8;
+        buf[off + 2] = ((v >> 16) & 255) as u8;
+        buf[off + 3] = ((v >> 24) & 255) as u8;
+    }
+}
+
+fn write_all(fd: u32, data: &[u8]) -> bool {
+    let mut rest = data;
+    while rest.len() > 0 {
+        match std::io::write(fd, rest) {
+            Ok(n) => {
+                if n == 0 || n > rest.len() {
+                    return false;
+                }
+                rest = rest.split_at(n).1;
+            }
+            Err(e) => {
+                if e.code != 4 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn grow_buf(arena: &mut PageArena, old: AllocBuf, total: usize, cap: usize) -> Option<AllocBuf> {
+    if cap > 67108864 {
+        return None;
+    }
+    let nb = arena.alloc_bytes(cap * 2);
+    if nb.ptr_addr == 0 {
+        return None;
+    }
+    let old_s = unsafe { byte_view(old) };
+    let new_s = unsafe { byte_slice(nb) };
+    let mut i: usize = 0;
+    while i < total && i < new_s.len() && i < old_s.len() {
+        new_s[i] = old_s[i];
+        i += 1;
+    }
+    Some(nb)
+}
+
+fn read_stdin(arena: &mut PageArena) -> Option<AllocBuf> {
+    let mut cap: usize = 65536;
+    let mut buf = arena.alloc_bytes(cap);
+    if buf.ptr_addr == 0 {
+        return None;
+    }
+    let mut total: usize = 0;
+    loop {
+        if total == cap {
+            buf = match grow_buf(arena, buf, total, cap) {
+                Some(nb) => nb,
+                None => return None,
+            };
+            cap = cap * 2;
+        }
+        let full = unsafe { byte_slice(buf) };
+        match std::io::read(0, full.split_at_mut(total).1) {
+            Ok(0) => return Some(AllocBuf { ptr_addr: buf.ptr_addr, len: total }),
+            Ok(n) => {
+                if n > cap - total {
+                    return None;
+                }
+                total += n;
+            }
+            Err(e) => {
+                if e.code != 4 {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn fail_header(magic: &[u8], code: u32) -> u8 {
+    let mut h = [0u8; 16];
+    h[0] = magic[0];
+    h[1] = magic[1];
+    h[2] = magic[2];
+    h[3] = magic[3];
+    put_u32_le(&mut h, 12, code);
+    let _ = write_all(1, &h);
+    2
+}
+
+fn png_fail(code: u32) -> u8 {
+    fail_header(b"PNGF", code)
+}
+
+fn run_png(arena: &mut PageArena, src: &[u8]) -> u8 {
+    let info = parse_png_info(src);
+    if !info.header_ok { return png_fail(1); }
+    let w = info.width as u64; let h = info.height as u64;
+    let out_bytes = w * h * 4;
+    let tmp_bytes = w * h * 8 + h * 16 + 65536;
+    let idat_bytes = (src.len() as u64) + 64;
+    if out_bytes == 0 || out_bytes > 268435456 || tmp_bytes > 536870912 || idat_bytes > 536870912 { return png_fail(2); }
+    let out_buf = arena.alloc_bytes(out_bytes as usize);
+    let idat_buf = arena.alloc_bytes(idat_bytes as usize);
+    let tmp_buf = arena.alloc_bytes(tmp_bytes as usize);
+    let pal_buf = arena.alloc_bytes(768);
+    let trns_buf = arena.alloc_bytes(256);
+    if out_buf.ptr_addr == 0 || idat_buf.ptr_addr == 0 || tmp_buf.ptr_addr == 0 { return png_fail(3); }
+    if pal_buf.ptr_addr == 0 || trns_buf.ptr_addr == 0 { return png_fail(3); }
+    let out = unsafe { byte_slice(out_buf) };
+    let idat = unsafe { byte_slice(idat_buf) };
+    let tmp = unsafe { byte_slice(tmp_buf) };
+    let pal = unsafe { byte_slice(pal_buf) };
+    let trns = unsafe { byte_slice(trns_buf) };
+    let res = decode_png(src, out, idat, tmp, pal, trns);
+    if !res.ok { return png_fail(5); }
+    let mut hdr = [0u8; 16];
+    hdr[0] = b'P'; hdr[1] = b'N'; hdr[2] = b'G'; hdr[3] = b'O';
+    put_u32_le(&mut hdr, 4, res.width);
+    put_u32_le(&mut hdr, 8, res.height);
+    if !write_all(1, &hdr) || !write_all(1, out) { return 6; }
+    0
+}
+
+fn run_gif(arena: &mut PageArena, src: &[u8]) -> u8 {
+    let info = get_gif_info(src);
+    if !info.valid { return fail_header(b"GIFF", 1); }
+    let fc = gif_count_frames(src);
+    if fc == 0 || fc > 1024 { return fail_header(b"GIFF", 2); }
+    let w64 = info.width as u64;
+    let h64 = info.height as u64;
+    let cbytes64 = w64 * h64 * 4;
+    let total64 = cbytes64 * (fc as u64);
+    if cbytes64 == 0 || total64 > 268435456 { return fail_header(b"GIFF", 3); }
+    let w = w64 as usize; let h = h64 as usize;
+    let cbytes = cbytes64 as usize;
+    let alloc = gif_alloc(arena, src, w, h, cbytes, total64 as usize, fc as usize);
+    if !alloc.ok { return fail_header(b"GIFF", 4); }
+    let res = gif_decode_run(alloc, src, fc as usize);
+    if !res.ok || res.frames == 0 || res.frames > (fc as usize) { return fail_header(b"GIFF", 5); }
+    let mut hdr = [0u8; 16];
+    hdr[0] = b'G'; hdr[1] = b'I'; hdr[2] = b'F'; hdr[3] = b'0';
+    put_u32_le(&mut hdr, 4, res.width);
+    put_u32_le(&mut hdr, 8, res.height);
+    put_u32_le(&mut hdr, 12, res.frames as u32);
+    if !write_all(1, &hdr) { return 6; }
+    emit_gif_frames(alloc, res.frames, cbytes)
+}
+
+fn gif_decode_run(alloc: GifAlloc, src: &[u8], fc: usize) -> GifDecodeResult {
+    let all = unsafe { byte_slice(alloc.all_buf) };
+    let canvas = unsafe { byte_slice(alloc.canvas_buf) };
+    let saved = unsafe { byte_slice(alloc.saved_buf) };
+    let gpal = unsafe { byte_slice(alloc.gpal_buf) };
+    let apal = unsafe { byte_slice(alloc.apal_buf) };
+    let lzw = unsafe { byte_slice(alloc.lzw_buf) };
+    let idx = unsafe { byte_slice(alloc.idx_buf) };
+    let suffix = unsafe { byte_slice(alloc.suffix_buf) };
+    let first_ch = unsafe { byte_slice(alloc.first_buf) };
+    let stack = unsafe { byte_slice(alloc.stack_buf) };
+    let prefix = unsafe { view_mut::<u16>(alloc.prefix_addr as *mut u16, 4096) };
+    let meta = unsafe { view_mut::<GifFrameMeta>(alloc.meta_addr as *mut GifFrameMeta, fc + 1) };
+    decode_gif_frames(src, all, canvas, saved, gpal, apal, lzw, idx, prefix, suffix, first_ch, stack, meta, fc)
+}
+
+#[derive(Copy, Clone)]
+struct GifAlloc {
+    all_buf: AllocBuf,
+    canvas_buf: AllocBuf,
+    saved_buf: AllocBuf,
+    gpal_buf: AllocBuf,
+    apal_buf: AllocBuf,
+    lzw_buf: AllocBuf,
+    idx_buf: AllocBuf,
+    suffix_buf: AllocBuf,
+    first_buf: AllocBuf,
+    stack_buf: AllocBuf,
+    prefix_addr: usize,
+    meta_addr: usize,
+    ok: bool,
+}
+
+fn gif_alloc(arena: &mut PageArena, src: &[u8], w: usize, h: usize, cbytes: usize, all_bytes: usize, fc: usize) -> GifAlloc {
+    let all_buf = arena.alloc_bytes(all_bytes);
+    let canvas_buf = arena.alloc_bytes(cbytes);
+    let saved_buf = arena.alloc_bytes(cbytes);
+    let gpal_buf = arena.alloc_bytes(768);
+    let apal_buf = arena.alloc_bytes(768);
+    let lzw_buf = arena.alloc_bytes(src.len() + 64);
+    let idx_buf = arena.alloc_bytes(w * h + 64);
+    let suffix_buf = arena.alloc_bytes(4096);
+    let first_buf = arena.alloc_bytes(4096);
+    let stack_buf = arena.alloc_bytes(4096);
+    let prefix_ptr = arena.alloc_typed::<u16>(4096);
+    let meta_ptr = arena.alloc_typed::<GifFrameMeta>(fc + 1);
+    let prefix_addr = prefix_ptr.addr();
+    let meta_addr = meta_ptr.addr();
+    let ok = all_buf.ptr_addr != 0 && canvas_buf.ptr_addr != 0 && saved_buf.ptr_addr != 0
+        && gpal_buf.ptr_addr != 0 && apal_buf.ptr_addr != 0 && lzw_buf.ptr_addr != 0
+        && idx_buf.ptr_addr != 0 && suffix_buf.ptr_addr != 0 && first_buf.ptr_addr != 0
+        && stack_buf.ptr_addr != 0 && prefix_addr != 0 && meta_addr != 0;
+    GifAlloc { all_buf: all_buf, canvas_buf: canvas_buf, saved_buf: saved_buf, gpal_buf: gpal_buf, apal_buf: apal_buf, lzw_buf: lzw_buf, idx_buf: idx_buf, suffix_buf: suffix_buf, first_buf: first_buf, stack_buf: stack_buf, prefix_addr: prefix_addr, meta_addr: meta_addr, ok: ok }
+}
+
+fn emit_gif_frames(alloc: GifAlloc, frames: usize, cbytes: usize) -> u8 {
+    let all = unsafe { byte_slice(alloc.all_buf) };
+    let meta = unsafe { view_mut::<GifFrameMeta>(alloc.meta_addr as *mut GifFrameMeta, frames) };
+    let mut i: usize = 0;
+    while i < frames {
+        let mut m = [0u8; 8];
+        put_u32_le(&mut m, 0, meta[i].delay_cs as u32);
+        put_u32_le(&mut m, 4, meta[i].disposal as u32);
+        if !write_all(1, &m) { return 6; }
+        let off = i * cbytes;
+        if off + cbytes > all.len() { return 7; }
+        let frame_slice = all.split_at(off).1.split_at(cbytes).0;
+        if !write_all(1, frame_slice) { return 7; }
+        i += 1;
+    }
+    0
+}
+
+fn run_crc(src: &[u8]) -> u8 {
+    let mut out = [0u8; 8];
+    put_u32_le(&mut out, 0, crc32_ieee(src));
+    put_u32_le(&mut out, 4, adler32(src));
+    if write_all(1, &out) { 0 } else { 1 }
+}
+
+fn mode_is(buf: &[u8], n: usize, a: u8, b: u8, c: u8) -> bool {
+    n >= 3 && buf.len() >= 3 && buf[0] == a && buf[1] == b && buf[2] == c
+}
+
+fn main() -> u8 {
+    let mut arg = [0u8; 32];
+    let n = argv_copy(1, &mut arg);
+    let is_png = mode_is(&arg, n, b'p', b'n', b'g');
+    let is_gif = mode_is(&arg, n, b'g', b'i', b'f');
+    let is_crc = mode_is(&arg, n, b'c', b'r', b'c');
+    if !is_png && !is_gif && !is_crc {
+        return 2;
+    }
+    let mut arena = PageArena::new();
+    let src_buf = match read_stdin(&mut arena) {
+        Some(b) => b,
+        None => {
+            arena.free();
+            return 3;
+        }
+    };
+    let src = unsafe { byte_view(src_buf) };
+    let rc = if is_png {
+        run_png(&mut arena, src)
+    } else if is_gif {
+        run_gif(&mut arena, src)
+    } else {
+        run_crc(src)
+    };
+    arena.free();
+    rc
+}

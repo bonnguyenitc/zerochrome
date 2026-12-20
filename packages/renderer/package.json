@@ -1,0 +1,15 @@
+{
+  "name": "@remotion-rattle/renderer",
+  "version": "0.1.0",
+  "description": "Remotion-style renderer for the native remotion-rattle engine (N-API addon + C-ABI bridge)",
+  "main": "index.js",
+  "license": "MIT",
+  "files": [
+    "index.js",
+    "native/remotion_rattle.node",
+    "build/libremotion_rattle.so"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

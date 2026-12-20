@@ -1,0 +1,192 @@
+-- P1 math4 formal proofs: Q16.16 clamps/lerps, color channel bounds, 32-bit PRNG wrap
+-- arithmetic, bezier bisection interval step, and simplex corner-sum bounds.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.Nat use add-mul, div-le_of_le-mul, mul-add, mul-le-mul_left, mul-le-mul_right, mul_comm
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- 1. Overshoot clamp (spring min(spr.current, 1)) and interval clamp
+-- ============================================================================
+
+abbrev pub maxn : ℕ → ℕ → ℕ
+maxn a b = b + (a - b)
+
+abbrev pub overshoot_clamp : ℕ → ℕ → ℕ
+overshoot_clamp s to = min s to
+
+pub overshoot_clamp_le_to : (s to : ℕ) → overshoot_clamp s to ≤ to
+overshoot_clamp_le_to s to = omega
+
+pub overshoot_clamp_fixes_below : (s to : ℕ) → s ≤ to → overshoot_clamp s to ≡ s
+overshoot_clamp_fixes_below s to h = omega
+
+pub overshoot_clamp_idempotent :
+    (s to : ℕ) → overshoot_clamp (overshoot_clamp s to) to ≡ overshoot_clamp s to
+overshoot_clamp_idempotent s to = omega
+
+abbrev pub clamp_interval : ℕ → ℕ → ℕ → ℕ
+clamp_interval lo hi x = min hi (maxn lo x)
+
+pub maxn_ge_left : (a b : ℕ) → a ≤ maxn a b
+maxn_ge_left a b = omega
+
+pub maxn_ge_right : (a b : ℕ) → b ≤ maxn a b
+maxn_ge_right a b = omega
+
+pub clamp_interval_lower :
+    (lo hi x : ℕ) → lo ≤ hi → lo ≤ clamp_interval lo hi x
+clamp_interval_lower lo hi x h = omega
+
+pub clamp_interval_upper : (lo hi x : ℕ) → clamp_interval lo hi x ≤ hi
+clamp_interval_upper lo hi x = omega
+
+pub clamp_interval_fixes_in_range :
+    (lo hi x : ℕ) → lo ≤ hi → lo ≤ x → x ≤ hi → clamp_interval lo hi x ≡ x
+clamp_interval_fixes_in_range lo hi x h hlo hhi = omega
+
+pub clamp_interval_out_of_range_high :
+    (lo hi x : ℕ) → lo ≤ hi → hi ≤ x → clamp_interval lo hi x ≡ hi
+clamp_interval_out_of_range_high lo hi x h hhi = omega
+
+-- ============================================================================
+-- 2. Q16.16 channel lerp (REMOTION interpolateColor rounding formula)
+--    (a * (65536 - t) + b * t + 32768) / 65536
+-- ============================================================================
+
+abbrev pub q16_lerp : ℕ → ℕ → ℕ → ℕ
+q16_lerp a b t = (a * (65536 - t) + b * t + 32768) / 65536
+
+pub q16_lerp_in_bounds :
+    (a b t : ℕ) → a ≤ 255 → b ≤ 255 → t ≤ 65536 → q16_lerp a b t ≤ 255
+q16_lerp_in_bounds a b t ha hb ht =
+    let p1 : a * (65536 - t) ≤ 255 * (65536 - t) = mul-le-mul_right (65536 - t) ha in
+    let p2 : b * t ≤ 255 * t = mul-le-mul_right t hb in
+    let p3 : 255 * (65536 - t) + 255 * t ≡ 255 * ((65536 - t) + t) =
+        sym (mul-add 255 (65536 - t) t) in
+    let p4 : (65536 - t) + t ≡ 65536 = omega in
+    let p5 : 255 * (65536 - t) + 255 * t ≡ 255 * 65536 =
+        p3 ∙ ap (λ (k : ℕ). 255 * k) p4 in
+    omega (p1, p2, p5)
+
+pub q16_lerp_zero : (a b : ℕ) → a ≤ 255 → q16_lerp a b 0 ≡ a
+q16_lerp_zero a b ha = omega
+
+pub q16_lerp_full : (a b : ℕ) → b ≤ 255 → q16_lerp a b 65536 ≡ b
+q16_lerp_full a b hb = omega
+
+pub q16_lerp_same :
+    (c t : ℕ) → c ≤ 255 → t ≤ 65536 → q16_lerp c c t ≡ c
+q16_lerp_same c t hc ht =
+    let p1 : c * (65536 - t) + c * t ≡ c * ((65536 - t) + t) =
+        sym (mul-add c (65536 - t) t) in
+    let p2 : (65536 - t) + t ≡ 65536 = omega in
+    let p3 : c * (65536 - t) + c * t ≡ c * 65536 =
+        p1 ∙ ap (λ (k : ℕ). c * k) p2 in
+    omega p3
+
+-- ============================================================================
+-- 3. Color channel convex combination (a*(256-t) + b*t)/256
+-- ============================================================================
+
+abbrev pub color_lerp : ℕ → ℕ → ℕ → ℕ
+color_lerp a b t = (a * (256 - t) + b * t) / 256
+
+pub color_lerp_in_bounds :
+    (a b t : ℕ) → a ≤ 255 → b ≤ 255 → t ≤ 256 → color_lerp a b t ≤ 255
+color_lerp_in_bounds a b t ha hb ht =
+    let p1 : a * (256 - t) ≤ 255 * (256 - t) = mul-le-mul_right (256 - t) ha in
+    let p2 : b * t ≤ 255 * t = mul-le-mul_right t hb in
+    let p3 : 255 * (256 - t) + 255 * t ≡ 255 * ((256 - t) + t) =
+        sym (mul-add 255 (256 - t) t) in
+    let p4 : (256 - t) + t ≡ 256 = omega in
+    let p5 : 255 * (256 - t) + 255 * t ≡ 255 * 256 =
+        p3 ∙ ap (λ (k : ℕ). 255 * k) p4 in
+    let p6 : a * (256 - t) + b * t ≤ 255 * 256 = omega (p1, p2, p5) in
+    let p7 : a * (256 - t) + b * t ≤ 256 * 255 = omega p6 in
+    div-le_of_le-mul 256 p7
+
+pub color_lerp_zero : (a b : ℕ) → a ≤ 255 → color_lerp a b 0 ≡ a
+color_lerp_zero a b ha = omega
+
+pub color_lerp_full : (a b : ℕ) → b ≤ 255 → color_lerp a b 256 ≡ b
+color_lerp_full a b hb = omega
+
+pub color_lerp_same : (c t : ℕ) → c ≤ 255 → t ≤ 256 → color_lerp c c t ≡ c
+color_lerp_same c t hc ht =
+    let p1 : c * (256 - t) + c * t ≡ c * ((256 - t) + t) =
+        sym (mul-add c (256 - t) t) in
+    let p2 : (256 - t) + t ≡ 256 = omega in
+    let p3 : c * (256 - t) + c * t ≡ c * 256 =
+        p1 ∙ ap (λ (k : ℕ). c * k) p2 in
+    omega p3
+
+-- ============================================================================
+-- 4. Mulberry32 32-bit wrapping addition state model
+-- ============================================================================
+
+abbrev pub u32_modulus : ℕ
+u32_modulus = 4294967296
+
+abbrev pub wrap_add : ℕ → ℕ → ℕ
+wrap_add x k = cond (ltb (x + k) u32_modulus) (x + k) (x + k - u32_modulus)
+
+pub wrap_add_no_wrap :
+    (x k : ℕ) → x + k < u32_modulus → wrap_add x k ≡ x + k
+wrap_add_no_wrap x k h = grind h
+
+pub wrap_add_wrapped :
+    (x k : ℕ) → u32_modulus ≤ x + k → x + k < 2 * u32_modulus →
+      wrap_add x k ≡ x + k - u32_modulus
+wrap_add_wrapped x k hlo hhi = grind (hlo, hhi)
+
+pub wrap_add_bounded :
+    (x k : ℕ) → x < u32_modulus → k < u32_modulus → wrap_add x k < u32_modulus
+wrap_add_bounded x k hx hk =
+    let hsum : x + k < 2 * u32_modulus = omega (hx, hk) in
+    grind (hx, hk, hsum)
+
+pub wrap_add_comm :
+    (x k : ℕ) → x < u32_modulus → k < u32_modulus → wrap_add x k ≡ wrap_add k x
+wrap_add_comm x k hx hk = grind (hx, hk)
+
+pub wrap_add_zero_right : (x : ℕ) → x < u32_modulus → wrap_add x 0 ≡ x
+wrap_add_zero_right x hx = grind hx
+
+-- ============================================================================
+-- 5. Bezier bisection interval step and corner-sum bounds
+-- ============================================================================
+
+abbrev pub bez_mid : ℕ → ℕ → ℕ
+bez_mid lo hi = lo + (hi - lo) / 2
+
+pub bez_mid_between : (lo hi : ℕ) → lo ≤ hi → lo ≤ bez_mid lo hi
+bez_mid_between lo hi h = omega
+
+pub bez_mid_le_hi : (lo hi : ℕ) → lo ≤ hi → bez_mid lo hi ≤ hi
+bez_mid_le_hi lo hi h = omega
+
+pub bez_mid_left_width_le_half :
+    (lo hi : ℕ) → lo ≤ hi → bez_mid lo hi - lo ≤ (hi - lo + 1) / 2
+bez_mid_left_width_le_half lo hi h = omega
+
+pub bez_mid_right_width_le_half :
+    (lo hi : ℕ) → lo ≤ hi → hi - bez_mid lo hi ≤ (hi - lo + 1) / 2
+bez_mid_right_width_le_half lo hi h = omega
+
+pub bez_step_width_shrinks :
+    (lo hi : ℕ) → lo + 1 < hi → lo ≤ bez_mid lo hi → bez_mid lo hi ≤ hi →
+      (bez_mid lo hi - lo < hi - lo) × (hi - bez_mid lo hi < hi - lo)
+bez_step_width_shrinks lo hi h hle hhi = omega (h, hle, hhi)
+
+pub simplex_three_corner_bound :
+    (a b c cap : ℕ) → a ≤ cap → b ≤ cap → c ≤ cap → a + b + c ≤ 3 * cap
+simplex_three_corner_bound a b c cap ha hb hc = omega (ha, hb, hc)
+
+pub simplex_sat_bound : (x cap : ℕ) → min x cap ≤ cap
+simplex_sat_bound x cap = omega
+
+pub simplex_corner_nonneg : (x : ℕ) → 0 ≤ x
+simplex_corner_nonneg x = omega

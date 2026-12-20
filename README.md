@@ -1,0 +1,65 @@
+# ZeroChrome
+
+> [!WARNING]
+> **Experimental prototype — not production-ready.** Linux x86-64 only today; arbitrary DOM/CSS outside the Tier A Tailwind/Grid/SVG subset is incomplete. Expect rough edges and breaking changes.
+
+**Remotion rewritten from scratch in Rattle — zero Chromium, zero Node.js runtime, formally verified.**
+
+ZeroChrome compiles to a **`337 KB`** self-hosted `-O3` native Linux ELF (`9.25 MiB` peak RSS) backed by **`502 / 502` machine-checked AnTT formal proofs** (`0` holes) and **100% bit-exact SHA-256 frame parity** against Stage 0.
+
+---
+
+## Verified Benchmarks (Linux x86-64, 4 Cores)
+
+Reproduce locally with `python3 scripts/run_benchmarks.py` ([`docs/benchmarks/results.json`](docs/benchmarks/results.json)) or watch the 19s 1080p@60fps split-screen race in [`examples/flagship/race_video/zerochrome_race_19s.mp4`](examples/flagship/race_video/zerochrome_race_19s.mp4).
+
+| Metric | Official Remotion `4.0.550` | ZeroChrome `-O3` | Delta |
+| :--- | ---: | ---: | ---: |
+| **Runtime / Binary Size** | `1.02 GB` (Chromium + Node) | **`337 KB`** native ELF | **3,030× smaller** |
+| **Cold-Start 1080p Still** | `9,886 ms` (live cold run) | **`47.83 ms`** (`19.47 ms` 720p · `191.12 ms` 4K) | **~200× faster** |
+| **540-Frame 720p Cinema** | `4.92 fps` (`~110 s`) | **`150.65 fps`** pure (`3.58 s`) · **`22.35 fps`** MP4 (`24.16 s`) | **30.6× pure · 4.5× MP4** |
+| **Peak Memory** | Multi-process Chromium | **`9.25 MiB`** Peak RSS (`PageArena`, zero GC) | **Zero browser** |
+| **Formal Verification** | None | **`502 / 502`** AnTT proofs (`9/9` projects, `0` holes) | **Bit-exact SHA-256** |
+
+![720p Cinema Render Throughput](docs/benchmarks/bench_throughput.png)
+![Cold-Start Still Latency Across Resolutions](docs/benchmarks/bench_resolutions.png)
+![Per-Scene Single-Core Frame Time](docs/benchmarks/bench_per_scene.png)
+![Zero-Chromium TSX and Runtime Footprint](docs/benchmarks/bench_tsx_footprint.png)
+![Real-Time Sub-System Microbenchmarks](docs/benchmarks/bench_subsystems.png)
+
+---
+
+## What's Inside
+
+- **Pure-Rattle Core (`crates/`, `specs/`)**: Deterministic fixed-point math (`spring`, `bezier`, `interpolate`), SVG paths, RGBA compositor & transitions, drift-free DSP/FFT/WSOLA, PNG/GIF/JPEG codecs, SFNT fonts/layout, and Z-buffered 3D PBR — all verified with `502/502` AnTT proofs.
+- **Zero-Chromium TSX Compiler (`tools/tsx_compiler/`)**: Compiles Remotion `.tsx` directly (Tailwind CSS, 2D CSS Grid, `backdrop-blur`, gradients, `boxShadow`, SVG paths, beat-locked audio hooks) with zero browser processes.
+- **Vulkan WGSL GPU & AVX2 Tooling (`tools/skia_gpu/`, `tools/motion_blur/`, `tools/av_sync/`)**: 10 Vulkan compute pipelines (`--gpu`), 180° linear-light AVX2 shutter motion blur, and `8 ms` AVX2 BPM/LUFS audio analysis.
+- **WASM `<Player>`, Studio v6 & AI Director (`packages/player-wasm/`, `studio/`, `tools/director/`, `tools/mcp/`)**: `15.7 KB` WASM32 `<Player>` (`300+ fps`), live GPU preview studio, 5-pillar broadcast QA + self-healing MCP server, OpenTimelineIO export, and Lambda/Cloud Run control planes.
+
+For full architecture, per-gate test results, and known limitations, see [`docs/P1_P3_VERIFIED_REPORT.md`](docs/P1_P3_VERIFIED_REPORT.md).
+
+---
+
+## Quick Start
+
+```bash
+# Build 337 KB self-hosted -O3 engine (requires bootstrapped rattle/build/rattle)
+./scripts/build-o3.sh
+
+# Render .rscene or .tsx to H.264/AAC MP4 (zero Chromium)
+packages/cli/bin/remotion-rattle render examples/product_launch.rscene out.mp4 --o3 --concurrency 4
+packages/cli/bin/remotion-rattle render composition.tsx out.mp4 --comp MyComp --o3 --concurrency 4
+
+# Render with Vulkan WGSL GPU compositor or launch Studio v6
+packages/cli/bin/remotion-rattle render composition.tsx out_gpu.mp4 --comp MyComp --gpu
+./studio/server.py --port 8765
+
+# Run live benchmarks & regenerate charts
+python3 scripts/run_benchmarks.py
+```
+
+---
+
+## License
+
+Licensed under the **MIT License with No-Anthropic / No-Claude Restriction** — see [`LICENSE`](LICENSE).

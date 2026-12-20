@@ -1,0 +1,300 @@
+//! Pure-Rattle byte-budgeted LRU `AssetCache` over caller-owned slot arrays and
+//! a single packed data pool. Eviction picks the least-recently-used slot
+//! (smallest tick, tie-break lowest slot index); compaction preserves payloads
+//! while never exceeding the caller pool's byte budget.
+
+/// Snapshot of cache counters and payload accounting.
+#[derive(Copy, Clone)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub bytes_used: u64,
+    pub puts: u64,
+    pub gets: u64,
+    pub ok: bool,
+}
+
+/// `stats` slice layout: hits, misses, evictions, bytes_used, puts, gets, ok, rsv.
+pub const STATS_LEN: usize = 8;
+
+#[total]
+fn cache_dims_ok(len: usize, bytes: &[u64], ticks: &[u64], used: &[u8], offs: &[u64], stats: &[u64]) -> bool {
+    len > 0 && bytes.len() >= len && ticks.len() >= len && used.len() >= len && offs.len() >= len && stats.len() >= STATS_LEN
+}
+
+/// Reset `n` cache slots and stats. `keys.len()` defines the slot capacity.
+#[total]
+pub fn cache_init(keys: &mut [u64], bytes: &mut [u64], ticks: &mut [u64], used: &mut [u8], offs: &mut [u64], stats: &mut [u64]) -> bool {
+    let n = keys.len();
+    if n == 0 || bytes.len() < n || ticks.len() < n || used.len() < n || offs.len() < n || stats.len() < STATS_LEN {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        keys[i] = 0;
+        bytes[i] = 0;
+        ticks[i] = 0;
+        used[i] = 0;
+        offs[i] = 0;
+        i += 1;
+    }
+    let mut s: usize = 0;
+    while s < STATS_LEN {
+        stats[s] = 0;
+        s += 1;
+    }
+    true
+}
+
+/// Look up `key`; on hit updates recency tick and returns the slot index, else -1.
+#[total]
+pub fn cache_get(keys: &[u64], ticks: &mut [u64], used: &[u8], stats: &mut [u64], key: u64, now_tick: u64) -> i64 {
+    let n = keys.len();
+    if n == 0 || ticks.len() < n || used.len() < n || stats.len() < STATS_LEN {
+        return -1;
+    }
+    stats[5] += 1;
+    let mut i: usize = 0;
+    while i < n {
+        if used[i] != 0 && keys[i] == key {
+            ticks[i] = now_tick;
+            stats[0] += 1;
+            return i as i64;
+        }
+        i += 1;
+    }
+    stats[1] += 1;
+    -1
+}
+
+/// Evict the least-recently-used slot (min tick, lowest index tie-break).
+#[total]
+fn evict_lru(keys: &mut [u64], bytes: &mut [u64], ticks: &mut [u64], used: &mut [u8], offs: &mut [u64], stats: &mut [u64]) -> i64 {
+    let n = keys.len();
+    let mut best: i64 = -1;
+    let mut i: usize = 0;
+    while i < n {
+        if used[i] != 0 {
+            let take = if best < 0 {
+                true
+            } else {
+                ticks[i] < ticks[best as usize]
+            };
+            if take {
+                best = i as i64;
+            }
+        }
+        i += 1;
+    }
+    if best < 0 {
+        return -1;
+    }
+    let b = best as usize;
+    let old = bytes[b];
+    used[b] = 0;
+    bytes[b] = 0;
+    ticks[b] = 0;
+    offs[b] = 0;
+    keys[b] = 0;
+    if stats[3] >= old {
+        stats[3] -= old;
+    } else {
+        stats[3] = 0;
+    }
+    stats[2] += 1;
+    best
+}
+
+/// Remove an existing slot for duplicate-key replacement; returns its index or -1.
+#[total]
+fn remove_dup(keys: &mut [u64], bytes: &mut [u64], ticks: &mut [u64], used: &mut [u8], offs: &mut [u64], stats: &mut [u64], key: u64) -> i64 {
+    let n = keys.len();
+    let mut i: usize = 0;
+    while i < n {
+        if used[i] != 0 && keys[i] == key {
+            let old = bytes[i];
+            used[i] = 0;
+            bytes[i] = 0;
+            ticks[i] = 0;
+            offs[i] = 0;
+            keys[i] = 0;
+            if stats[3] >= old {
+                stats[3] -= old;
+            } else {
+                stats[3] = 0;
+            }
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+#[total]
+fn first_unused(used: &[u8]) -> i64 {
+    let n = used.len();
+    let mut i: usize = 0;
+    while i < n {
+        if used[i] == 0 {
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+#[total]
+fn pool_copy_left(pool: &mut [u8], dst: usize, src: usize, len: usize) -> bool {
+    if len > pool.len() || dst > src || dst + len > pool.len() || src + len > pool.len() {
+        return false;
+    }
+    let mut j: usize = 0;
+    while j < len {
+        pool[dst + j] = pool[src + j];
+        j += 1;
+    }
+    true
+}
+
+#[total]
+fn min_unprocessed(used: &[u8], offs: &[u64]) -> i64 {
+    let n = used.len();
+    let mut best: i64 = -1;
+    let mut i: usize = 0;
+    while i < n {
+        if used[i] == 1 {
+            let take = if best < 0 {
+                true
+            } else {
+                offs[i] < offs[best as usize]
+            };
+            if take {
+                best = i as i64;
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+/// Compact live payloads toward offset 0 in ascending old-offset order
+/// (overlap-safe left copies), updating each live slot's offset.
+#[total]
+fn compact_pool(bytes: &mut [u64], used: &mut [u8], offs: &mut [u64], pool: &mut [u8], stats: &mut [u64]) -> bool {
+    let n = bytes.len();
+    let mut write_pos: u64 = 0;
+    let mut count: usize = 0;
+    while count < n {
+        let best = min_unprocessed(used, offs);
+        if best < 0 {
+            break;
+        }
+        let b = best as usize;
+        let src = offs[b] as usize;
+        let blen = bytes[b] as usize;
+        let dst = write_pos as usize;
+        if dst != src && !pool_copy_left(pool, dst, src, blen) {
+            return false;
+        }
+        offs[b] = write_pos;
+        write_pos += bytes[b];
+        used[b] = 2;
+        count += 1;
+    }
+    let mut r: usize = 0;
+    while r < n {
+        if used[r] == 2 {
+            used[r] = 1;
+        }
+        r += 1;
+    }
+    stats[3] = write_pos;
+    true
+}
+
+#[total]
+fn make_room(keys: &mut [u64], bytes: &mut [u64], ticks: &mut [u64], used: &mut [u8], offs: &mut [u64], stats: &mut [u64], cap: u64, len64: u64) -> bool {
+    let n = keys.len();
+    let mut evicted: usize = 0;
+    while stats[3] > cap - len64 {
+        if evict_lru(keys, bytes, ticks, used, offs, stats) < 0 {
+            return false;
+        }
+        evicted += 1;
+        if evicted > n + 2 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Insert or replace `key` with `data`, evicting LRU slots to stay within
+/// `pool.len()` bytes. Returns slot index on success, -1 if `data` cannot fit.
+#[total]
+pub fn cache_put(keys: &mut [u64], bytes: &mut [u64], ticks: &mut [u64], used: &mut [u8], offs: &mut [u64], pool: &mut [u8], stats: &mut [u64], key: u64, data: &[u8], now_tick: u64) -> i64 {
+    let n = keys.len();
+    if !cache_dims_ok(n, bytes, ticks, used, offs, stats) {
+        return -1;
+    }
+    let len64 = data.len() as u64;
+    let cap = pool.len() as u64;
+    if len64 > cap {
+        return -1;
+    }
+    let _dup = remove_dup(keys, bytes, ticks, used, offs, stats, key);
+    let mut target = first_unused(used);
+    if target < 0 {
+        target = evict_lru(keys, bytes, ticks, used, offs, stats);
+    }
+    if target < 0 || !make_room(keys, bytes, ticks, used, offs, stats, cap, len64) {
+        return -1;
+    }
+    if !compact_pool(bytes, used, offs, pool, stats) {
+        return -1;
+    }
+    let write_pos = stats[3] as usize;
+    if write_pos + data.len() > pool.len() {
+        return -1;
+    }
+    let mut j: usize = 0;
+    while j < data.len() {
+        pool[write_pos + j] = data[j];
+        j += 1;
+    }
+    let t = target as usize;
+    keys[t] = key;
+    bytes[t] = len64;
+    ticks[t] = now_tick;
+    used[t] = 1;
+    offs[t] = write_pos as u64;
+    stats[3] += len64;
+    stats[4] += 1;
+    target
+}
+
+/// Return cache counters plus live byte sum (verifying tracked budget parity).
+#[total]
+pub fn cache_stats(bytes: &[u64], used: &[u8], stats: &[u64]) -> CacheStats {
+    let fail = CacheStats { hits: 0, misses: 0, evictions: 0, bytes_used: 0, puts: 0, gets: 0, ok: false };
+    if stats.len() < STATS_LEN || bytes.len() < used.len() {
+        return fail;
+    }
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < used.len() {
+        if used[i] != 0 {
+            sum += bytes[i];
+        }
+        i += 1;
+    }
+    CacheStats {
+        hits: stats[0],
+        misses: stats[1],
+        evictions: stats[2],
+        bytes_used: sum,
+        puts: stats[4],
+        gets: stats[5],
+        ok: sum == stats[3],
+    }
+}

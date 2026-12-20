@@ -1,0 +1,17 @@
+/build/
+build/
+test-out/
+__pycache__/
+*.pyc
+node_modules/
+target/
+*.so
+*.node
+*.dylib
+*.wasm.map
+.pytest_cache/
+._*
+*.egg-info/
+
+tools/av_sync/rr_av_sync_cli
+.cache/

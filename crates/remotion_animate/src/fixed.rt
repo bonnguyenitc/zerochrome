@@ -1,0 +1,66 @@
+//! Deterministic Q16.16 fixed-point arithmetic primitives (SCALE = 65536).
+
+pub const SCALE: i64 = 65536;
+
+#[total]
+pub fn from_int(n: i32) -> i64
+    ensures { result ≡ n *ℤ pos 65536 }
+{
+    (n as i64) * SCALE
+}
+
+#[total]
+pub fn to_int(x: i64) -> i32 {
+    let q = x / SCALE;
+    let clamped = clamp_i64(q, -2147483648, 2147483647);
+    clamped as i32
+}
+
+#[total]
+pub fn mul_q16(a: i64, b: i64) -> i64 {
+    (a * b) / SCALE
+}
+
+#[total]
+pub fn div_q16(a: i64, b: i64) -> i64
+    ensures zero_guard { b ≡ pos 0 → result ≡ pos 0 }
+{
+    if b == 0 {
+        0
+    } else {
+        (a * SCALE) / b
+    }
+}
+
+#[total]
+pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64
+    requires { lo ≤ℤ hi }
+    ensures { (lo ≤ℤ result) × (result ≤ℤ hi) }
+{
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+#[total]
+pub fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32
+    requires { lo ≤ hi }
+    ensures { (lo ≤ result) × (result ≤ hi) }
+{
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+#[total]
+pub fn lerp_q16(a: i64, b: i64, t: i64) -> i64 {
+    a + mul_q16(b - a, t)
+}

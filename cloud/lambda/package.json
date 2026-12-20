@@ -1,0 +1,31 @@
+{
+  "name": "@remotion-rattle/lambda",
+  "version": "1.0.0",
+  "description": "Remotion-compatible AWS Lambda control plane, provided.al2023 custom runtime, Rattle worker handler, packaging and HMAC webhooks for rendering .rscene compositions with the native Rattle engine.",
+  "license": "MIT",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "type": "commonjs",
+  "files": [
+    "src",
+    "runtime",
+    "deploy",
+    "README.md"
+  ],
+  "scripts": {
+    "build:package": "node deploy/build_package.mjs",
+    "test": "node ../tests/run_cloud_tests.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {},
+  "keywords": [
+    "remotion",
+    "lambda",
+    "rattle",
+    "video",
+    "render",
+    "provided.al2023"
+  ]
+}

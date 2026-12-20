@@ -1,0 +1,87 @@
+//! Directional shadow-map depth sampling with 2x2 PCF for remotion_3d_v2.
+//!
+//! The shadow map is a `sm_w * sm_h` grid of `i32` NDC depth values stored in
+//! Q16.16 (`(ndc_z + 1) / 2`, range `[0, SCALE]`). `SHADOW_Z_FAR` marks empty texels.
+//! 4-tap PCF returns a factor in `{0, S/4, S/2, 3S/4, S}` (S = 65536).
+
+use remotion_animate::fixed::{SCALE, clamp_i64};
+use crate::math3d_v2::{Mat4, mat4_transform_point4, q16_div};
+
+pub const SHADOW_Z_FAR: i32 = 0x3fffffff;
+
+#[total]
+pub fn shadow_zbuf_clear(zbuf: &mut [i32]) {
+    let mut i: usize = 0;
+    while i < zbuf.len() {
+        zbuf[i] = SHADOW_Z_FAR;
+        i += 1;
+    }
+}
+
+#[total]
+fn shadow_tap(
+    zbuf: &[i32],
+    sm_w: i64,
+    sm_h: i64,
+    tx: i64,
+    ty: i64,
+    cmp_depth: i64,
+) -> i64 {
+    let cx = clamp_i64(tx, 0, sm_w - 1);
+    let cy = clamp_i64(ty, 0, sm_h - 1);
+    let idx = (cy * sm_w + cx) as usize;
+    if idx >= zbuf.len() {
+        return 1;
+    }
+    if cmp_depth <= zbuf[idx] as i64 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Sample the shadow map at world position `(wx, wy, wz)` with 2x2 PCF.
+/// Returns lit factor in `[0, SCALE]` (SCALE = fully lit, also outside the frustum).
+#[total]
+pub fn sample_shadow(
+    light_vp: Mat4,
+    wx: i64,
+    wy: i64,
+    wz: i64,
+    sm_w: u32,
+    sm_h: u32,
+    bias: i64,
+    zbuf: &[i32],
+) -> i64 {
+    let sw = sm_w as i64;
+    let sh = sm_h as i64;
+    if sw <= 0 || sh <= 0 || zbuf.len() < (sw * sh) as usize {
+        return SCALE;
+    }
+    let c = mat4_transform_point4(light_vp, wx, wy, wz);
+    if c.w <= 0 {
+        return SCALE;
+    }
+    let ndcx = q16_div(c.x, c.w);
+    let ndcy = q16_div(c.y, c.w);
+    let ndcz = q16_div(c.z, c.w);
+    if ndcx < -SCALE || ndcx > SCALE || ndcy < -SCALE || ndcy > SCALE {
+        return SCALE;
+    }
+    if ndcz < -SCALE || ndcz > SCALE {
+        return SCALE;
+    }
+    let sx = ((ndcx + SCALE) * sw) / 2;
+    let sy = ((SCALE - ndcy) * sh) / 2;
+    let fx = sx - SCALE / 2;
+    let fy = sy - SCALE / 2;
+    let tx0 = fx >> 16;
+    let ty0 = fy >> 16;
+    let depth = (ndcz + SCALE) / 2;
+    let cmp_q = depth - bias;
+    let lit = shadow_tap(zbuf, sw, sh, tx0, ty0, cmp_q)
+        + shadow_tap(zbuf, sw, sh, tx0 + 1, ty0, cmp_q)
+        + shadow_tap(zbuf, sw, sh, tx0, ty0 + 1, cmp_q)
+        + shadow_tap(zbuf, sw, sh, tx0 + 1, ty0 + 1, cmp_q);
+    lit * (SCALE / 4)
+}

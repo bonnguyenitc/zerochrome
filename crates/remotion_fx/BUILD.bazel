@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "remotion_fx",
+    deps = [
+        "//crates/remotion_core",
+        "//crates/remotion_animate",
+        "//crates/remotion_render",
+    ],
+    visibility = ["//visibility:public"],
+)

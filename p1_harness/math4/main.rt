@@ -1,0 +1,730 @@
+#![targets("x86_64-linux")]
+
+//! Deterministic test-vector harness for remotion_math4 (prints self-describing lines).
+
+use remotion_math4::{
+    SpringCfg4, spring_default_cfg, spring_q16, measure_spring_q16,
+    bezier_q16, ease_remotion, ease_combinator,
+    interpolate_q16_eased, interpolate_stops_eased,
+    parse_color_rgba, interpolate_color_q16,
+    random_remotion_q32, random_number_int_q32, random_number_q16_q32, random_null_q16,
+    perm_table_from_seed, simplex2_q16, simplex3_q16, simplex4_q16,
+};
+
+const S16: i64 = 65536;
+
+fn write_fd(fd: u32, data: &[u8]) -> bool {
+    let mut rest = data;
+    while rest.len() > 0 {
+        match std::io::write(fd, rest) {
+            Ok(count) => {
+                if count == 0 || count > rest.len() {
+                    return false;
+                }
+                rest = rest.split_at(count).1;
+            }
+            Err(err) => {
+                if err.code == 4 {
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    true
+}
+
+struct Line {
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl Line {
+    fn new() -> Line {
+        Line { buf: [0u8; 256], len: 0 }
+    }
+
+    fn ch(&mut self, b: u8) {
+        if self.len < 256 {
+            self.buf[self.len] = b;
+            self.len += 1;
+        }
+    }
+
+    fn s(&mut self, bytes: &[u8]) {
+        let mut i: usize = 0;
+        while i < bytes.len() {
+            self.ch(bytes[i]);
+            i += 1;
+        }
+    }
+
+    fn i(&mut self, val: i64) {
+        if val == 0 {
+            self.ch(b'0');
+            return;
+        }
+        let mut v = val;
+        if v < 0 {
+            self.ch(b'-');
+            v = -v;
+        }
+        let mut digits = [0u8; 24];
+        let mut n: usize = 0;
+        while v > 0 && n < 24 {
+            digits[n] = b'0' + ((v % 10) as u8);
+            v /= 10;
+            n += 1;
+        }
+        while n > 0 {
+            n -= 1;
+            self.ch(digits[n]);
+        }
+    }
+
+    fn sp_i(&mut self, val: i64) {
+        self.ch(b' ');
+        self.i(val);
+    }
+
+    fn sp_u(&mut self, val: u32) {
+        self.ch(b' ');
+        self.i(val as i64);
+    }
+
+    fn sp_s(&mut self, bytes: &[u8]) {
+        self.ch(b' ');
+        self.s(bytes);
+    }
+
+    fn flush(&mut self) {
+        self.ch(b'\n');
+        let n = self.len;
+        let slice = self.buf.split_at(n).0;
+        let _ok = write_fd(1, slice);
+        self.len = 0;
+    }
+}
+
+fn cfg_of(
+    damping: i64, mass: i64, stiffness: i64, from: i64, to: i64,
+    delay: i32, dur: i32, rest: i64, reverse: bool, clamp: bool,
+) -> SpringCfg4 {
+    SpringCfg4 {
+        damping, mass, stiffness, from, to, delay,
+        duration_in_frames: dur, duration_rest_threshold: rest,
+        reverse, overshoot_clamping: clamp,
+    }
+}
+
+fn emit_spring(cfg: SpringCfg4, fps: u32, frame_q16: i64) {
+    let out = spring_q16(frame_q16, fps, cfg);
+    let mut l = Line::new();
+    l.s(b"SPR");
+    l.sp_i(cfg.damping);
+    l.sp_i(cfg.mass);
+    l.sp_i(cfg.stiffness);
+    l.sp_i(cfg.from);
+    l.sp_i(cfg.to);
+    l.sp_i(cfg.delay as i64);
+    l.sp_i(cfg.duration_in_frames as i64);
+    l.sp_i(cfg.duration_rest_threshold);
+    l.sp_i(if cfg.reverse { 1 } else { 0 });
+    l.sp_i(if cfg.overshoot_clamping { 1 } else { 0 });
+    l.sp_u(fps);
+    l.sp_i(frame_q16);
+    l.sp_i(out);
+    l.flush();
+}
+
+fn spring_suite_one(cfg: SpringCfg4) {
+    let frames = [
+        0i64, 32768, 65536, 196608, 475136, 983040, 1966080, 3932160,
+        5898240, 4325393, -65536,
+    ];
+    let fpss = [24u32, 30, 60, 10];
+    let mut fi: usize = 0;
+    while fi < fpss.len() {
+        let mut k: usize = 0;
+        while k < frames.len() {
+            emit_spring(cfg, fpss[fi], frames[k]);
+            k += 1;
+        }
+        fi += 1;
+    }
+}
+
+fn emit_measure(fps: u32, cfg: SpringCfg4) {
+    let out = measure_spring_q16(fps, cfg, 100000);
+    let mut l = Line::new();
+    l.s(b"MSR");
+    l.sp_i(cfg.damping);
+    l.sp_i(cfg.mass);
+    l.sp_i(cfg.stiffness);
+    l.sp_i(cfg.duration_rest_threshold);
+    l.sp_u(fps);
+    l.sp_u(out);
+    l.flush();
+}
+
+fn run_springs() {
+    let d = spring_default_cfg();
+    spring_suite_one(d);
+    spring_suite_one(cfg_of(14 * S16, S16, 180 * S16, 0, S16, 0, 0, 328, false, false));
+    spring_suite_one(cfg_of(8 * S16, S16, 140 * S16, 0, S16, 0, 0, 328, false, false));
+    spring_suite_one(cfg_of(200 * S16, S16, 100 * S16, 0, S16, 0, 0, 328, false, false));
+    spring_suite_one(cfg_of(20 * S16, S16, 100 * S16, 0, S16, 0, 0, 328, false, true));
+    spring_suite_one(cfg_of(20 * S16, 2 * S16, 100 * S16, 0, S16, 0, 0, 328, false, true));
+    spring_suite_one(cfg_of(10 * S16, S16, 100 * S16, 0, 5 * S16, 10, 0, 328, false, false));
+    spring_suite_one(cfg_of(10 * S16, S16, 100 * S16, -S16 / 2, S16 / 2, 0, 45, 328, false, false));
+    spring_suite_one(cfg_of(10 * S16, S16, 100 * S16, 0, S16, 0, 0, 328, true, false));
+    spring_suite_one(cfg_of(6 * S16, 2 * S16, 120 * S16, 2 * S16, -3 * S16, 4, 30, 328, false, true));
+    spring_suite_one(cfg_of(6 * S16, 2 * S16, 120 * S16, 2 * S16, -3 * S16, 4, 30, 328, true, true));
+}
+
+fn run_measure() {
+    let fpss = [24u32, 30, 60];
+    let cs = [
+        spring_default_cfg(),
+        cfg_of(14 * S16, S16, 180 * S16, 0, S16, 0, 0, 328, false, false),
+        cfg_of(8 * S16, S16, 140 * S16, 0, S16, 0, 0, 328, false, false),
+        cfg_of(200 * S16, S16, 100 * S16, 0, S16, 0, 0, 328, false, false),
+    ];
+    let mut ci: usize = 0;
+    while ci < cs.len() {
+        let mut fi: usize = 0;
+        while fi < fpss.len() {
+            emit_measure(fpss[fi], cs[ci]);
+            fi += 1;
+        }
+        ci += 1;
+    }
+}
+
+fn emit_ease(kind: u8, t: i64, param: i64) {
+    let out = ease_remotion(kind, t, param);
+    let mut l = Line::new();
+    l.s(b"EASE");
+    l.sp_u(kind as u32);
+    l.sp_i(t);
+    l.sp_i(param);
+    l.sp_i(out);
+    l.flush();
+}
+
+fn emit_ease_comb(comb: u8, kind: u8, t: i64, param: i64) {
+    let out = ease_combinator(comb, kind, t, param);
+    let mut l = Line::new();
+    l.s(b"EASEC");
+    l.sp_u(comb as u32);
+    l.sp_u(kind as u32);
+    l.sp_i(t);
+    l.sp_i(param);
+    l.sp_i(out);
+    l.flush();
+}
+
+fn ease_suite_kind(kind: u8, param: i64) {
+    let ts = [
+        -16384i64, 0, 3277, 6554, 13107, 19661, 32768, 45875,
+        58982, 64881, 65536, 81920,
+    ];
+    let mut k: usize = 0;
+    while k < ts.len() {
+        emit_ease(kind, ts[k], param);
+        k += 1;
+    }
+}
+
+fn run_easing() {
+    let mut k: u8 = 0;
+    while k <= 12 {
+        let param: i64 = if k == 9 { 3 } else { 0 };
+        ease_suite_kind(k, param);
+        k += 1;
+    }
+    ease_suite_kind(9, 2);
+    ease_suite_kind(9, 4);
+    ease_suite_kind(9, 0);
+    ease_suite_kind(6, 32768);
+    ease_suite_kind(6, 65536);
+    ease_suite_kind(7, 111515);
+    ease_suite_kind(7, 131072);
+}
+
+fn ease_comb_kind(kind: u8, param: i64) {
+    let ts = [0i64, 8192, 16384, 32768, 49152, 57344, 65536];
+    let mut comb: u8 = 0;
+    while comb < 3 {
+        let mut k: usize = 0;
+        while k < ts.len() {
+            emit_ease_comb(comb, kind, ts[k], param);
+            k += 1;
+        }
+        comb += 1;
+    }
+}
+
+fn run_easing_comb() {
+    ease_comb_kind(1, 0);
+    ease_comb_kind(2, 0);
+    ease_comb_kind(3, 0);
+    ease_comb_kind(4, 0);
+    ease_comb_kind(7, 0);
+    ease_comb_kind(8, 0);
+    ease_comb_kind(9, 3);
+}
+
+fn emit_bez(t: i64, x1: i64, y1: i64, x2: i64, y2: i64) {
+    let out = bezier_q16(t, x1, y1, x2, y2);
+    let mut l = Line::new();
+    l.s(b"BEZ");
+    l.sp_i(t); l.sp_i(x1); l.sp_i(y1); l.sp_i(x2); l.sp_i(y2); l.sp_i(out);
+    l.flush();
+}
+
+fn bez_curve(x1: i64, y1: i64, x2: i64, y2: i64) {
+    let ts = [0i64, 655, 3277, 6554, 13107, 19661, 32768, 45875, 58982, 64881, 65536];
+    let mut k: usize = 0;
+    while k < ts.len() {
+        emit_bez(ts[k], x1, y1, x2, y2);
+        k += 1;
+    }
+}
+
+fn run_bezier() {
+    bez_curve(27525, 0, 65536, 65536);
+    bez_curve(16384, 6554, 16384, 65536);
+    bez_curve(44564, -36045, 17367, 101580);
+    bez_curve(0, 0, 65536, 65536);
+    bez_curve(6554, 45875, 58982, 13107);
+    bez_curve(0, 65536, 65536, 0);
+    bez_curve(19661, -131072, 45875, 196608);
+    bez_curve(32768, 32768, 32768, 32768);
+}
+
+fn emit_rand_str(seed: &[u8]) {
+    let q = random_remotion_q32(seed);
+    let mut l = Line::new();
+    l.s(b"RANDS");
+    l.sp_s(seed);
+    l.sp_u(q);
+    l.flush();
+}
+
+fn seed_token(idx: usize, out: &mut [u8]) -> usize {
+    out[0] = b's'; out[1] = b'e'; out[2] = b'e'; out[3] = b'd'; out[4] = b'-';
+    let v = idx;
+    if v < 10 {
+        out[5] = b'0' + (v as u8);
+        return 6;
+    }
+    let mut d = [0u8; 8];
+    let mut n: usize = 0;
+    let mut x = v;
+    while x > 0 {
+        d[n] = b'0' + ((x % 10) as u8);
+        x /= 10;
+        n += 1;
+    }
+    let mut p: usize = 5;
+    while n > 0 {
+        n -= 1;
+        out[p] = d[n];
+        p += 1;
+    }
+    p
+}
+
+fn run_random_strings() {
+    emit_rand_str(b"hello");
+    emit_rand_str(b"remotion");
+    emit_rand_str(b"frame-1");
+    emit_rand_str(b"frame-2");
+    emit_rand_str(b"seed-001");
+    emit_rand_str(b"abc");
+    emit_rand_str(b"A");
+    emit_rand_str(b"z");
+    emit_rand_str(b"0");
+    emit_rand_str(b"1");
+    emit_rand_str(b"test-token");
+    emit_rand_str(b"1234567890");
+    emit_rand_str(b"foo-bar");
+    let mut tok = [0u8; 24];
+    let mut i: usize = 0;
+    while i < 40 {
+        let n = seed_token(i, &mut tok);
+        let s = tok.split_at(n).0;
+        emit_rand_str(s);
+        i += 1;
+    }
+}
+
+fn emit_rand_int(seed: i64) {
+    let q = random_number_int_q32(seed);
+    let mut l = Line::new();
+    l.s(b"RANDN");
+    l.sp_i(seed);
+    l.sp_u(q);
+    l.flush();
+}
+
+fn emit_rand_frac(seed_q16: i64) {
+    let q = random_number_q16_q32(seed_q16);
+    let mut l = Line::new();
+    l.s(b"RANDF");
+    l.sp_i(seed_q16);
+    l.sp_u(q);
+    l.flush();
+}
+
+fn run_random_numbers() {
+    let ints = [0i64, 1, 2, 42, 123456, -7, 999999, -999999, 100000, 12345678];
+    let mut i: usize = 0;
+    while i < ints.len() {
+        emit_rand_int(ints[i]);
+        i += 1;
+    }
+    let mut k: usize = 0;
+    while k < 30 {
+        emit_rand_int((k as i64) * 7919 - 150000);
+        k += 1;
+    }
+    let fracs = [32768i64, 147456, -49152, 8061, 87628, -205887, 98304, -81920, 245760];
+    let mut j: usize = 0;
+    while j < fracs.len() {
+        emit_rand_frac(fracs[j]);
+        j += 1;
+    }
+    let mut m: usize = 0;
+    while m < 25 {
+        emit_rand_frac(1000 + (m as i64) * 12345);
+        m += 1;
+    }
+}
+
+fn run_random_null() {
+    let mut i: u32 = 0;
+    while i < 10 {
+        let v = random_null_q16(i);
+        let mut l = Line::new();
+        l.s(b"RANDNULL");
+        l.sp_u(i);
+        l.sp_i(v);
+        l.flush();
+        i += 1;
+    }
+}
+
+fn emit_cparse(tok: &[u8]) {
+    let c = parse_color_rgba(tok);
+    let mut l = Line::new();
+    l.s(b"CPARSE");
+    l.sp_s(tok);
+    l.sp_u(c[0] as u32);
+    l.sp_u(c[1] as u32);
+    l.sp_u(c[2] as u32);
+    l.sp_u(c[3] as u32);
+    l.flush();
+}
+
+fn run_color_parse_hex() {
+    emit_cparse(b"#f00");
+    emit_cparse(b"#0f0");
+    emit_cparse(b"#00f");
+    emit_cparse(b"#abc");
+    emit_cparse(b"#abcd");
+    emit_cparse(b"#ff8800");
+    emit_cparse(b"#FF8800");
+    emit_cparse(b"#ff880080");
+    emit_cparse(b"#123456");
+    emit_cparse(b"#11223344");
+    emit_cparse(b"#00000000");
+    emit_cparse(b"#ffffffff");
+}
+
+fn run_color_parse_func() {
+    emit_cparse(b"rgb(255,0,128)");
+    emit_cparse(b"rgb(1,2,3)");
+    emit_cparse(b"rgb(127.6,0,0)");
+    emit_cparse(b"rgb( 10 , 20 , 30 )");
+    emit_cparse(b"rgba(10,20,30,0.5)");
+    emit_cparse(b"rgba(255,255,255,1)");
+    emit_cparse(b"rgba(0,0,0,0)");
+    emit_cparse(b"rgba(100,150,200,0.25)");
+    emit_cparse(b"hsl(120,100%,50%)");
+    emit_cparse(b"hsl(0,100%,50%)");
+    emit_cparse(b"hsl(240,100%,50%)");
+    emit_cparse(b"hsl(60,100%,50%)");
+    emit_cparse(b"hsl(180,100%,50%)");
+    emit_cparse(b"hsl(360,100%,50%)");
+    emit_cparse(b"hsl(-60,100%,50%)");
+    emit_cparse(b"hsl(120,50%,25%)");
+    emit_cparse(b"hsla(120,100%,50%,0.5)");
+    emit_cparse(b"hsla(300,80%,40%,0.25)");
+}
+
+fn run_color_parse_names() {
+    emit_cparse(b"transparent");
+    emit_cparse(b"black");
+    emit_cparse(b"white");
+    emit_cparse(b"red");
+    emit_cparse(b"lime");
+    emit_cparse(b"green");
+    emit_cparse(b"blue");
+    emit_cparse(b"yellow");
+    emit_cparse(b"cyan");
+    emit_cparse(b"magenta");
+    emit_cparse(b"orange");
+    emit_cparse(b"purple");
+    emit_cparse(b"pink");
+    emit_cparse(b"gray");
+    emit_cparse(b"grey");
+    emit_cparse(b"silver");
+    emit_cparse(b"maroon");
+    emit_cparse(b"navy");
+    emit_cparse(b"teal");
+    emit_cparse(b"olive");
+    emit_cparse(b"rebeccapurple");
+    emit_cparse(b"tomato");
+    emit_cparse(b"coral");
+    emit_cparse(b"crimson");
+    emit_cparse(b"darkblue");
+    emit_cparse(b"lightblue");
+    emit_cparse(b"skyblue");
+    emit_cparse(b"steelblue");
+    emit_cparse(b"aliceblue");
+    emit_cparse(b"aquamarine");
+    emit_cparse(b"chocolate");
+    emit_cparse(b"hotpink");
+    emit_cparse(b"khaki");
+    emit_cparse(b"lavender");
+    emit_cparse(b"midnightblue");
+    emit_cparse(b"whitesmoke");
+}
+
+fn emit_cint(space: u8, input: i64, inputs: &[i64], colors: &[u8]) {
+    let out = interpolate_color_q16(input, inputs, colors, space);
+    let mut l = Line::new();
+    l.s(b"CINT");
+    l.sp_u(space as u32);
+    l.sp_i(input);
+    l.sp_i(inputs.len() as i64);
+    let mut i: usize = 0;
+    while i < inputs.len() {
+        l.sp_i(inputs[i]);
+        i += 1;
+    }
+    let mut k: usize = 0;
+    while k < colors.len() {
+        l.sp_i(colors[k] as i64);
+        k += 1;
+    }
+    l.sp_i(out[0] as i64);
+    l.sp_i(out[1] as i64);
+    l.sp_i(out[2] as i64);
+    l.sp_i(out[3] as i64);
+    l.flush();
+}
+
+fn color_stop_suite(space: u8, inputs: &[i64], colors: &[u8]) {
+    let ts = [-32768i64, 0, 16384, 32768, 49152, 65536, 98304];
+    let mut k: usize = 0;
+    while k < ts.len() {
+        emit_cint(space, ts[k], inputs, colors);
+        k += 1;
+    }
+}
+
+fn run_color_interp_srgb() {
+    let ins = [0i64, 65536];
+    let c1 = [255u8, 0, 0, 255, 0, 0, 255, 255];
+    color_stop_suite(0, &ins, &c1);
+    let ins3 = [0i64, 32768, 65536];
+    let c3 = [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255];
+    color_stop_suite(0, &ins3, &c3);
+    let ca = [10u8, 20, 30, 0, 200, 100, 50, 255];
+    color_stop_suite(0, &ins, &ca);
+}
+
+fn run_color_interp_spaces() {
+    let ins = [0i64, 65536];
+    let c1 = [255u8, 0, 0, 255, 0, 0, 255, 255];
+    let c2 = [255u8, 255, 0, 255, 0, 255, 255, 255];
+    let c3 = [20u8, 60, 200, 255, 240, 220, 40, 128];
+    let mut sp: u8 = 1;
+    while sp <= 3 {
+        color_stop_suite(sp, &ins, &c1);
+        color_stop_suite(sp, &ins, &c2);
+        color_stop_suite(sp, &ins, &c3);
+        sp += 1;
+    }
+}
+
+fn emit_inte(input: i64, in_min: i64, in_max: i64, om: i64, ox: i64, kind: u8, param: i64, lm: u8, rm: u8) {
+    let out = interpolate_q16_eased(input, in_min, in_max, om, ox, kind, param, lm, rm);
+    let mut l = Line::new();
+    l.s(b"INTE");
+    l.sp_i(input); l.sp_i(in_min); l.sp_i(in_max); l.sp_i(om); l.sp_i(ox);
+    l.sp_u(kind as u32); l.sp_i(param); l.sp_u(lm as u32); l.sp_u(rm as u32);
+    l.sp_i(out);
+    l.flush();
+}
+
+fn interp_suite_kind(kind: u8, param: i64, mode_idx: u8) {
+    let ts = [-16384i64, 0, 16384, 32768, 49152, 65536, 81920];
+    let lm = if mode_idx == 0 { 1 } else if mode_idx == 1 { 0 } else { 2 };
+    let rm = if mode_idx == 0 { 1 } else if mode_idx == 1 { 0 } else { 2 };
+    let mut k: usize = 0;
+    while k < ts.len() {
+        emit_inte(ts[k], 0, 65536, 0, 65536, kind, param, lm, rm);
+        k += 1;
+    }
+}
+
+fn run_interp() {
+    let kinds = [0u8, 1, 2, 3, 4, 5, 7, 8, 12];
+    let mut i: usize = 0;
+    while i < kinds.len() {
+        interp_suite_kind(kinds[i], 0, 0);
+        interp_suite_kind(kinds[i], 0, 1);
+        interp_suite_kind(kinds[i], 0, 2);
+        i += 1;
+    }
+    emit_inte(49152, 0, 65536, 0, 655360, 1, 0, 1, 0);
+}
+
+fn emit_ints(input: i64, inputs: &[i64], outputs: &[i64], kinds: &[u8], param: i64, lm: u8, rm: u8) {
+    let out = interpolate_stops_eased(input, inputs, outputs, kinds, param, lm, rm);
+    let mut l = Line::new();
+    l.s(b"INTS");
+    l.sp_i(input);
+    l.sp_i(inputs.len() as i64);
+    let mut i: usize = 0;
+    while i < inputs.len() {
+        l.sp_i(inputs[i]);
+        i += 1;
+    }
+    let mut k: usize = 0;
+    while k < outputs.len() {
+        l.sp_i(outputs[k]);
+        k += 1;
+    }
+    l.sp_i(kinds.len() as i64);
+    let mut j: usize = 0;
+    while j < kinds.len() {
+        l.sp_u(kinds[j] as u32);
+        j += 1;
+    }
+    l.sp_i(param);
+    l.sp_u(lm as u32);
+    l.sp_u(rm as u32);
+    l.sp_i(out);
+    l.flush();
+}
+
+fn run_interp_stops() {
+    let ins = [0i64, 32768, 65536];
+    let outs = [0i64, 196608, 65536];
+    let ts = [-16384i64, 0, 16384, 32768, 49152, 65536, 81920];
+    let kinds = [1u8, 2];
+    let mut k: usize = 0;
+    while k < ts.len() {
+        emit_ints(ts[k], &ins, &outs, &kinds, 0, 1, 1);
+        emit_ints(ts[k], &ins, &outs, &kinds, 0, 0, 0);
+        emit_ints(ts[k], &ins, &outs, &kinds, 0, 2, 2);
+        emit_ints(ts[k], &ins, &outs, &[1u8], 0, 1, 1);
+        k += 1;
+    }
+}
+
+fn emit_perm(name: &[u8], seed: &[u8]) {
+    let mut tbl = [0u8; 512];
+    perm_table_from_seed(seed, &mut tbl);
+    let mut sum: i64 = 0;
+    let mut i: usize = 0;
+    while i < 512 {
+        sum += tbl[i] as i64;
+        i += 1;
+    }
+    let mut l = Line::new();
+    l.s(b"PERM");
+    l.sp_s(name);
+    l.sp_u(512);
+    let mut k: usize = 0;
+    while k < 8 {
+        l.sp_u(tbl[k] as u32);
+        k += 1;
+    }
+    l.sp_i(sum);
+    l.flush();
+}
+
+fn run_perm() {
+    emit_perm(b"remotion-simplex", b"remotion-simplex");
+    emit_perm(b"seed-0", b"seed-0");
+    emit_perm(b"seed-1", b"seed-1");
+    emit_perm(b"abc", b"abc");
+    emit_perm(b"frame-42", b"frame-42");
+    emit_perm(b"empty", b"");
+}
+
+fn emit_simp(seedname: &[u8], x: i64, y: i64, z: i64, w: i64, tbl: &[u8]) {
+    let v2 = simplex2_q16(x, y, tbl);
+    let mut l = Line::new();
+    l.s(b"SIMP2"); l.sp_s(seedname); l.sp_i(x); l.sp_i(y); l.sp_i(v2); l.flush();
+    let v3 = simplex3_q16(x, y, z, tbl);
+    let mut m = Line::new();
+    m.s(b"SIMP3"); m.sp_s(seedname); m.sp_i(x); m.sp_i(y); m.sp_i(z); m.sp_i(v3); m.flush();
+    let v4 = simplex4_q16(x, y, z, w, tbl);
+    let mut n = Line::new();
+    n.s(b"SIMP4"); n.sp_s(seedname); n.sp_i(x); n.sp_i(y); n.sp_i(z); n.sp_i(w); n.sp_i(v4); n.flush();
+}
+
+fn simplex_suite_seed(name: &[u8], seed: &[u8]) {
+    let mut tbl = [0u8; 512];
+    perm_table_from_seed(seed, &mut tbl);
+    emit_simp(name, 0, 0, 0, 0, &tbl);
+    emit_simp(name, 65536, 65536, 65536, 65536, &tbl);
+    emit_simp(name, -65536, -65536, -65536, -65536, &tbl);
+    emit_simp(name, 32768, 98304, -49152, 131072, &tbl);
+    let mut k: usize = 0;
+    while k < 30 {
+        let ki = k as i64;
+        let x = ki * 137123 - 300000;
+        let y = ki * 291331 - 700000;
+        let z = ki * 173891 - 1100000;
+        let w = ki * 217937 - 200000;
+        emit_simp(name, x, y, z, w, &tbl);
+        k += 1;
+    }
+}
+
+fn run_simplex() {
+    simplex_suite_seed(b"remotion-simplex", b"remotion-simplex");
+    simplex_suite_seed(b"seed-0", b"seed-0");
+}
+
+fn main() -> u8 {
+    run_springs();
+    run_measure();
+    run_easing();
+    run_easing_comb();
+    run_bezier();
+    run_random_strings();
+    run_random_numbers();
+    run_random_null();
+    run_color_parse_hex();
+    run_color_parse_func();
+    run_color_parse_names();
+    run_color_interp_srgb();
+    run_color_interp_spaces();
+    run_interp();
+    run_interp_stops();
+    run_perm();
+    run_simplex();
+    let mut l = Line::new();
+    l.s(b"DONE");
+    l.flush();
+    0
+}

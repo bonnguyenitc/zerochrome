@@ -1,0 +1,10 @@
+-- Formally verified specifications and machine-checked proofs for Remotion in Rattle.
+
+pub mod Timeline
+pub mod Animate
+pub mod Layout
+pub mod Render
+pub mod Media
+pub mod ThreeD
+pub mod Effects
+pub mod Arena

@@ -1,0 +1,333 @@
+//! Deterministic Q24.24 fixed-point transcendental kernels for Remotion math (no floats).
+
+pub const ONE_Q24: i64 = 16777216;
+pub const SCALE_Q16: i64 = 65536;
+pub const PI_Q24: i64 = 52707179;
+pub const HALF_PI_Q24: i64 = 26353589;
+pub const QUARTER_PI_Q24: i64 = 13176795;
+pub const LN2_Q24: i64 = 11629080;
+const TAN_PI8_Q24: i64 = 6949350;
+const Q16_SHIFT: i64 = 256;
+const HALF_Q24: i64 = 8388608;
+
+#[total]
+pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+#[total]
+pub fn abs_i64(x: i64) -> i64 {
+    if x < 0 {
+        -x
+    } else {
+        x
+    }
+}
+
+#[total]
+pub fn mul_q24(a: i64, b: i64) -> i64 {
+    (a * b) / ONE_Q24
+}
+
+#[total]
+pub fn div_q24(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        0
+    } else {
+        (a * ONE_Q24) / b
+    }
+}
+
+#[total]
+pub fn q16_to_q24(x: i64) -> i64 {
+    x * Q16_SHIFT
+}
+
+#[total]
+pub fn q24_to_q16(x: i64) -> i64 {
+    if x >= 0 {
+        (x + 128) / Q16_SHIFT
+    } else {
+        -(((-x) + 128) / Q16_SHIFT)
+    }
+}
+
+#[total]
+pub fn mul_q16_round(a: i64, b: i64) -> i64 {
+    let prod = a * b;
+    if prod >= 0 {
+        (prod + 32768) / SCALE_Q16
+    } else {
+        -(((-prod) + 32768) / SCALE_Q16)
+    }
+}
+
+#[total]
+pub fn isqrt_u64(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let mut rem = n;
+    let mut res: u64 = 0;
+    let mut bit: u64 = 1u64 << 62;
+    while bit > rem {
+        bit = bit >> 2;
+    }
+    while bit != 0 {
+        if rem >= res + bit {
+            rem = rem - (res + bit);
+            res = (res >> 1) + bit;
+        } else {
+            res = res >> 1;
+        }
+        bit = bit >> 2;
+    }
+    res
+}
+
+#[total]
+pub fn sqrt_q24(x: i64) -> i64 {
+    if x <= 0 {
+        return 0;
+    }
+    let capped = if x > 1000000000000 { 1000000000000 } else { x };
+    let target = (capped as u64) * (ONE_Q24 as u64);
+    isqrt_u64(target) as i64
+}
+
+#[total]
+fn exp_pos_q24(x: i64) -> i64 {
+    if x <= 0 {
+        return ONE_Q24;
+    }
+    let mut n = x / LN2_Q24;
+    if n > 20 {
+        return ONE_Q24 * 1048576;
+    }
+    if n < 0 {
+        n = 0;
+    }
+    let r = x - n * LN2_Q24;
+    let mut term: i64 = ONE_Q24;
+    let mut sum: i64 = ONE_Q24;
+    let mut i: i64 = 1;
+    while i <= 14 {
+        let den = ONE_Q24 * i;
+        term = (term * r + den / 2) / den;
+        sum += term;
+        i += 1;
+    }
+    let mut k: i64 = 0;
+    while k < n {
+        sum *= 2;
+        k += 1;
+    }
+    sum
+}
+
+#[total]
+pub fn exp_q24(x: i64) -> i64 {
+    if x == 0 {
+        return ONE_Q24;
+    }
+    if x > 0 {
+        return exp_pos_q24(x);
+    }
+    let d = -x;
+    if d > 20 * ONE_Q24 {
+        return 0;
+    }
+    let e = exp_pos_q24(d);
+    if e == 0 {
+        return 0;
+    }
+    (ONE_Q24 * ONE_Q24) / e
+}
+
+#[total]
+fn sin_poly_q24(r: i64, r2: i64) -> i64 {
+    let mut term = r;
+    let mut sum = r;
+    let mut i: i64 = 1;
+    while i <= 8 {
+        let p = mul_q24(term, r2);
+        let d = (2 * i) * (2 * i + 1);
+        term = -(p / d);
+        sum += term;
+        i += 1;
+    }
+    sum
+}
+
+#[total]
+fn cos_poly_q24(r2: i64) -> i64 {
+    let mut term: i64 = ONE_Q24;
+    let mut sum: i64 = ONE_Q24;
+    let mut i: i64 = 1;
+    while i <= 8 {
+        let p = mul_q24(term, r2);
+        let d = (2 * i - 1) * (2 * i);
+        term = -(p / d);
+        sum += term;
+        i += 1;
+    }
+    sum
+}
+
+#[total]
+pub fn sin_cos_q24(x: i64) -> (i64, i64) {
+    let mut q = x / HALF_PI_Q24;
+    let mut r = x - q * HALF_PI_Q24;
+    let half = HALF_PI_Q24 / 2;
+    if r > half {
+        q += 1;
+        r -= HALF_PI_Q24;
+    } else if r < -half {
+        q -= 1;
+        r += HALF_PI_Q24;
+    }
+    let r2 = mul_q24(r, r);
+    let s = sin_poly_q24(r, r2);
+    let c = cos_poly_q24(r2);
+    let m = ((q % 4) + 4) % 4;
+    if m == 0 {
+        (s, c)
+    } else if m == 1 {
+        (c, -s)
+    } else if m == 2 {
+        (-s, -c)
+    } else {
+        (-c, s)
+    }
+}
+
+#[total]
+fn atan_series_q24(r: i64) -> i64 {
+    let r2 = mul_q24(r, r);
+    let mut term = r;
+    let mut sum = r;
+    let mut i: i64 = 1;
+    while i <= 14 {
+        term = -mul_q24(term, r2);
+        sum += term / (2 * i + 1);
+        i += 1;
+    }
+    sum
+}
+
+#[total]
+fn atan_small_q24(r: i64) -> i64 {
+    if r > TAN_PI8_Q24 {
+        let t = div_q24(r - ONE_Q24, r + ONE_Q24);
+        QUARTER_PI_Q24 + atan_series_q24(t)
+    } else {
+        atan_series_q24(r)
+    }
+}
+
+#[total]
+pub fn atan2_q24(y: i64, x: i64) -> i64 {
+    if x == 0 && y == 0 {
+        return 0;
+    }
+    let ax = abs_i64(x);
+    let ay = abs_i64(y);
+    let mut a = if ax >= ay {
+        atan_small_q24(div_q24(ay, ax))
+    } else {
+        HALF_PI_Q24 - atan_small_q24(div_q24(ax, ay))
+    };
+    if x < 0 {
+        a = PI_Q24 - a;
+    }
+    if y < 0 {
+        a = -a;
+    }
+    a
+}
+
+#[total]
+pub fn cbrt_q24(x: i64) -> i64 {
+    if x == 0 {
+        return 0;
+    }
+    let neg = x < 0;
+    let ax = abs_i64(x);
+    let mut g = if ax < ONE_Q24 / 8 {
+        ONE_Q24 / 2
+    } else if ax > 8 * ONE_Q24 {
+        2 * ONE_Q24
+    } else {
+        ONE_Q24
+    };
+    let mut i: i64 = 0;
+    while i < 20 {
+        let g2 = mul_q24(g, g);
+        if g2 <= 0 {
+            break;
+        }
+        let ng = (2 * g + div_q24(ax, g2)) / 3;
+        if ng == g {
+            break;
+        }
+        g = ng;
+        i += 1;
+    }
+    if neg {
+        -g
+    } else {
+        g
+    }
+}
+
+#[total]
+pub fn ln_q24(x: i64) -> i64 {
+    if x <= 0 {
+        return -20 * ONE_Q24;
+    }
+    let mut k: i64 = 0;
+    let mut m = x;
+    while m >= 2 * ONE_Q24 {
+        m = m / 2;
+        k += 1;
+    }
+    while m < ONE_Q24 {
+        m *= 2;
+        k -= 1;
+    }
+    let y = div_q24(m - ONE_Q24, m + ONE_Q24);
+    let y2 = mul_q24(y, y);
+    let mut term = y;
+    let mut sum = y;
+    let mut i: i64 = 1;
+    while i <= 12 {
+        term = mul_q24(term, y2);
+        sum += term / (2 * i + 1);
+        i += 1;
+    }
+    sum *= 2;
+    sum + k * LN2_Q24
+}
+
+#[total]
+pub fn pow_q24(x: i64, e: i64) -> i64 {
+    if x <= 0 {
+        return 0;
+    }
+    exp_q24(mul_q24(e, ln_q24(x)))
+}
+
+#[total]
+pub fn floor_q24(x: i64) -> i64 {
+    let mut q = x / ONE_Q24;
+    if x < 0 && q * ONE_Q24 != x {
+        q -= 1;
+    }
+    q
+}

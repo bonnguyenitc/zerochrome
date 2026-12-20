@@ -1,0 +1,407 @@
+//! Dirfd-confined asset filesystem (`openat2(RESOLVE_IN_ROOT | RESOLVE_BENEATH)` equivalent).
+//!
+//! Uses only `stage0`-whitelisted syscalls (`openat`, `fstat`, `pread64`, `close`)
+//! with `O_NOFOLLOW` on every component and `(st_dev, st_ino)` containment for
+//! absolute paths. `..` segments, NUL bytes, symlinks, and non-regular files are
+//! rejected before any read, returning `PATH_ESCAPE_ERRNO` (`1001`) on escape.
+
+use crate::io::Errno;
+use crate::sys;
+
+pub const PATH_ESCAPE_ERRNO: i32 = sys::PATH_ESCAPE_CODE;
+const S_IFMT: u32 = 61440;
+const S_IFREG: u32 = 32768;
+const S_IFDIR: u32 = 16384;
+const MAX_PATH_LEN: usize = 4088;
+
+#[total]
+fn subslice<'a>(data: &'a [u8], start: usize, len: usize) -> &'a [u8] {
+    let s = if start <= data.len() { start } else { data.len() };
+    let tail = data.split_at(s).1;
+    let l = if len <= tail.len() { len } else { tail.len() };
+    tail.split_at(l).0
+}
+
+#[total]
+fn is_dotdot(seg: &[u8]) -> bool {
+    seg.len() == 2 && seg[0] == b'.' && seg[1] == b'.'
+}
+
+#[total]
+fn is_dot(seg: &[u8]) -> bool {
+    seg.len() == 1 && seg[0] == b'.'
+}
+
+#[total]
+pub fn has_nul_or_dotdot(path: &[u8]) -> bool {
+    let mut i: usize = 0;
+    let mut seg_start: usize = 0;
+    while i <= path.len() {
+        if i == path.len() || path[i] == b'/' {
+            if is_dotdot(subslice(path, seg_start, i - seg_start)) {
+                return true;
+            }
+            seg_start = i + 1;
+        } else if path[i] == 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+pub fn path_confined_syntax(path: &[u8]) -> bool {
+    path.len() > 0 && path.len() <= MAX_PATH_LEN && !has_nul_or_dotdot(path)
+}
+
+#[total]
+fn is_real_component(seg: &[u8]) -> bool {
+    seg.len() > 0 && !is_dot(seg)
+}
+
+#[total]
+fn count_components(path: &[u8]) -> usize {
+    let mut count: usize = 0;
+    let mut seg_start: usize = 0;
+    let mut i: usize = 0;
+    while i <= path.len() {
+        if i == path.len() || path[i] == b'/' {
+            if is_real_component(subslice(path, seg_start, i - seg_start)) {
+                count += 1;
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn nth_component<'a>(path: &'a [u8], target: usize) -> &'a [u8] {
+    let mut seen: usize = 0;
+    let mut seg_start: usize = 0;
+    let mut i: usize = 0;
+    while i <= path.len() {
+        if i == path.len() || path[i] == b'/' {
+            let seg = subslice(path, seg_start, i - seg_start);
+            if is_real_component(seg) {
+                if seen == target {
+                    return seg;
+                }
+                seen += 1;
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    subslice(path, 0, 0)
+}
+
+fn escape_err() -> Errno {
+    Errno { code: sys::PATH_ESCAPE_CODE }
+}
+
+fn map_open_err(e: Errno) -> Errno {
+    if e.code == sys::ELOOP_CODE { escape_err() } else { e }
+}
+
+fn openat_slice(dirfd: u32, path: &[u8], flags: u32) -> Result<u32, Errno> {
+    let mut zbuf = [0u8; 256];
+    if path.len() == 0 || path.len() > 255 {
+        return Err(Errno { code: sys::ENAMETOOLONG_CODE });
+    }
+    let mut i: usize = 0;
+    while i < path.len() {
+        zbuf[i] = path[i];
+        i += 1;
+    }
+    zbuf[path.len()] = 0;
+    let z: &[u8] = zbuf.split_at(path.len() + 1).0;
+    match sys::openat_nul(dirfd, z, flags) {
+        Ok(fd) => Ok(fd),
+        Err(e) => Err(map_open_err(e)),
+    }
+}
+
+fn is_regular_fd(fd: u32) -> bool {
+    let mut st = [0u8; 144];
+    match sys::fstat_fd(fd, &mut st) {
+        Ok(_) => (sys::read_u32_le(&st, 24) & S_IFMT) == S_IFREG,
+        Err(_) => false,
+    }
+}
+
+fn is_dir_fd(fd: u32) -> bool {
+    let mut st = [0u8; 144];
+    match sys::fstat_fd(fd, &mut st) {
+        Ok(_) => (sys::read_u32_le(&st, 24) & S_IFMT) == S_IFDIR,
+        Err(_) => false,
+    }
+}
+
+fn open_child(dirfd: u32, comp: &[u8], final_is_file: bool) -> Result<u32, Errno> {
+    if final_is_file {
+        match openat_slice(dirfd, comp, sys::O_RDONLY | sys::O_NOFOLLOW) {
+            Ok(fd) => {
+                if is_regular_fd(fd) {
+                    Ok(fd)
+                } else {
+                    sys::close_fd(fd);
+                    Err(escape_err())
+                }
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        openat_slice(dirfd, comp, sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW)
+    }
+}
+
+fn same_inode(a: u32, b: u32) -> bool {
+    let mut sa = [0u8; 144];
+    let mut sb = [0u8; 144];
+    match sys::fstat_fd(a, &mut sa) {
+        Ok(_) => {}
+        Err(_) => return false,
+    }
+    match sys::fstat_fd(b, &mut sb) {
+        Ok(_) => {}
+        Err(_) => return false,
+    }
+    sys::read_u64_le(&sa, 0) == sys::read_u64_le(&sb, 0)
+        && sys::read_u64_le(&sa, 8) == sys::read_u64_le(&sb, 8)
+}
+
+fn close_if_owned(fd: u32, root_fd: u32) {
+    if fd != root_fd {
+        sys::close_fd(fd);
+    }
+}
+
+fn walk_beneath(root_fd: u32, path: &[u8], ncomp: usize) -> Result<u32, Errno> {
+    let mut cur = root_fd;
+    let mut idx: usize = 0;
+    while idx < ncomp {
+        let comp = nth_component(path, idx);
+        let res = open_child(cur, comp, idx + 1 == ncomp);
+        match res {
+            Ok(nfd) => {
+                close_if_owned(cur, root_fd);
+                cur = nfd;
+                idx += 1;
+            }
+            Err(e) => {
+                close_if_owned(cur, root_fd);
+                return Err(e);
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn walk_absolute(root_fd: u32, path: &[u8], ncomp: usize) -> Result<u32, Errno> {
+    let root_slash = b"/";
+    let mut cur = match open_root_dir(root_slash) {
+        Ok(fd) => fd,
+        Err(e) => return Err(e),
+    };
+    let mut matched = same_inode(cur, root_fd);
+    let mut idx: usize = 0;
+    while idx < ncomp {
+        let comp = nth_component(path, idx);
+        let is_last = idx + 1 == ncomp;
+        match open_child(cur, comp, is_last) {
+            Ok(nfd) => {
+                sys::close_fd(cur);
+                if is_last {
+                    if matched { return Ok(nfd); }
+                    sys::close_fd(nfd);
+                    return Err(escape_err());
+                }
+                cur = nfd;
+                if !matched && same_inode(cur, root_fd) {
+                    matched = true;
+                }
+                idx += 1;
+            }
+            Err(e) => {
+                sys::close_fd(cur);
+                return Err(e);
+            }
+        }
+    }
+    sys::close_fd(cur);
+    Err(escape_err())
+}
+
+pub fn open_root_dir(path: &[u8]) -> Result<u32, Errno> {
+    if path.len() == 0 || path.len() > MAX_PATH_LEN {
+        return Err(Errno { code: sys::ENAMETOOLONG_CODE });
+    }
+    let mut buf = [0u8; 4096];
+    let mut i: usize = 0;
+    while i < path.len() {
+        buf[i] = path[i];
+        i += 1;
+    }
+    buf[path.len()] = 0;
+    let z: &[u8] = buf.split_at(path.len() + 1).0;
+    match sys::openat_nul(sys::AT_FDCWD, z, sys::O_RDONLY | sys::O_DIRECTORY) {
+        Ok(fd) => {
+            if is_dir_fd(fd) {
+                Ok(fd)
+            } else {
+                sys::close_fd(fd);
+                Err(Errno { code: sys::EINVAL_CODE })
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn open_beneath_fd(root_fd: u32, path: &[u8]) -> Result<u32, Errno> {
+    if !path_confined_syntax(path) {
+        return Err(escape_err());
+    }
+    let ncomp = count_components(path);
+    if ncomp == 0 {
+        return Err(escape_err());
+    }
+    walk_beneath(root_fd, path, ncomp)
+}
+
+pub fn open_asset_fd(root_fd: u32, path: &[u8]) -> Result<u32, Errno> {
+    if !path_confined_syntax(path) {
+        return Err(escape_err());
+    }
+    let ncomp = count_components(path);
+    if ncomp == 0 {
+        return Err(escape_err());
+    }
+    if path[0] == b'/' {
+        walk_absolute(root_fd, path, ncomp)
+    } else {
+        walk_beneath(root_fd, path, ncomp)
+    }
+}
+
+pub fn open_asset_root(asset_root: &[u8]) -> Result<u32, Errno> {
+    if asset_root.len() == 0 {
+        open_root_dir(b".")
+    } else {
+        open_root_dir(asset_root)
+    }
+}
+
+pub fn asset_file_size(root_fd: u32, path: &[u8]) -> Result<u64, Errno> {
+    match open_asset_fd(root_fd, path) {
+        Ok(fd) => {
+            let mut st = [0u8; 144];
+            let r = sys::fstat_fd(fd, &mut st);
+            sys::close_fd(fd);
+            match r {
+                Ok(_) => {
+                    let sz = sys::read_u64_le(&st, 48);
+                    if (sz as i64) < 0 { Err(escape_err()) } else { Ok(sz) }
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn read_fd_pread(fd: u32, out: &mut [u8]) -> Result<usize, Errno> {
+    let mut total: usize = 0;
+    let mut rest = out;
+    while rest.len() > 0 {
+        match sys::pread_at(fd, rest, total) {
+            Ok(count) => {
+                if count == 0 || count > rest.len() {
+                    return Ok(total);
+                }
+                total += count;
+                rest = rest.split_at_mut(count).1;
+            }
+            Err(err) => {
+                if err.code == sys::EINTR_CODE {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(total)
+}
+
+pub fn read_asset_into(root_fd: u32, path: &[u8], out: &mut [u8]) -> Result<usize, Errno> {
+    match open_asset_fd(root_fd, path) {
+        Ok(fd) => {
+            let r = read_fd_pread(fd, out);
+            sys::close_fd(fd);
+            r
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn close_file(fd: u32) {
+    sys::close_fd(fd);
+}
+
+/// Legacy-compatible read confined to the current working directory root.
+pub fn read_file(path: &[u8], out: &mut [u8]) -> Result<usize, Errno> {
+    match open_asset_root(b"") {
+        Ok(root) => {
+            let r = read_asset_into(root, path, out);
+            sys::close_fd(root);
+            r
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn prefix_has_root_inode(root_fd: u32, path: &[u8]) -> bool {
+    let root_slash = b"/";
+    let mut cur = match open_root_dir(root_slash) {
+        Ok(fd) => fd,
+        Err(_) => return false,
+    };
+    if same_inode(cur, root_fd) {
+        sys::close_fd(cur);
+        return true;
+    }
+    let ncomp = count_components(path);
+    let mut idx: usize = 0;
+    while idx < ncomp {
+        let comp = nth_component(path, idx);
+        match openat_slice(cur, comp, sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW) {
+            Ok(nfd) => {
+                sys::close_fd(cur);
+                cur = nfd;
+                if same_inode(cur, root_fd) {
+                    sys::close_fd(cur);
+                    return true;
+                }
+                idx += 1;
+            }
+            Err(_) => {
+                sys::close_fd(cur);
+                return false;
+            }
+        }
+    }
+    sys::close_fd(cur);
+    false
+}
+
+/// Pure-suffix + pinned-inode check: true iff `path` cannot escape `root_fd`.
+pub fn path_beneath_root(root_fd: u32, path: &[u8]) -> bool {
+    if !path_confined_syntax(path) {
+        return false;
+    }
+    if path[0] != b'/' {
+        return true;
+    }
+    prefix_has_root_inode(root_fd, path)
+}

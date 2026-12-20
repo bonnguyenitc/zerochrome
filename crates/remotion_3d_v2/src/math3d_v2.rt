@@ -1,0 +1,315 @@
+//! Q16.16 fixed-point 3D math for remotion_3d_v2.
+//!
+//! `Mat4` is column-major (`m[col * 4 + row]`) matching glTF / OpenGL.
+//! All vector components, matrix entries and angles are Q16.16 (`SCALE = 65536`);
+//! rotation angles from `remotion_animate::trig` are Q16.16 turns.
+
+use remotion_animate::fixed::{SCALE, clamp_i64};
+use remotion_animate::trig::{sin_q16, cos_q16};
+
+pub const MAT_EPS: i64 = 64;
+pub const PI_Q16: i64 = 205887;
+pub const INV_PI_Q16: i64 = 20861;
+
+#[derive(Copy, Clone)]
+pub struct Vec3 {
+    pub x: i64,
+    pub y: i64,
+    pub z: i64,
+}
+
+#[derive(Copy, Clone)]
+pub struct Vec4 {
+    pub x: i64,
+    pub y: i64,
+    pub z: i64,
+    pub w: i64,
+}
+
+#[derive(Copy, Clone)]
+pub struct Mat4 {
+    pub m: [i64; 16],
+}
+
+#[total]
+pub fn q16_mul(a: i64, b: i64) -> i64 {
+    (a * b) >> 16
+}
+
+#[total]
+pub fn q16_div(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        0
+    } else {
+        (a * SCALE) / b
+    }
+}
+
+#[total]
+pub fn vec3(x: i64, y: i64, z: i64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+#[total]
+pub fn vec3_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+#[total]
+pub fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+#[total]
+pub fn vec3_scale(a: Vec3, s: i64) -> Vec3 {
+    Vec3 { x: (a.x * s) >> 16, y: (a.y * s) >> 16, z: (a.z * s) >> 16 }
+}
+
+#[total]
+pub fn vec3_dot(a: Vec3, b: Vec3) -> i64 {
+    (a.x * b.x + a.y * b.y + a.z * b.z) >> 16
+}
+
+#[total]
+pub fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: ((a.y * b.z) - (a.z * b.y)) >> 16,
+        y: ((a.z * b.x) - (a.x * b.z)) >> 16,
+        z: ((a.x * b.y) - (a.y * b.x)) >> 16,
+    }
+}
+
+#[total]
+fn abs_u64(v: i64) -> u64 {
+    if v >= 0 {
+        v as u64
+    } else {
+        (-v) as u64
+    }
+}
+
+/// Pure integer floor(sqrt(n)) via bit-by-bit digit recurrence (exact for all u64).
+#[total]
+pub fn isqrt_u64(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let mut rem = n;
+    let mut res: u64 = 0;
+    let mut bit: u64 = 1u64 << 62;
+    while bit > rem {
+        bit = bit >> 2;
+    }
+    while bit != 0 {
+        if rem >= res + bit {
+            rem = rem - (res + bit);
+            res = (res >> 1) + bit;
+        } else {
+            res = res >> 1;
+        }
+        bit = bit >> 2;
+    }
+    res
+}
+
+/// Q16.16 vector length; guards u64 square-sum overflow for very large vectors.
+#[total]
+pub fn vec3_len(v: Vec3) -> i64 {
+    let ax = abs_u64(v.x);
+    let ay = abs_u64(v.y);
+    let az = abs_u64(v.z);
+    if ax <= 2400000000 && ay <= 2400000000 && az <= 2400000000 {
+        return isqrt_u64(ax * ax + ay * ay + az * az) as i64;
+    }
+    let sx = ax >> 16;
+    let sy = ay >> 16;
+    let sz = az >> 16;
+    (isqrt_u64(sx * sx + sy * sy + sz * sz) << 16) as i64
+}
+
+#[total]
+pub fn vec3_normalize(v: Vec3) -> Vec3 {
+    let len = vec3_len(v);
+    if len <= 0 {
+        return Vec3 { x: 0, y: 0, z: SCALE };
+    }
+    let nx = clamp_i64((v.x * SCALE) / len, -SCALE, SCALE);
+    let ny = clamp_i64((v.y * SCALE) / len, -SCALE, SCALE);
+    let nz = clamp_i64((v.z * SCALE) / len, -SCALE, SCALE);
+    Vec3 { x: nx, y: ny, z: nz }
+}
+
+#[total]
+pub fn mat4_identity() -> Mat4 {
+    Mat4 {
+        m: [
+            SCALE, 0, 0, 0,
+            0, SCALE, 0, 0,
+            0, 0, SCALE, 0,
+            0, 0, 0, SCALE,
+        ],
+    }
+}
+
+#[total]
+pub fn mat4_translate(x: i64, y: i64, z: i64) -> Mat4 {
+    Mat4 {
+        m: [
+            SCALE, 0, 0, 0,
+            0, SCALE, 0, 0,
+            0, 0, SCALE, 0,
+            x, y, z, SCALE,
+        ],
+    }
+}
+
+#[total]
+pub fn mat4_scale(sx: i64, sy: i64, sz: i64) -> Mat4 {
+    Mat4 {
+        m: [
+            sx, 0, 0, 0,
+            0, sy, 0, 0,
+            0, 0, sz, 0,
+            0, 0, 0, SCALE,
+        ],
+    }
+}
+
+#[total]
+pub fn mat4_rotate_x(angle_turns_q16: i64) -> Mat4 {
+    let s = sin_q16(angle_turns_q16);
+    let c = cos_q16(angle_turns_q16);
+    Mat4 {
+        m: [
+            SCALE, 0, 0, 0,
+            0, c, s, 0,
+            0, -s, c, 0,
+            0, 0, 0, SCALE,
+        ],
+    }
+}
+
+#[total]
+pub fn mat4_rotate_y(angle_turns_q16: i64) -> Mat4 {
+    let s = sin_q16(angle_turns_q16);
+    let c = cos_q16(angle_turns_q16);
+    Mat4 {
+        m: [
+            c, 0, -s, 0,
+            0, SCALE, 0, 0,
+            s, 0, c, 0,
+            0, 0, 0, SCALE,
+        ],
+    }
+}
+
+#[total]
+pub fn mat4_rotate_z(angle_turns_q16: i64) -> Mat4 {
+    let s = sin_q16(angle_turns_q16);
+    let c = cos_q16(angle_turns_q16);
+    Mat4 {
+        m: [
+            c, s, 0, 0,
+            -s, c, 0, 0,
+            0, 0, SCALE, 0,
+            0, 0, 0, SCALE,
+        ],
+    }
+}
+
+#[total]
+pub fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let mut out: [i64; 16] = [0i64; 16];
+    let mut c: usize = 0;
+    while c < 4 {
+        let mut r: usize = 0;
+        while r < 4 {
+            let mut s: i64 = 0;
+            let mut k: usize = 0;
+            while k < 4 {
+                s += (a.m[k * 4 + r] * b.m[c * 4 + k]) >> 16;
+                k += 1;
+            }
+            out[c * 4 + r] = s;
+            r += 1;
+        }
+        c += 1;
+    }
+    Mat4 { m: out }
+}
+
+/// Transform a point (implicit w = 1) into homogeneous clip space.
+#[total]
+pub fn mat4_transform_point4(m: Mat4, x: i64, y: i64, z: i64) -> Vec4 {
+    let ox = ((m.m[0] * x + m.m[4] * y + m.m[8] * z) >> 16) + m.m[12];
+    let oy = ((m.m[1] * x + m.m[5] * y + m.m[9] * z) >> 16) + m.m[13];
+    let oz = ((m.m[2] * x + m.m[6] * y + m.m[10] * z) >> 16) + m.m[14];
+    let ow = ((m.m[3] * x + m.m[7] * y + m.m[11] * z) >> 16) + m.m[15];
+    Vec4 { x: ox, y: oy, z: oz, w: ow }
+}
+
+/// Inverse-transpose of the upper-left 3x3 of `m` (cofactor / det), row-major.
+/// Falls back to identity when the determinant is near zero. Non-uniform scale safe.
+#[total]
+pub fn mat4_normal_matrix(m: Mat4) -> [i64; 9] {
+    let a00 = m.m[0]; let a01 = m.m[4]; let a02 = m.m[8];
+    let a10 = m.m[1]; let a11 = m.m[5]; let a12 = m.m[9];
+    let a20 = m.m[2]; let a21 = m.m[6]; let a22 = m.m[10];
+    let c00 = q16_mul(a11, a22) - q16_mul(a12, a21);
+    let c01 = q16_mul(a12, a20) - q16_mul(a10, a22);
+    let c02 = q16_mul(a10, a21) - q16_mul(a11, a20);
+    let c10 = q16_mul(a02, a21) - q16_mul(a01, a22);
+    let c11 = q16_mul(a00, a22) - q16_mul(a02, a20);
+    let c12 = q16_mul(a01, a20) - q16_mul(a00, a21);
+    let c20 = q16_mul(a01, a12) - q16_mul(a02, a11);
+    let c21 = q16_mul(a02, a10) - q16_mul(a00, a12);
+    let c22 = q16_mul(a00, a11) - q16_mul(a01, a10);
+    let det = q16_mul(a00, c00) + q16_mul(a01, c01) + q16_mul(a02, c02);
+    if det > -MAT_EPS && det < MAT_EPS {
+        return [SCALE, 0, 0, 0, SCALE, 0, 0, 0, SCALE];
+    }
+    [
+        (c00 * SCALE) / det, (c01 * SCALE) / det, (c02 * SCALE) / det,
+        (c10 * SCALE) / det, (c11 * SCALE) / det, (c12 * SCALE) / det,
+        (c20 * SCALE) / det, (c21 * SCALE) / det, (c22 * SCALE) / det,
+    ]
+}
+
+/// OpenGL-style perspective projection in column-major Q16.16.
+#[total]
+pub fn mat4_perspective(fovy_q16: i64, aspect_q16: i64, near_q16: i64, far_q16: i64) -> Mat4 {
+    let half = fovy_q16 / 2;
+    let sn = sin_q16(half);
+    let cs = cos_q16(half);
+    let f = if sn == 0 { 0 } else { (cs * SCALE) / sn };
+    let m0 = if aspect_q16 == 0 { 0 } else { (f * SCALE) / aspect_q16 };
+    let nf = near_q16 - far_q16;
+    let m10 = if nf == 0 { 0 } else { ((far_q16 + near_q16) * SCALE) / nf };
+    let m14 = if nf == 0 { 0 } else { (2 * far_q16 * near_q16) / nf };
+    Mat4 {
+        m: [
+            m0, 0, 0, 0,
+            0, f, 0, 0,
+            0, 0, m10, -SCALE,
+            0, 0, m14, 0,
+        ],
+    }
+}
+
+#[total]
+pub fn mat4_look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let fwd = vec3_normalize(vec3_sub(target, eye));
+    let side = vec3_normalize(vec3_cross(fwd, up));
+    let up2 = vec3_cross(side, fwd);
+    let tx = -vec3_dot(side, eye);
+    let ty = -vec3_dot(up2, eye);
+    let tz = vec3_dot(fwd, eye);
+    Mat4 {
+        m: [
+            side.x, up2.x, -fwd.x, 0,
+            side.y, up2.y, -fwd.y, 0,
+            side.z, up2.z, -fwd.z, 0,
+            tx, ty, tz, SCALE,
+        ],
+    }
+}

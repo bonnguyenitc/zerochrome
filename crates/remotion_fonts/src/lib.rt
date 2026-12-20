@@ -1,0 +1,41 @@
+#![targets("x86_64-linux")]
+
+//! Pure-Rattle font engine: SFNT/TrueType/TTC parser, `cmap` formats 4 & 12,
+//! `glyf` outlines (simple + composite), quadratic-Bezier flattening, analytic
+//! non-zero AA rasterizer, and shelf-packed glyph atlas cache helpers.
+
+pub mod sfnt;
+pub mod cmap;
+pub mod glyf;
+pub mod aa;
+pub mod atlas;
+pub mod woff1;
+
+pub use sfnt::{
+    SFNT_INVALID_OFFSET, SFNT_KIND_INVALID, SFNT_KIND_GLYF, SFNT_KIND_CFF,
+    TAG_HEAD, TAG_MAXP, TAG_HHEA, TAG_HMTX, TAG_LOCA, TAG_GLYF, TAG_CMAP, TAG_KERN,
+    TAG_CFF, TAG_NAME,
+    read_be_u8, read_be_u16, read_be_u32, read_be_i16, read_be_i8,
+    SfntInfo, TableRec, Head, Maxp, Hhea,
+    sfnt_offset_for_index, sfnt_kind_at, sfnt_info, find_table,
+    parse_head, parse_maxp, parse_hhea, advance_width, lsb,
+    loca_entry, glyph_range, kern_adjust,
+};
+pub use cmap::{CmapSub, select_cmap_subtable, unicode_to_gid};
+pub use glyf::{
+    FLATTEN_CURVE_SEGMENTS, GlyfCtx, DecodeState, FlattenResult, CompSpec,
+    decode_glyph, transform_points, flatten_contours,
+};
+pub use aa::{
+    AA_SUBSCANLINES, AA_ROW_FULL, aa_fill_alpha, alpha_to_rgba,
+};
+pub use atlas::{
+    AtlasState, AtlasPlacement, atlas_new, atlas_place, atlas_pack_rects,
+    atlas_cache_key, atlas_cache_find, atlas_cache_insert,
+};
+pub use woff1::{
+    WOFF1_MAGIC, Woff1Info, Woff1Table,
+    woff1_parse_header, woff1_find_table, woff1_extract_table,
+};
+
+pub fn seed_remotion_fonts() -> u32 { 1 }

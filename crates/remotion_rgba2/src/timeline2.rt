@@ -1,0 +1,154 @@
+//! Signed fractional (Q16) timeline nodes: Sequence, Loop, Freeze, Series,
+//! TransitionSeries overlap schedules, including Remotion negative-from trimming.
+
+/// Signed Sequence node: `from` may be negative to trim the beginning of content.
+#[derive(Copy, Clone)]
+pub struct SeqNode {
+    pub from_q16: i64,
+    pub dur_q16: i64,
+    pub premount_q16: i64,
+    pub postmount_q16: i64,
+}
+
+/// Evaluates a Sequence node at global Q16 frame. Returns `(active, local_q16)`.
+/// Active window is `[from - premount, from + dur + postmount)`. When `from < 0`
+/// the local frame at global 0 equals `-from > 0` (exact negative-from trim).
+#[total]
+pub fn seq_local_frame(node: SeqNode, global_q16: i64) -> (bool, i64) {
+    let start = node.from_q16 - node.premount_q16;
+    let end = node.from_q16 + node.dur_q16 + node.postmount_q16;
+    let local = global_q16 - node.from_q16;
+    let active = global_q16 >= start && global_q16 < end;
+    (active, local)
+}
+
+/// Loop evaluation with an `active` toggle. When `active` is false the frame
+/// passes through unchanged. Returns `(active_now, local_q16)`.
+#[total]
+pub fn loop_local(frame_q16: i64, period_q16: i64, times: u32, active: bool) -> (bool, i64) {
+    if !active {
+        return (true, frame_q16);
+    }
+    if period_q16 <= 0 || frame_q16 < 0 {
+        return (false, frame_q16);
+    }
+    let lap = frame_q16 / period_q16;
+    if times > 0 && lap >= times as i64 {
+        return (false, frame_q16);
+    }
+    (true, frame_q16 % period_q16)
+}
+
+/// Freeze node: holds `frame_q16` only while `active`; inactive passes through.
+#[derive(Copy, Clone)]
+pub struct Freeze {
+    pub frame_q16: i64,
+    pub active: bool,
+}
+
+#[total]
+pub fn freeze_eval(fz: Freeze, frame_q16: i64) -> i64 {
+    if fz.active {
+        fz.frame_q16
+    } else {
+        frame_q16
+    }
+}
+
+/// Series starts over signed Q16 durations/offsets; writes `out[i]`, returns count.
+#[total]
+pub fn series_starts(durations: &[i64], offsets: &[i64], out: &mut [i64]) -> usize {
+    let count = if durations.len() < out.len() { durations.len() } else { out.len() };
+    let mut cursor: i64 = 0;
+    let mut i: usize = 0;
+    while i < count {
+        let off = if i < offsets.len() { offsets[i] } else { 0 };
+        let start = cursor + off;
+        out[i] = start;
+        cursor = start + durations[i];
+        i += 1;
+    }
+    count
+}
+
+/// Total duration of a Series: maximum end over all items.
+#[total]
+pub fn series_total(durations: &[i64], offsets: &[i64]) -> i64 {
+    let mut cursor: i64 = 0;
+    let mut max_end: i64 = 0;
+    let mut i: usize = 0;
+    while i < durations.len() {
+        let off = if i < offsets.len() { offsets[i] } else { 0 };
+        let start = cursor + off;
+        let end = start + durations[i];
+        cursor = end;
+        if end > max_end {
+            max_end = end;
+        }
+        i += 1;
+    }
+    max_end
+}
+
+/// Evaluates the local frame of Series item `index` at `global_q16`.
+#[total]
+pub fn series_local(
+    durations: &[i64], offsets: &[i64], index: usize, global_q16: i64,
+) -> (bool, i64) {
+    if index >= durations.len() {
+        return (false, 0);
+    }
+    let mut cursor: i64 = 0;
+    let mut i: usize = 0;
+    while i < index {
+        let off = if i < offsets.len() { offsets[i] } else { 0 };
+        cursor = cursor + off + durations[i];
+        i += 1;
+    }
+    let off = if index < offsets.len() { offsets[index] } else { 0 };
+    let start = cursor + off;
+    let local = global_q16 - start;
+    let dur = durations[index];
+    (local >= 0 && local < dur, local)
+}
+
+/// TransitionSeries start offsets: each scene starts after previous duration
+/// minus the overlap of the transition between them.
+#[total]
+pub fn transition_offsets(durations: &[i64], overlaps: &[i64], out: &mut [i64]) -> usize {
+    let count = if durations.len() < out.len() { durations.len() } else { out.len() };
+    if count == 0 {
+        return 0;
+    }
+    out[0] = 0;
+    let mut i: usize = 1;
+    while i < count {
+        let ov = if i - 1 < overlaps.len() { overlaps[i - 1] } else { 0 };
+        out[i] = out[i - 1] + durations[i - 1] - ov;
+        i += 1;
+    }
+    count
+}
+
+/// Total TransitionSeries presentation duration = sum(durations) - sum(overlaps).
+#[total]
+pub fn transition_total_duration(durations: &[i64], overlaps: &[i64]) -> i64 {
+    let mut total: i64 = 0;
+    let mut i: usize = 0;
+    while i < durations.len() {
+        total += durations[i];
+        i += 1;
+    }
+    let n = if durations.len() > 0 { durations.len() - 1 } else { 0 };
+    let m = if n < overlaps.len() { n } else { overlaps.len() };
+    let mut j: usize = 0;
+    while j < m {
+        total -= overlaps[j];
+        j += 1;
+    }
+    if total < 0 {
+        0
+    } else {
+        total
+    }
+}

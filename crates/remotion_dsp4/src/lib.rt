@@ -1,0 +1,31 @@
+#![targets("x86_64-linux")]
+
+//! Pure Rattle audio DSP kernels for Remotion: drift-free sample accounting,
+//! Q8.24 mixing/limiting/resampling/WSOLA, Q16.16 radix-2 FFT + visualizeAudio,
+//! and word-timed SRT/VTT captions with TikTok-style pages.
+
+pub mod rates4;
+pub mod fft4;
+pub mod mixer4;
+pub mod captions4;
+
+pub use rates4::{
+    sample_boundary, sample_boundary_signed, frame_sample_count,
+    ms_to_sample, sample_to_ms, sample_to_frame_q16, frame_to_ms_q16, add_u64_sat,
+};
+pub use fft4::{
+    isqrt_u64, hann_q16, hann_periodic_q16, load_hann_q16, fft_radix2_q16,
+    fft_magnitudes_q16, visualize_audio, waveform_peaks, waveform_avg_abs_q16,
+    smoothen_3pass_q16,
+};
+pub use mixer4::{
+    Q824_ONE, Q824_FULL_SCALE, pan_gains_q16, volume_at_frame_q16,
+    mix_pcm_track, apply_limiter_q824, q824_to_i16_sat,
+    resample_linear_i16, resample_linear_stereo_i16, resample_sinc8_i16, wsola_stretch,
+};
+pub use captions4::{
+    CaptionTok, CapParseResult, TikTokPage, TikTokPageResult,
+    parse_srt, parse_srt_words, parse_vtt, tokens_from_word_table,
+    serialize_srt, create_tiktok_pages, active_page,
+    active_token_in_page, active_token,
+};

@@ -1,0 +1,30 @@
+//! Deterministic pure PRNG matching Remotion's deterministic `random(seed)` semantics.
+
+#[total]
+pub fn random_u32(seed: u32) -> u32 {
+    let mut z = seed.wrapping_add(0x9E37_79B9);
+    z = (z ^ (z >> 16)).wrapping_mul(0x85EB_CA6B);
+    z = (z ^ (z >> 13)).wrapping_mul(0xC2B2_AE35);
+    z ^ (z >> 16)
+}
+
+#[total]
+pub fn random_q16(seed: u32) -> u32
+    ensures { result < 65536 }
+{
+    random_u32(seed) & 0xFFFF
+}
+
+#[total]
+pub fn random_range(seed: u32, lo: i32, hi: i32) -> i32
+    ensures in_range { lo ≤ℤ hi → (lo ≤ℤ result) × (result ≤ℤ hi) }
+    ensures empty_range { hi <ℤ lo → result ≡ lo }
+{
+    if lo > hi {
+        return lo;
+    }
+    let span: u64 = ((hi as i64) - (lo as i64)) as u64 + 1;
+    let offset: u64 = (random_u32(seed) as u64) % span;
+    let res: i64 = (lo as i64) + (offset as i64);
+    res as i32
+}

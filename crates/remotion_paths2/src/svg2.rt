@@ -1,0 +1,870 @@
+//! SVG 1.1 path-data parser and canonical serializer.
+//!
+//! Supports `M/m L/l H/h V/v C/c S/s Q/q T/t A/a Z/z`, implicit repeated
+//! coordinate pairs, signed decimals (`.5`, `10.`, exponents), and SVG
+//! elliptical-arc endpoint-to-center conversion (F.6.5) to cubic Beziers
+//! subdivided at <= 2 degrees per curve. Every write into `out` is bounded.
+
+use crate::math2::{
+    qmul, qdiv, qsqrt, abs_i64, qatan2_turn, sincos_turn, turn_to_rad_q16, TURN_Q16, SCALE_Q16,
+};
+use crate::types2::{
+    PCmd, ParseResult, pc_move, pc_line, pc_quad, pc_cubic, pc_close, pc_push,
+};
+
+#[derive(Copy, Clone)]
+struct PState {
+    i: usize,
+    n: usize,
+    cx: i64,
+    cy: i64,
+    sx: i64,
+    sy: i64,
+    prev_cubic: bool,
+    pc2x: i64,
+    pc2y: i64,
+    prev_quad: bool,
+    pqx: i64,
+    pqy: i64,
+    ok: bool,
+}
+
+#[derive(Copy, Clone)]
+struct ArcGeo {
+    cx: i64,
+    cy: i64,
+    rx: i64,
+    ry: i64,
+    phi_turn: i64,
+    theta1: i64,
+    dtheta: i64,
+    ok: bool,
+}
+
+#[total]
+fn bad(n: usize) -> ParseResult {
+    ParseResult { count: n, ok: false }
+}
+
+#[total]
+fn pstate_new() -> PState {
+    PState {
+        i: 0, n: 0, cx: 0, cy: 0, sx: 0, sy: 0,
+        prev_cubic: false, pc2x: 0, pc2y: 0,
+        prev_quad: false, pqx: 0, pqy: 0, ok: true,
+    }
+}
+
+#[total]
+fn is_wsp(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 12
+}
+
+#[total]
+fn is_digit(c: u8) -> bool {
+    c >= b'0' && c <= b'9'
+}
+
+#[total]
+fn is_cmd(c: u8) -> bool {
+    c == b'M' || c == b'm' || c == b'L' || c == b'l' || c == b'H' || c == b'h'
+        || c == b'V' || c == b'v' || c == b'C' || c == b'c' || c == b'S' || c == b's'
+        || c == b'Q' || c == b'q' || c == b'T' || c == b't' || c == b'A' || c == b'a'
+        || c == b'Z' || c == b'z'
+}
+
+#[total]
+fn is_num_start(c: u8) -> bool {
+    is_digit(c) || c == b'+' || c == b'-' || c == b'.'
+}
+
+#[total]
+fn skip_sep(d: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < d.len() && (is_wsp(d[i]) || d[i] == b',') {
+        i += 1;
+    }
+    i
+}
+
+#[total]
+fn pow10_i64(k: usize) -> i64 {
+    let mut p: i64 = 1;
+    let mut j: usize = 0;
+    while j < k {
+        p *= 10;
+        j += 1;
+    }
+    p
+}
+
+#[total]
+fn parse_sign(d: &[u8], start: usize) -> (bool, usize) {
+    if start < d.len() && d[start] == b'+' {
+        (false, start + 1)
+    } else if start < d.len() && d[start] == b'-' {
+        (true, start + 1)
+    } else {
+        (false, start)
+    }
+}
+
+/// Parses integer and fractional digits into Q16.16 (before the exponent).
+#[total]
+fn parse_mantissa(d: &[u8], start: usize) -> (i64, usize, bool) {
+    let len = d.len();
+    let mut i = start;
+    let mut int_part: i64 = 0;
+    let mut int_digits: usize = 0;
+    while i < len && is_digit(d[i]) {
+        if int_part < 100000000000 {
+            int_part = int_part * 10 + ((d[i] - b'0') as i64);
+        }
+        int_digits += 1;
+        i += 1;
+    }
+    let mut frac_val: i64 = 0;
+    let mut frac_digits: usize = 0;
+    if i < len && d[i] == b'.' {
+        i += 1;
+        while i < len && is_digit(d[i]) {
+            if frac_digits < 9 {
+                frac_val = frac_val * 10 + ((d[i] - b'0') as i64);
+                frac_digits += 1;
+            }
+            i += 1;
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return (0, i, false);
+    }
+    let mut val = int_part * SCALE_Q16;
+    if frac_digits > 0 {
+        let pw = pow10_i64(frac_digits);
+        val += (frac_val * SCALE_Q16 + pw / 2) / pw;
+    }
+    (val, i, true)
+}
+
+/// Parses an optional exponent suffix; returns `(exp, next_i, ok)`.
+#[total]
+fn parse_exponent(d: &[u8], start: usize) -> (i64, usize, bool) {
+    let len = d.len();
+    if start >= len || (d[start] != b'e' && d[start] != b'E') {
+        return (0, start, true);
+    }
+    let mut i = start + 1;
+    let mut eneg = false;
+    if i < len && d[i] == b'+' {
+        i += 1;
+    } else if i < len && d[i] == b'-' {
+        eneg = true;
+        i += 1;
+    }
+    let mut exp: i64 = 0;
+    let mut ed: usize = 0;
+    while i < len && is_digit(d[i]) {
+        if exp < 100000 {
+            exp = exp * 10 + ((d[i] - b'0') as i64);
+        }
+        ed += 1;
+        i += 1;
+    }
+    if ed == 0 {
+        return (0, i, false);
+    }
+    if eneg {
+        exp = -exp;
+    }
+    (exp, i, true)
+}
+
+#[total]
+fn apply_exp(val_in: i64, exp: i64) -> i64 {
+    let mut val = val_in;
+    if exp > 0 {
+        let e = if exp > 12 { 12 } else { exp };
+        let mut k: i64 = 0;
+        while k < e {
+            val *= 10;
+            k += 1;
+        }
+    } else if exp < 0 {
+        let e = if -exp > 12 { 12 } else { -exp };
+        let pw = pow10_i64(e as usize);
+        if val >= 0 {
+            val = (val + pw / 2) / pw;
+        } else {
+            val = -((-val + pw / 2) / pw);
+        }
+    }
+    val
+}
+
+/// Parses one SVG number at `start`, returning `(q16_value, next_index, ok)`.
+#[total]
+fn parse_number(d: &[u8], start: usize) -> (i64, usize, bool) {
+    if start >= d.len() {
+        return (0, start, false);
+    }
+    let (neg, p1) = parse_sign(d, start);
+    let (raw, p2, mok) = parse_mantissa(d, p1);
+    if !mok {
+        return (0, p2, false);
+    }
+    let (exp, p3, eok) = parse_exponent(d, p2);
+    if !eok {
+        return (0, p3, false);
+    }
+    let v = apply_exp(raw, exp);
+    if neg {
+        (-v, p3, true)
+    } else {
+        (v, p3, true)
+    }
+}
+
+#[total]
+fn next_num(d: &[u8], st: &mut PState) -> i64 {
+    let i = skip_sep(d, st.i);
+    let (v, ni, ok) = parse_number(d, i);
+    if !ok {
+        st.ok = false;
+        return 0;
+    }
+    st.i = ni;
+    v
+}
+
+#[total]
+fn next_flag(d: &[u8], st: &mut PState) -> i64 {
+    let i = skip_sep(d, st.i);
+    if i < d.len() && (d[i] == b'0' || d[i] == b'1') {
+        st.i = i + 1;
+        if d[i] == b'1' { 1 } else { 0 }
+    } else {
+        st.ok = false;
+        0
+    }
+}
+
+#[total]
+fn reset_ctrl(st: &mut PState) {
+    st.prev_cubic = false;
+    st.prev_quad = false;
+}
+
+#[total]
+fn emit_pc(out: &mut [PCmd], st: &mut PState, cmd: PCmd) -> bool {
+    let (nn, pok) = pc_push(out, st.n, cmd);
+    if !pok {
+        st.ok = false;
+        return false;
+    }
+    st.n = nn;
+    true
+}
+
+#[total]
+fn exec_move(d: &[u8], out: &mut [PCmd], st: &mut PState, cmd: u8) -> bool {
+    let x = next_num(d, st);
+    let y = next_num(d, st);
+    if !st.ok {
+        return false;
+    }
+    let tx = if cmd == b'm' { st.cx + x } else { x };
+    let ty = if cmd == b'm' { st.cy + y } else { y };
+    st.sx = tx;
+    st.sy = ty;
+    st.cx = tx;
+    st.cy = ty;
+    reset_ctrl(st);
+    emit_pc(out, st, pc_move(tx, ty))
+}
+
+#[total]
+fn exec_line(d: &[u8], out: &mut [PCmd], st: &mut PState, cmd: u8) -> bool {
+    let x = next_num(d, st);
+    let y = next_num(d, st);
+    if !st.ok {
+        return false;
+    }
+    let tx = if cmd == b'l' { st.cx + x } else { x };
+    let ty = if cmd == b'l' { st.cy + y } else { y };
+    let ok = emit_pc(out, st, pc_line(tx, ty));
+    st.cx = tx;
+    st.cy = ty;
+    reset_ctrl(st);
+    ok
+}
+
+#[total]
+fn exec_hv(d: &[u8], out: &mut [PCmd], st: &mut PState, cmd: u8) -> bool {
+    let v = next_num(d, st);
+    if !st.ok {
+        return false;
+    }
+    let mut ok = false;
+    if cmd == b'H' || cmd == b'h' {
+        let nx = if cmd == b'h' { st.cx + v } else { v };
+        ok = emit_pc(out, st, pc_line(nx, st.cy));
+        st.cx = nx;
+    } else {
+        let ny = if cmd == b'v' { st.cy + v } else { v };
+        ok = emit_pc(out, st, pc_line(st.cx, ny));
+        st.cy = ny;
+    }
+    reset_ctrl(st);
+    ok
+}
+
+#[total]
+fn exec_c_direct(d: &[u8], out: &mut [PCmd], st: &mut PState, rel: bool) -> bool {
+    let a1 = next_num(d, st);
+    let b1 = next_num(d, st);
+    let a2 = next_num(d, st);
+    let b2 = next_num(d, st);
+    let x = next_num(d, st);
+    let y = next_num(d, st);
+    if !st.ok {
+        return false;
+    }
+    let c1x = if rel { st.cx + a1 } else { a1 };
+    let c1y = if rel { st.cy + b1 } else { b1 };
+    let c2x = if rel { st.cx + a2 } else { a2 };
+    let c2y = if rel { st.cy + b2 } else { b2 };
+    let tx = if rel { st.cx + x } else { x };
+    let ty = if rel { st.cy + y } else { y };
+    let ok = emit_pc(out, st, pc_cubic(c1x, c1y, c2x, c2y, tx, ty));
+    st.cx = tx;
+    st.cy = ty;
+    st.prev_cubic = true;
+    st.pc2x = c2x;
+    st.pc2y = c2y;
+    st.prev_quad = false;
+    ok
+}
+
+#[total]
+fn exec_c_smooth(d: &[u8], out: &mut [PCmd], st: &mut PState, rel: bool) -> bool {
+    let a2 = next_num(d, st);
+    let b2 = next_num(d, st);
+    let x = next_num(d, st);
+    let y = next_num(d, st);
+    if !st.ok {
+        return false;
+    }
+    let c1x = if st.prev_cubic { 2 * st.cx - st.pc2x } else { st.cx };
+    let c1y = if st.prev_cubic { 2 * st.cy - st.pc2y } else { st.cy };
+    let c2x = if rel { st.cx + a2 } else { a2 };
+    let c2y = if rel { st.cy + b2 } else { b2 };
+    let tx = if rel { st.cx + x } else { x };
+    let ty = if rel { st.cy + y } else { y };
+    let ok = emit_pc(out, st, pc_cubic(c1x, c1y, c2x, c2y, tx, ty));
+    st.cx = tx;
+    st.cy = ty;
+    st.prev_cubic = true;
+    st.pc2x = c2x;
+    st.pc2y = c2y;
+    st.prev_quad = false;
+    ok
+}
+
+#[total]
+fn exec_curve(d: &[u8], out: &mut [PCmd], st: &mut PState, cmd: u8) -> bool {
+    if cmd == b'C' || cmd == b'c' {
+        exec_c_direct(d, out, st, cmd == b'c')
+    } else {
+        exec_c_smooth(d, out, st, cmd == b's')
+    }
+}
+
+#[total]
+fn exec_q_direct(d: &[u8], out: &mut [PCmd], st: &mut PState, rel: bool) -> bool {
+    let a = next_num(d, st);
+    let b = next_num(d, st);
+    let x = next_num(d, st);
+    let y = next_num(d, st);
+    if !st.ok {
+        return false;
+    }
+    let qx = if rel { st.cx + a } else { a };
+    let qy = if rel { st.cy + b } else { b };
+    let tx = if rel { st.cx + x } else { x };
+    let ty = if rel { st.cy + y } else { y };
+    let ok = emit_pc(out, st, pc_quad(qx, qy, tx, ty));
+    st.cx = tx;
+    st.cy = ty;
+    st.prev_quad = true;
+    st.pqx = qx;
+    st.pqy = qy;
+    st.prev_cubic = false;
+    ok
+}
+
+#[total]
+fn exec_q_smooth(d: &[u8], out: &mut [PCmd], st: &mut PState, rel: bool) -> bool {
+    let x = next_num(d, st);
+    let y = next_num(d, st);
+    if !st.ok {
+        return false;
+    }
+    let qx = if st.prev_quad { 2 * st.cx - st.pqx } else { st.cx };
+    let qy = if st.prev_quad { 2 * st.cy - st.pqy } else { st.cy };
+    let tx = if rel { st.cx + x } else { x };
+    let ty = if rel { st.cy + y } else { y };
+    let ok = emit_pc(out, st, pc_quad(qx, qy, tx, ty));
+    st.cx = tx;
+    st.cy = ty;
+    st.prev_quad = true;
+    st.pqx = qx;
+    st.pqy = qy;
+    st.prev_cubic = false;
+    ok
+}
+
+#[total]
+fn exec_quad(d: &[u8], out: &mut [PCmd], st: &mut PState, cmd: u8) -> bool {
+    if cmd == b'Q' || cmd == b'q' {
+        exec_q_direct(d, out, st, cmd == b'q')
+    } else {
+        exec_q_smooth(d, out, st, cmd == b't')
+    }
+}
+
+/// Rotates the midpoint delta by -phi and scales radii up when lambda > 1.
+#[total]
+fn arc_radii_frame(
+    x1: i64, y1: i64, x2: i64, y2: i64, sphi: i64, cphi: i64,
+    rx_in: i64, ry_in: i64,
+) -> (i64, i64, i64, i64) {
+    let mut rx = abs_i64(rx_in);
+    let mut ry = abs_i64(ry_in);
+    let dx = (x1 - x2) / 2;
+    let dy = (y1 - y2) / 2;
+    let x1p = qmul(cphi, dx) + qmul(sphi, dy);
+    let y1p = -qmul(sphi, dx) + qmul(cphi, dy);
+    let rx2 = qmul(rx, rx);
+    let ry2 = qmul(ry, ry);
+    if rx2 == 0 || ry2 == 0 {
+        return (x1p, y1p, 0, 0);
+    }
+    let lam = qdiv(qmul(x1p, x1p), rx2) + qdiv(qmul(y1p, y1p), ry2);
+    if lam > SCALE_Q16 {
+        let sc = qsqrt(lam);
+        rx = qmul(rx, sc);
+        ry = qmul(ry, sc);
+    }
+    (x1p, y1p, rx, ry)
+}
+
+/// Computes center and center' in the rotated frame. Returns `(cx, cy, cxp, cyp)`.
+#[total]
+fn arc_center(
+    x1: i64, y1: i64, x2: i64, y2: i64, sphi: i64, cphi: i64,
+    x1p: i64, y1p: i64, rx: i64, ry: i64, large: bool, sweep: bool,
+) -> (i64, i64, i64, i64) {
+    let rx2 = qmul(rx, rx);
+    let ry2 = qmul(ry, ry);
+    let num0 = qmul(rx2, ry2) - qmul(rx2, qmul(y1p, y1p)) - qmul(ry2, qmul(x1p, x1p));
+    let num = if num0 < 0 { 0 } else { num0 };
+    let den = qmul(rx2, qmul(y1p, y1p)) + qmul(ry2, qmul(x1p, x1p));
+    let ratio0 = qdiv(num, den);
+    let ratio = if ratio0 < 0 { 0 } else { ratio0 };
+    let mag = qsqrt(ratio);
+    let same = if large { sweep } else { !sweep };
+    let coef = if same { -mag } else { mag };
+    let cxp = qmul(coef, qdiv(qmul(rx, y1p), ry));
+    let cyp = qmul(coef, qdiv(-qmul(ry, x1p), rx));
+    let cx = qmul(cphi, cxp) - qmul(sphi, cyp) + (x1 + x2) / 2;
+    let cy = qmul(sphi, cxp) + qmul(cphi, cyp) + (y1 + y2) / 2;
+    (cx, cy, cxp, cyp)
+}
+
+/// Endpoint-to-center arc parameterization (SVG F.6.5) in Q16.16.
+#[total]
+fn arc_geometry(
+    x1: i64, y1: i64, rx_in: i64, ry_in: i64, phi_deg: i64,
+    large: bool, sweep: bool, x2: i64, y2: i64,
+) -> ArcGeo {
+    let phi_turn = phi_deg / 360;
+    let (sphi, cphi) = sincos_turn(phi_turn);
+    let (x1p, y1p, rx, ry) = arc_radii_frame(x1, y1, x2, y2, sphi, cphi, rx_in, ry_in);
+    if rx == 0 || ry == 0 {
+        return ArcGeo { cx: 0, cy: 0, rx: 0, ry: 0, phi_turn: 0, theta1: 0, dtheta: 0, ok: false };
+    }
+    let (cx, cy, cxp, cyp) = arc_center(
+        x1, y1, x2, y2, sphi, cphi, x1p, y1p, rx, ry, large, sweep,
+    );
+    let ux = qdiv(x1p - cxp, rx);
+    let uy = qdiv(y1p - cyp, ry);
+    let vx = qdiv(-x1p - cxp, rx);
+    let vy = qdiv(-y1p - cyp, ry);
+    let theta1 = qatan2_turn(uy, ux);
+    let cross = qmul(ux, vy) - qmul(uy, vx);
+    let dot = qmul(ux, vx) + qmul(uy, vy);
+    let mut dtheta = qatan2_turn(cross, dot);
+    if !sweep && dtheta > 0 {
+        dtheta -= TURN_Q16;
+    } else if sweep && dtheta < 0 {
+        dtheta += TURN_Q16;
+    }
+    let qd = dtheta / TURN_Q16;
+    dtheta -= qd * TURN_Q16;
+    ArcGeo { cx, cy, rx, ry, phi_turn, theta1, dtheta, ok: true }
+}
+
+#[total]
+fn arc_point(g: ArcGeo, angle_turn: i64) -> (i64, i64) {
+    let (sa, ca) = sincos_turn(angle_turn);
+    let (sp, cp) = sincos_turn(g.phi_turn);
+    let ex = qmul(g.rx, ca);
+    let ey = qmul(g.ry, sa);
+    let x = g.cx + qmul(cp, ex) - qmul(sp, ey);
+    let y = g.cy + qmul(sp, ex) + qmul(cp, ey);
+    (x, y)
+}
+
+/// Derivative of the ellipse point with respect to angle in radians, Q16.
+#[total]
+fn arc_derivative(g: ArcGeo, angle_turn: i64) -> (i64, i64) {
+    let (sa, ca) = sincos_turn(angle_turn);
+    let (sp, cp) = sincos_turn(g.phi_turn);
+    let ex = -qmul(g.rx, sa);
+    let ey = qmul(g.ry, ca);
+    let dx = qmul(cp, ex) - qmul(sp, ey);
+    let dy = qmul(sp, ex) + qmul(cp, ey);
+    (dx, dy)
+}
+
+#[total]
+fn arc_steps(abs_dtheta: i64) -> i64 {
+    let n = (abs_dtheta + 363) / 364;
+    if n < 1 {
+        1
+    } else if n > 256 {
+        256
+    } else {
+        n
+    }
+}
+
+#[total]
+fn arc_emit_cubics(
+    out: &mut [PCmd], st: &mut PState, g: ArcGeo,
+    x1: i64, y1: i64, x2: i64, y2: i64,
+) -> bool {
+    let steps = arc_steps(abs_i64(g.dtheta));
+    let mut prevx = x1;
+    let mut prevy = y1;
+    let mut k: i64 = 0;
+    while k < steps {
+        let k1 = k + 1;
+        let a0 = g.theta1 + (g.dtheta * k) / steps;
+        let a1 = if k1 >= steps { g.theta1 + g.dtheta } else { g.theta1 + (g.dtheta * k1) / steps };
+        let (ex, ey) = if k1 >= steps { (x2, y2) } else { arc_point(g, a1) };
+        let (dx0, dy0) = arc_derivative(g, a0);
+        let (dx1, dy1) = arc_derivative(g, a1);
+        let da = turn_to_rad_q16(a1 - a0) / 3;
+        let c1x = prevx + qmul(da, dx0);
+        let c1y = prevy + qmul(da, dy0);
+        let c2x = ex - qmul(da, dx1);
+        let c2y = ey - qmul(da, dy1);
+        if !emit_pc(out, st, pc_cubic(c1x, c1y, c2x, c2y, ex, ey)) {
+            return false;
+        }
+        prevx = ex;
+        prevy = ey;
+        k = k1;
+    }
+    true
+}
+
+#[total]
+fn exec_arc(d: &[u8], out: &mut [PCmd], st: &mut PState, rel: bool) -> bool {
+    let rx = next_num(d, st);
+    let ry = next_num(d, st);
+    let rot = next_num(d, st);
+    let large = next_flag(d, st);
+    let sweep = next_flag(d, st);
+    let x = next_num(d, st);
+    let y = next_num(d, st);
+    if !st.ok {
+        return false;
+    }
+    let tx = if rel { st.cx + x } else { x };
+    let ty = if rel { st.cy + y } else { y };
+    let mut ok = false;
+    if tx == st.cx && ty == st.cy {
+        ok = true;
+    } else if rx == 0 || ry == 0 {
+        ok = emit_pc(out, st, pc_line(tx, ty));
+    } else {
+        let g = arc_geometry(st.cx, st.cy, rx, ry, rot, large != 0, sweep != 0, tx, ty);
+        if !g.ok {
+            ok = emit_pc(out, st, pc_line(tx, ty));
+        } else {
+            ok = arc_emit_cubics(out, st, g, st.cx, st.cy, tx, ty);
+        }
+    }
+    st.cx = tx;
+    st.cy = ty;
+    reset_ctrl(st);
+    ok
+}
+
+#[total]
+fn exec_group(d: &[u8], out: &mut [PCmd], st: &mut PState, cmd: u8) -> bool {
+    if cmd == b'M' || cmd == b'm' {
+        return exec_move(d, out, st, cmd);
+    }
+    if cmd == b'L' || cmd == b'l' {
+        return exec_line(d, out, st, cmd);
+    }
+    if cmd == b'H' || cmd == b'h' || cmd == b'V' || cmd == b'v' {
+        return exec_hv(d, out, st, cmd);
+    }
+    if cmd == b'C' || cmd == b'c' || cmd == b'S' || cmd == b's' {
+        return exec_curve(d, out, st, cmd);
+    }
+    if cmd == b'Q' || cmd == b'q' || cmd == b'T' || cmd == b't' {
+        return exec_quad(d, out, st, cmd);
+    }
+    if cmd == b'A' || cmd == b'a' {
+        return exec_arc(d, out, st, cmd == b'a');
+    }
+    st.ok = false;
+    false
+}
+
+#[total]
+fn exec_close(out: &mut [PCmd], st: &mut PState) -> bool {
+    let ok = emit_pc(out, st, pc_close());
+    st.cx = st.sx;
+    st.cy = st.sy;
+    reset_ctrl(st);
+    ok
+}
+
+#[total]
+fn parse_nonclose(d: &[u8], out: &mut [PCmd], st: &mut PState, cmd: u8) -> bool {
+    let mut eff = cmd;
+    let mut groups: usize = 0;
+    while st.ok {
+        st.i = skip_sep(d, st.i);
+        if st.i >= d.len() {
+            break;
+        }
+        let c = d[st.i];
+        if is_cmd(c) {
+            break;
+        }
+        if !is_num_start(c) {
+            st.ok = false;
+            return false;
+        }
+        if !exec_group(d, out, st, eff) {
+            st.ok = false;
+            return false;
+        }
+        groups += 1;
+        if eff == b'M' {
+            eff = b'L';
+        } else if eff == b'm' {
+            eff = b'l';
+        }
+    }
+    groups > 0
+}
+
+/// Parses SVG path data into at most `out.len()` commands.
+#[total]
+pub fn parse_svg_d(d: &[u8], out: &mut [PCmd]) -> ParseResult {
+    let mut st = pstate_new();
+    st.i = skip_sep(d, 0);
+    if st.i >= d.len() || (d[st.i] != b'M' && d[st.i] != b'm') {
+        return bad(0);
+    }
+    while st.i < d.len() && st.ok {
+        let cmd = d[st.i];
+        if !is_cmd(cmd) {
+            return bad(st.n);
+        }
+        st.i += 1;
+        if cmd == b'Z' || cmd == b'z' {
+            if !exec_close(out, &mut st) {
+                return bad(st.n);
+            }
+            st.i = skip_sep(d, st.i);
+            continue;
+        }
+        if !parse_nonclose(d, out, &mut st, cmd) {
+            return bad(st.n);
+        }
+        st.i = skip_sep(d, st.i);
+    }
+    ParseResult { count: st.n, ok: st.ok }
+}
+
+// ============================================================================
+// Serializer
+// ============================================================================
+
+#[total]
+fn wbyte(out: &mut [u8], pos: usize, b: u8) -> (usize, bool) {
+    if pos >= out.len() {
+        (pos, false)
+    } else {
+        out[pos] = b;
+        (pos + 1, true)
+    }
+}
+
+#[total]
+fn wu64_dec(out: &mut [u8], start: usize, mut v: u64) -> (usize, bool) {
+    let mut digits: [u8; 20] = [0; 20];
+    let mut count: usize = 0;
+    if v == 0 {
+        digits[0] = b'0';
+        count = 1;
+    } else {
+        while v > 0 && count < 20 {
+            digits[count] = b'0' + ((v % 10) as u8);
+            v /= 10;
+            count += 1;
+        }
+    }
+    let mut pos = start;
+    let mut i = count;
+    while i > 0 {
+        i -= 1;
+        let (np, ok) = wbyte(out, pos, digits[i]);
+        if !ok {
+            return (pos, false);
+        }
+        pos = np;
+    }
+    (pos, true)
+}
+
+#[total]
+fn wfrac6(out: &mut [u8], start: usize, scaled: i64) -> (usize, bool) {
+    let mut pos = start;
+    let mut div: i64 = 100000;
+    while div > 0 {
+        let d = ((scaled / div) % 10) as u8;
+        let (np, ok) = wbyte(out, pos, b'0' + d);
+        if !ok {
+            return (pos, false);
+        }
+        pos = np;
+        div /= 10;
+    }
+    (pos, true)
+}
+
+/// Writes a Q16.16 value as decimal with 6 fractional digits.
+#[total]
+fn wq16(out: &mut [u8], start: usize, v: i64) -> (usize, bool) {
+    let mut pos = start;
+    let neg = v < 0;
+    let a = if neg { -v } else { v };
+    if neg {
+        let (np, ok) = wbyte(out, pos, b'-');
+        if !ok {
+            return (pos, false);
+        }
+        pos = np;
+    }
+    let ip = a / SCALE_Q16;
+    let fp = a % SCALE_Q16;
+    let (mut pos, ok) = wu64_dec(out, pos, ip as u64);
+    if !ok {
+        return (pos, false);
+    }
+    if fp == 0 {
+        return (pos, true);
+    }
+    let (np, ok1) = wbyte(out, pos, b'.');
+    if !ok1 {
+        return (pos, false);
+    }
+    pos = np;
+    let scaled = (fp * 1000000 + SCALE_Q16 / 2) / SCALE_Q16;
+    wfrac6(out, pos, scaled)
+}
+
+#[total]
+fn wspace_q16(out: &mut [u8], start: usize, v: i64) -> (usize, bool) {
+    let (pos, ok) = wbyte(out, start, b' ');
+    if !ok {
+        return (pos, false);
+    }
+    wq16(out, pos, v)
+}
+
+#[total]
+fn serialize_cmd(c: PCmd, out: &mut [u8], start: usize) -> (usize, bool) {
+    if c.kind == 0 || c.kind == 1 || c.kind == 2 {
+        let letter = if c.kind == 0 { b'M' } else if c.kind == 1 { b'L' } else { b'Q' };
+        let (mut pos, ok0) = wbyte(out, start, letter);
+        if !ok0 {
+            return (pos, false);
+        }
+        let cnt: usize = if c.kind == 2 { 4 } else { 2 };
+        let mut k: usize = 0;
+        while k < cnt {
+            let (np, ok) = wspace_q16(out, pos, c.p[k]);
+            if !ok {
+                return (pos, false);
+            }
+            pos = np;
+            k += 1;
+        }
+        return (pos, true);
+    }
+    if c.kind == 3 {
+        let (mut pos, ok0) = wbyte(out, start, b'C');
+        if !ok0 {
+            return (pos, false);
+        }
+        let mut k: usize = 0;
+        while k < 6 {
+            let (np, ok) = wspace_q16(out, pos, c.p[k]);
+            if !ok {
+                return (pos, false);
+            }
+            pos = np;
+            k += 1;
+        }
+        return (pos, true);
+    }
+    wbyte(out, start, b'Z')
+}
+
+/// Serializes commands into canonical SVG `d` text. Returns bytes written, or
+/// 0 if `out` is too small or a command kind is invalid.
+#[total]
+pub fn serialize_svg_d(cmds: &[PCmd], out: &mut [u8]) -> usize {
+    let mut pos: usize = 0;
+    let mut i: usize = 0;
+    while i < cmds.len() {
+        if cmds[i].kind > 4 {
+            return 0;
+        }
+        if pos > 0 {
+            let (np, ok) = wbyte(out, pos, b' ');
+            if !ok {
+                return 0;
+            }
+            pos = np;
+        }
+        let (np, ok) = serialize_cmd(cmds[i], out, pos);
+        if !ok {
+            return 0;
+        }
+        pos = np;
+        i += 1;
+    }
+    pos
+}

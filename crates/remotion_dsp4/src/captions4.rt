@@ -1,0 +1,940 @@
+//! Word-timed SRT/VTT caption parsing, SRT serialization, and TikTok-style page
+//! grouping (no 16-caption cap; caller supplies token/pool buffers).
+//!
+//! Text normalization: CRLF/CR become LF; SRT cue text joins multiple lines with
+//! `\n` and trims surrounding whitespace; HTML/VTT tags are stripped when splitting
+//! into words. WebVTT inline timestamp tags (`<HH:MM:SS.mmm>` / `<MM:SS.mmm>`) set
+//! true word-level start/end times; cues without inline timestamps split their
+//! duration evenly across words.
+
+#[derive(Copy, Clone)]
+pub struct CaptionTok {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub str_off: u32,
+    pub str_len: u32,
+    pub conf_q16: i32,
+}
+
+#[derive(Copy, Clone)]
+pub struct CapParseResult {
+    pub count: usize,
+    pub pool_len: usize,
+    pub ok: bool,
+}
+
+#[derive(Copy, Clone)]
+pub struct TikTokPage {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub tok_start: u32,
+    pub tok_count: u32,
+}
+
+#[derive(Copy, Clone)]
+pub struct TikTokPageResult {
+    pub count: usize,
+    pub ok: bool,
+}
+
+#[derive(Copy, Clone)]
+struct PoolWrite {
+    new_len: usize,
+    off: u32,
+    len: u32,
+    ok: bool,
+}
+
+#[derive(Copy, Clone)]
+struct CueSpan {
+    start_ms: i64,
+    end_ms: i64,
+    text_a: usize,
+    text_b: usize,
+    next_pos: usize,
+    ok: bool,
+}
+
+const U32_LIMIT: usize = 4294967295;
+
+#[total]
+fn find_line_end(input: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < input.len() && input[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+#[total]
+fn advance_line(input: &[u8], line_end: usize) -> usize {
+    if line_end < input.len() {
+        line_end + 1
+    } else {
+        line_end
+    }
+}
+
+#[total]
+fn is_blank_byte(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\r'
+}
+
+#[total]
+fn is_word_space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\r' || c == b'\n'
+}
+
+#[total]
+fn is_blank_line(input: &[u8], a: usize, b: usize) -> bool {
+    let mut i = a;
+    while i < b && i < input.len() {
+        if !is_blank_byte(input[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn skip_blanks(input: &[u8], pos_in: usize) -> usize {
+    let mut pos = pos_in;
+    while pos < input.len() {
+        let le = find_line_end(input, pos);
+        if !is_blank_line(input, pos, le) {
+            return pos;
+        }
+        pos = advance_line(input, le);
+    }
+    pos
+}
+
+#[total]
+fn trim_range(input: &[u8], a: usize, b: usize) -> (usize, usize) {
+    let mut end = if b < input.len() { b } else { input.len() };
+    let mut start = if a < end { a } else { end };
+    while start < end && is_word_space(input[start]) {
+        start += 1;
+    }
+    while end > start && is_word_space(input[end - 1]) {
+        end -= 1;
+    }
+    (start, end)
+}
+
+#[total]
+fn find_arrow(input: &[u8], a: usize, b: usize) -> usize {
+    let end = if b < input.len() { b } else { input.len() };
+    let mut i = a;
+    while i + 2 < end {
+        if input[i] == b'-' && input[i + 1] == b'-' && input[i + 2] == b'>' {
+            return i;
+        }
+        i += 1;
+    }
+    end
+}
+
+#[total]
+fn is_numeric_line(input: &[u8], a: usize, b: usize) -> bool {
+    let mut i = a;
+    let mut digits: usize = 0;
+    while i < b && i < input.len() {
+        let c = input[i];
+        if c >= b'0' && c <= b'9' {
+            digits += 1;
+        } else if !is_blank_byte(c) {
+            return false;
+        }
+        i += 1;
+    }
+    digits > 0
+}
+
+#[total]
+fn parse_digits(input: &[u8], start: usize, end: usize) -> (i64, usize) {
+    let mut i = start;
+    let mut val: i64 = 0;
+    while i < end && i < input.len() {
+        let c = input[i];
+        if c < b'0' || c > b'9' {
+            break;
+        }
+        if val > 100000000 {
+            return (1000000000, i);
+        }
+        val = val * 10 + ((c - b'0') as i64);
+        i += 1;
+    }
+    (val, i)
+}
+
+/// Parse `HH:MM:SS[,.]mmm` or `MM:SS[,.]mmm`; trailing text/settings are ignored.
+#[total]
+fn parse_timestamp(input: &[u8], a: usize, b: usize) -> (i64, bool) {
+    let end = if b < input.len() { b } else { input.len() };
+    let mut pos = a;
+    while pos < end && is_blank_byte(input[pos]) {
+        pos += 1;
+    }
+    let (v0, p0) = parse_digits(input, pos, end);
+    if p0 == pos || p0 >= end || input[p0] != b':' {
+        return (0, false);
+    }
+    let (v1, p1) = parse_digits(input, p0 + 1, end);
+    if p1 == p0 + 1 || p1 >= end {
+        return (0, false);
+    }
+    let sep = input[p1];
+    if sep == b':' {
+        let (v2, p2) = parse_digits(input, p1 + 1, end);
+        if p2 == p1 + 1 || p2 >= end {
+            return (0, false);
+        }
+        let ms_sep = input[p2];
+        if ms_sep != b',' && ms_sep != b'.' {
+            return (0, false);
+        }
+        let (v3, p3) = parse_digits(input, p2 + 1, end);
+        if p3 == p2 + 1 {
+            return (0, false);
+        }
+        return (v0 * 3600000 + v1 * 60000 + v2 * 1000 + v3, true);
+    }
+    if sep == b',' || sep == b'.' {
+        let (v2, p2) = parse_digits(input, p1 + 1, end);
+        if p2 == p1 + 1 {
+            return (0, false);
+        }
+        return (v0 * 60000 + v1 * 1000 + v2, true);
+    }
+    (0, false)
+}
+
+#[total]
+fn copy_range_to_pool(
+    input: &[u8],
+    a: usize,
+    b: usize,
+    pool: &mut [u8],
+    pool_len: usize,
+    skip_cr: bool,
+) -> PoolWrite {
+    let end = if b < input.len() { b } else { input.len() };
+    let start = if a < end { a } else { end };
+    let mut need: usize = 0;
+    let mut i = start;
+    while i < end {
+        if !(skip_cr && input[i] == b'\r') {
+            need += 1;
+        }
+        i += 1;
+    }
+    if pool_len > U32_LIMIT || need > U32_LIMIT - pool_len {
+        return PoolWrite { new_len: pool_len, off: 0, len: 0, ok: false };
+    }
+    if pool_len + need > pool.len() {
+        return PoolWrite { new_len: pool_len, off: 0, len: 0, ok: false };
+    }
+    let off = pool_len;
+    let mut w = pool_len;
+    i = start;
+    while i < end {
+        if !(skip_cr && input[i] == b'\r') {
+            pool[w] = input[i];
+            w += 1;
+        }
+        i += 1;
+    }
+    PoolWrite { new_len: w, off: off as u32, len: need as u32, ok: true }
+}
+
+#[total]
+fn scan_text_lines(input: &[u8], start: usize) -> (usize, usize) {
+    let mut p = start;
+    let mut text_end = start;
+    while p < input.len() {
+        let le = find_line_end(input, p);
+        if is_blank_line(input, p, le) {
+            break;
+        }
+        text_end = le;
+        p = advance_line(input, le);
+    }
+    (text_end, p)
+}
+
+#[total]
+fn count_words_skip_tags(input: &[u8], a: usize, b: usize) -> usize {
+    let end = if b < input.len() { b } else { input.len() };
+    let mut i = if a < end { a } else { end };
+    let mut n: usize = 0;
+    let mut in_word = false;
+    while i < end {
+        let c = input[i];
+        if c == b'<' {
+            let mut j = i + 1;
+            while j < end && input[j] != b'>' {
+                j += 1;
+            }
+            i = if j < end { j + 1 } else { end };
+        } else if is_word_space(c) {
+            in_word = false;
+            i += 1;
+        } else {
+            if !in_word {
+                n += 1;
+                in_word = true;
+            }
+            i += 1;
+        }
+    }
+    n
+}
+
+#[total]
+fn skip_to_word(input: &[u8], start: usize, end: usize) -> usize {
+    let mut i = start;
+    while i < end {
+        let c = input[i];
+        if c == b'<' {
+            let mut j = i + 1;
+            while j < end && input[j] != b'>' {
+                j += 1;
+            }
+            i = if j < end { j + 1 } else { end };
+        } else if is_word_space(c) {
+            i += 1;
+        } else {
+            return i;
+        }
+    }
+    i
+}
+
+/// Copy one word (skipping inline tags, stopping at whitespace) into pool.
+#[total]
+fn copy_word_to_pool(
+    input: &[u8],
+    start: usize,
+    end: usize,
+    pool: &mut [u8],
+    pool_len: usize,
+) -> (usize, usize, bool) {
+    let mut i = start;
+    let mut w = pool_len;
+    while i < end {
+        let c = input[i];
+        if c == b'<' {
+            let mut j = i + 1;
+            while j < end && input[j] != b'>' {
+                j += 1;
+            }
+            i = if j < end { j + 1 } else { end };
+        } else if is_word_space(c) {
+            break;
+        } else {
+            if w >= pool.len() {
+                return (i, w, false);
+            }
+            pool[w] = c;
+            w += 1;
+            i += 1;
+        }
+    }
+    (i, w, true)
+}
+
+/// Interpolate times for word `w` of `nw` across a cue/segment span.
+#[total]
+fn word_times(start_ms: i64, end_ms: i64, w: usize, nw: usize) -> (i64, i64) {
+    if nw == 0 {
+        return (start_ms, end_ms);
+    }
+    let dur = end_ms - start_ms;
+    let ws = start_ms + (dur * (w as i64)) / (nw as i64);
+    let we = start_ms + (dur * ((w + 1) as i64)) / (nw as i64);
+    (ws, if we < ws { ws } else { we })
+}
+
+/// Split `[a, b)` into words with evenly interpolated times across `[start_ms, end_ms]`.
+#[total]
+fn emit_words_even(
+    input: &[u8], a_in: usize, b_in: usize, start_ms: i64, end_ms: i64,
+    out: &mut [CaptionTok], count_in: usize, pool: &mut [u8], pool_len_in: usize,
+) -> (usize, usize, bool) {
+    let end = if b_in < input.len() { b_in } else { input.len() };
+    let a = if a_in < end { a_in } else { end };
+    let nw = count_words_skip_tags(input, a, end);
+    if nw == 0 {
+        return (count_in, pool_len_in, true);
+    }
+    let mut count = count_in;
+    let mut plen = pool_len_in;
+    let mut i = a;
+    let mut w: usize = 0;
+    while w < nw {
+        i = skip_to_word(input, i, end);
+        if i >= end {
+            break;
+        }
+        let off = plen;
+        let (next_i, new_plen, copy_ok) = copy_word_to_pool(input, i, end, pool, plen);
+        i = next_i;
+        plen = new_plen;
+        if !copy_ok || off > U32_LIMIT || plen - off > U32_LIMIT {
+            return (count, plen, false);
+        }
+        if count >= out.len() {
+            return (count, plen, false);
+        }
+        let (ws, we) = word_times(start_ms, end_ms, w, nw);
+        out[count] = CaptionTok {
+            start_ms: ws,
+            end_ms: we,
+            str_off: off as u32,
+            str_len: (plen - off) as u32,
+            conf_q16: 65536,
+        };
+        count += 1;
+        w += 1;
+    }
+    (count, plen, true)
+}
+
+/// Parse one SRT cue beginning at non-blank line `pos` (optional index line,
+/// timing line, text lines). Returns trimmed text range and next position.
+#[total]
+fn parse_srt_cue(input: &[u8], pos_in: usize) -> CueSpan {
+    let mut pos = pos_in;
+    let mut le = find_line_end(input, pos);
+    if is_numeric_line(input, pos, le) {
+        pos = advance_line(input, le);
+        if pos >= input.len() {
+            return CueSpan { start_ms: 0, end_ms: 0, text_a: 0, text_b: 0, next_pos: pos, ok: false };
+        }
+        le = find_line_end(input, pos);
+    }
+    let arrow = find_arrow(input, pos, le);
+    if arrow >= le {
+        return CueSpan { start_ms: 0, end_ms: 0, text_a: 0, text_b: 0, next_pos: pos, ok: false };
+    }
+    let (start_ms, ok1) = parse_timestamp(input, pos, arrow);
+    let (end_ms, ok2) = parse_timestamp(input, arrow + 3, le);
+    if !ok1 || !ok2 || start_ms < 0 || end_ms < start_ms {
+        return CueSpan { start_ms: 0, end_ms: 0, text_a: 0, text_b: 0, next_pos: pos, ok: false };
+    }
+    pos = advance_line(input, le);
+    let text_start = pos;
+    let (scan_end, scan_next) = scan_text_lines(input, pos);
+    let (ta, tb) = trim_range(input, text_start, scan_end);
+    CueSpan {
+        start_ms,
+        end_ms,
+        text_a: ta,
+        text_b: tb,
+        next_pos: scan_next,
+        ok: true,
+    }
+}
+
+#[total]
+fn parse_srt_core(
+    input: &[u8], out: &mut [CaptionTok], pool: &mut [u8], split_words: bool,
+) -> CapParseResult {
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    let mut pool_len: usize = 0;
+    let mut ok = true;
+    while pos < input.len() && ok {
+        pos = skip_blanks(input, pos);
+        if pos >= input.len() {
+            break;
+        }
+        let cue = parse_srt_cue(input, pos);
+        if !cue.ok {
+            ok = false;
+            break;
+        }
+        pos = cue.next_pos;
+        if split_words {
+            let (nc, np, nok) = emit_words_even(input, cue.text_a, cue.text_b, cue.start_ms, cue.end_ms, out, count, pool, pool_len);
+            count = nc;
+            pool_len = np;
+            ok = nok;
+        } else {
+            let pw = copy_range_to_pool(input, cue.text_a, cue.text_b, pool, pool_len, true);
+            pool_len = pw.new_len;
+            if !pw.ok || count >= out.len() {
+                ok = false;
+                break;
+            }
+            out[count] = CaptionTok {
+                start_ms: cue.start_ms,
+                end_ms: cue.end_ms,
+                str_off: pw.off,
+                str_len: pw.len,
+                conf_q16: 65536,
+            };
+            count += 1;
+        }
+    }
+    CapParseResult { count, pool_len, ok }
+}
+
+/// Parse SRT into cue-level tokens (text stored in `pool`, byte offsets in tokens).
+#[total]
+pub fn parse_srt(input: &[u8], out: &mut [CaptionTok], pool: &mut [u8]) -> CapParseResult {
+    parse_srt_core(input, out, pool, false)
+}
+
+/// Parse SRT and split each cue's text into words with evenly interpolated times.
+#[total]
+pub fn parse_srt_words(input: &[u8], out: &mut [CaptionTok], pool: &mut [u8]) -> CapParseResult {
+    parse_srt_core(input, out, pool, true)
+}
+
+#[total]
+fn starts_with_tag(input: &[u8], pos: usize, le: usize, tag: &[u8]) -> bool {
+    let mut k: usize = 0;
+    while k < tag.len() {
+        if pos + k >= le || pos + k >= input.len() || input[pos + k] != tag[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+#[total]
+fn skip_vtt_header(input: &[u8], pos_in: usize) -> usize {
+    let mut pos = pos_in;
+    if input.len() >= 3 && input[0] == 0xEF && input[1] == 0xBB && input[2] == 0xBF {
+        pos = 3;
+    }
+    let le = find_line_end(input, pos);
+    if starts_with_tag(input, pos, le, b"WEBVTT") {
+        return advance_line(input, le);
+    }
+    pos
+}
+
+#[total]
+fn is_vtt_comment(input: &[u8], pos: usize, le: usize) -> bool {
+    if starts_with_tag(input, pos, le, b"NOTE") {
+        return true;
+    }
+    if starts_with_tag(input, pos, le, b"STYLE") {
+        return true;
+    }
+    starts_with_tag(input, pos, le, b"REGION")
+}
+
+#[total]
+fn parse_vtt_timing(input: &[u8], pos: usize, le: usize) -> (i64, i64, bool) {
+    let arrow = find_arrow(input, pos, le);
+    if arrow >= le {
+        return (0, 0, false);
+    }
+    let (start_ms, ok1) = parse_timestamp(input, pos, arrow);
+    let mut ea = arrow + 3;
+    while ea < le && is_blank_byte(input[ea]) {
+        ea += 1;
+    }
+    let mut eb = ea;
+    while eb < le && !is_blank_byte(input[eb]) {
+        eb += 1;
+    }
+    let (end_ms, ok2) = parse_timestamp(input, ea, eb);
+    if !ok1 || !ok2 || end_ms < start_ms {
+        return (0, 0, false);
+    }
+    (start_ms, end_ms, true)
+}
+
+/// Find the closing `>` of a tag starting at scan index `start` (or `end`).
+#[total]
+fn find_gt(input: &[u8], start: usize, end: usize) -> usize {
+    let mut j = start;
+    while j < end && input[j] != b'>' {
+        j += 1;
+    }
+    j
+}
+
+/// Emit WebVTT cue words, honoring inline timestamp tags as segment boundaries.
+#[total]
+fn emit_vtt_words(
+    input: &[u8], a_in: usize, b_in: usize, cue_start: i64, cue_end: i64,
+    out: &mut [CaptionTok], count_in: usize, pool: &mut [u8], pool_len_in: usize,
+) -> (usize, usize, bool) {
+    let end = if b_in < input.len() { b_in } else { input.len() };
+    let a = if a_in < end { a_in } else { end };
+    let mut count = count_in;
+    let mut plen = pool_len_in;
+    let mut ok = true;
+    let mut seg_begin = a;
+    let mut seg_time = cue_start;
+    let mut i = a;
+    while i < end && ok {
+        if input[i] != b'<' {
+            i += 1;
+        } else {
+            let j = find_gt(input, i + 1, end);
+            if j >= end {
+                i = end;
+            } else {
+                let (ts_ms, ts_ok) = parse_timestamp(input, i + 1, j);
+                if ts_ok {
+                    let mut t = ts_ms;
+                    if t < seg_time { t = seg_time; }
+                    if t > cue_end { t = cue_end; }
+                    let (nc, np, nok) = emit_words_even(input, seg_begin, i, seg_time, t, out, count, pool, plen);
+                    count = nc;
+                    plen = np;
+                    ok = nok;
+                    seg_begin = j + 1;
+                    seg_time = t;
+                }
+                i = j + 1;
+            }
+        }
+    }
+    if ok {
+        let (nc, np, nok) = emit_words_even(input, seg_begin, end, seg_time, cue_end, out, count, pool, plen);
+        count = nc;
+        plen = np;
+        ok = nok;
+    }
+    (count, plen, ok)
+}
+
+/// Parse WebVTT into word-level tokens, honoring inline `<HH:MM:SS.mmm>` tags.
+#[total]
+pub fn parse_vtt(input: &[u8], out: &mut [CaptionTok], pool: &mut [u8]) -> CapParseResult {
+    let mut pos = skip_vtt_header(input, 0);
+    let mut count: usize = 0;
+    let mut pool_len: usize = 0;
+    let mut ok = true;
+    while pos < input.len() && ok {
+        pos = skip_blanks(input, pos);
+        if pos >= input.len() {
+            break;
+        }
+        let le = find_line_end(input, pos);
+        if is_vtt_comment(input, pos, le) {
+            pos = skip_blanks(input, advance_line(input, le));
+            continue;
+        }
+        let (t_start, t_end, t_ok) = parse_vtt_timing(input, pos, le);
+        if !t_ok {
+            pos = advance_line(input, le);
+            continue;
+        }
+        pos = advance_line(input, le);
+        let text_start = pos;
+        let (scan_end, scan_next) = scan_text_lines(input, pos);
+        pos = scan_next;
+        let (ta, tb) = trim_range(input, text_start, scan_end);
+        let (nc, np, nok) = emit_vtt_words(input, ta, tb, t_start, t_end, out, count, pool, pool_len);
+        count = nc;
+        pool_len = np;
+        ok = nok;
+    }
+    CapParseResult { count, pool_len, ok }
+}
+
+/// Build tokens from host-provided Whisper-style word tables.
+/// `word_offsets` has `n + 1` byte offsets into `words_bytes` (start of word i .. i+1).
+#[total]
+pub fn tokens_from_word_table(
+    starts_ms: &[i64], ends_ms: &[i64], words_bytes: &[u8], word_offsets: &[u32],
+    out: &mut [CaptionTok], pool: &mut [u8],
+) -> CapParseResult {
+    if word_offsets.len() == 0 || starts_ms.len() == 0 {
+        return CapParseResult { count: 0, pool_len: 0, ok: true };
+    }
+    let mut full = starts_ms.len();
+    if ends_ms.len() < full {
+        full = ends_ms.len();
+    }
+    if word_offsets.len() - 1 < full {
+        full = word_offsets.len() - 1;
+    }
+    let mut ok = true;
+    let mut n = full;
+    if out.len() < n {
+        n = out.len();
+        ok = false;
+    }
+    let mut plen: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let a = word_offsets[i] as usize;
+        let b = word_offsets[i + 1] as usize;
+        if b < a || b > words_bytes.len() {
+            ok = false;
+            break;
+        }
+        let pw = copy_range_to_pool(words_bytes, a, b, pool, plen, false);
+        if !pw.ok {
+            ok = false;
+            break;
+        }
+        plen = pw.new_len;
+        out[i] = CaptionTok {
+            start_ms: starts_ms[i],
+            end_ms: ends_ms[i],
+            str_off: pw.off,
+            str_len: pw.len,
+            conf_q16: 65536,
+        };
+        i += 1;
+    }
+    CapParseResult { count: i, pool_len: plen, ok }
+}
+
+#[total]
+fn write_byte(out: &mut [u8], pos: usize, b: u8) -> usize {
+    if pos < out.len() {
+        out[pos] = b;
+        pos + 1
+    } else {
+        pos
+    }
+}
+
+#[total]
+fn write_bytes(out: &mut [u8], pos_in: usize, bytes: &[u8]) -> usize {
+    let mut pos = pos_in;
+    let mut i = 0;
+    while i < bytes.len() {
+        pos = write_byte(out, pos, bytes[i]);
+        i += 1;
+    }
+    pos
+}
+
+#[total]
+fn write_u64_dec(out: &mut [u8], pos_in: usize, v_in: u64) -> usize {
+    let mut pos = pos_in;
+    if v_in == 0 {
+        return write_byte(out, pos, b'0');
+    }
+    let mut buf = [0u8; 20];
+    let mut v = v_in;
+    let mut k: usize = 0;
+    while v > 0 && k < 20 {
+        buf[k] = b'0' + ((v % 10) as u8);
+        v = v / 10;
+        k += 1;
+    }
+    while k > 0 {
+        k -= 1;
+        pos = write_byte(out, pos, buf[k]);
+    }
+    pos
+}
+
+#[total]
+fn write_pad2(out: &mut [u8], pos_in: usize, v: u64) -> usize {
+    let mut pos = write_byte(out, pos_in, b'0' + ((v / 10) % 10) as u8);
+    pos = write_byte(out, pos, b'0' + (v % 10) as u8);
+    pos
+}
+
+#[total]
+fn write_pad3(out: &mut [u8], pos_in: usize, v: u64) -> usize {
+    let mut pos = write_byte(out, pos_in, b'0' + ((v / 100) % 10) as u8);
+    pos = write_pad2(out, pos, v % 100);
+    pos
+}
+
+#[total]
+fn write_time_srt(out: &mut [u8], pos_in: usize, ms_in: i64) -> usize {
+    let mut pos = pos_in;
+    let ms = if ms_in < 0 { 0u64 } else { ms_in as u64 };
+    let hours = ms / 3600000;
+    let mins = (ms % 3600000) / 60000;
+    let secs = (ms % 60000) / 1000;
+    let millis = ms % 1000;
+    if hours >= 100 {
+        pos = write_u64_dec(out, pos, hours);
+    } else {
+        pos = write_pad2(out, pos, hours);
+    }
+    pos = write_byte(out, pos, b':');
+    pos = write_pad2(out, pos, mins);
+    pos = write_byte(out, pos, b':');
+    pos = write_pad2(out, pos, secs);
+    pos = write_byte(out, pos, b',');
+    pos = write_pad3(out, pos, millis);
+    pos
+}
+
+/// Serialize tokens into SRT (`1\nHH:MM:SS,mmm --> HH:MM:SS,mmm\nText\n\n`...).
+/// Returns bytes written (stops cleanly if `out` is full).
+#[total]
+pub fn serialize_srt(tokens: &[CaptionTok], pool: &[u8], out: &mut [u8]) -> usize {
+    let mut pos: usize = 0;
+    let mut i: usize = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        pos = write_u64_dec(out, pos, (i + 1) as u64);
+        pos = write_byte(out, pos, b'\n');
+        pos = write_time_srt(out, pos, tok.start_ms);
+        pos = write_bytes(out, pos, b" --> ");
+        pos = write_time_srt(out, pos, tok.end_ms);
+        pos = write_byte(out, pos, b'\n');
+        let off = tok.str_off as usize;
+        let slen = tok.str_len as usize;
+        if off < pool.len() && slen <= pool.len() - off {
+            let mut k: usize = 0;
+            while k < slen {
+                pos = write_byte(out, pos, pool[off + k]);
+                k += 1;
+            }
+        }
+        pos = write_byte(out, pos, b'\n');
+        pos = write_byte(out, pos, b'\n');
+        i += 1;
+    }
+    pos
+}
+
+/// Index one past the last token belonging to the page starting at `start`.
+#[total]
+fn tiktok_page_end_index(tokens: &[CaptionTok], start: usize, combine: i64) -> usize {
+    let pstart = tokens[start].start_ms;
+    let mut pend = tokens[start].end_ms;
+    let mut j = start + 1;
+    while j < tokens.len() && j - start < 8 {
+        let tk = tokens[j];
+        if tk.start_ms - pend > combine {
+            break;
+        }
+        if tk.end_ms - pstart > combine {
+            break;
+        }
+        if tk.end_ms > pend {
+            pend = tk.end_ms;
+        }
+        j += 1;
+    }
+    j
+}
+
+/// Maximum end time among tokens `[start, end)`.
+#[total]
+fn page_max_end_ms(tokens: &[CaptionTok], start: usize, end: usize) -> i64 {
+    let mut mx = tokens[start].end_ms;
+    let mut i = start + 1;
+    while i < end && i < tokens.len() {
+        if tokens[i].end_ms > mx {
+            mx = tokens[i].end_ms;
+        }
+        i += 1;
+    }
+    mx
+}
+
+/// Group tokens into TikTok-style pages: extend a page while the gap from page
+/// end is <= `combine_within_ms`, total page span is <= `combine_within_ms`, and
+/// page length <= 8 tokens. Pages reference the original token slice (zero copy).
+#[total]
+pub fn create_tiktok_pages(
+    tokens: &[CaptionTok],
+    _pool: &[u8],
+    out_pages: &mut [TikTokPage],
+    _pool_page: &mut [u8],
+    combine_within_ms: i64,
+) -> TikTokPageResult {
+    let combine = if combine_within_ms < 0 { 0 } else { combine_within_ms };
+    if tokens.len() == 0 {
+        return TikTokPageResult { count: 0, ok: true };
+    }
+    let mut i: usize = 0;
+    let mut pages: usize = 0;
+    let mut ok = true;
+    while i < tokens.len() {
+        if pages >= out_pages.len() {
+            ok = false;
+            break;
+        }
+        let j = tiktok_page_end_index(tokens, i, combine);
+        let pstart = tokens[i].start_ms;
+        let pend = page_max_end_ms(tokens, i, j);
+        out_pages[pages] = TikTokPage {
+            start_ms: pstart,
+            end_ms: if pend < pstart { pstart } else { pend },
+            tok_start: i as u32,
+            tok_count: (j - i) as u32,
+        };
+        pages += 1;
+        i = j;
+    }
+    TikTokPageResult { count: pages, ok }
+}
+
+/// First page whose `[start_ms, end_ms)` contains `t_ms` (pages are ordered).
+#[total]
+pub fn active_page(pages: &[TikTokPage], t_ms: i64) -> Option<usize> {
+    let mut i: usize = 0;
+    while i < pages.len() {
+        let p = pages[i];
+        if t_ms >= p.start_ms && t_ms < p.end_ms {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Active token within a page: exact `start_ms <= t_ms < end_ms`; overlapping
+/// words resolve to the latest `start_ms` (ties pick the later index).
+#[total]
+pub fn active_token_in_page(tokens: &[CaptionTok], page: TikTokPage, t_ms: i64) -> Option<usize> {
+    let start = page.tok_start as usize;
+    let mut end = start + (page.tok_count as usize);
+    if end > tokens.len() {
+        end = tokens.len();
+    }
+    let mut best: Option<usize> = None;
+    let mut best_start: i64 = 0;
+    let mut found = false;
+    let mut i = start;
+    while i < end && i < tokens.len() {
+        let tk = tokens[i];
+        if t_ms >= tk.start_ms && t_ms < tk.end_ms {
+            if !found || tk.start_ms >= best_start {
+                best = Some(i);
+                best_start = tk.start_ms;
+                found = true;
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+/// Active token across all tokens using real timestamps (latest `start_ms` wins).
+#[total]
+pub fn active_token(tokens: &[CaptionTok], t_ms: i64) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut best_start: i64 = 0;
+    let mut found = false;
+    let mut i: usize = 0;
+    while i < tokens.len() {
+        let tk = tokens[i];
+        if t_ms >= tk.start_ms && t_ms < tk.end_ms {
+            if !found || tk.start_ms >= best_start {
+                best = Some(i);
+                best_start = tk.start_ms;
+                found = true;
+            }
+        }
+        i += 1;
+    }
+    best
+}

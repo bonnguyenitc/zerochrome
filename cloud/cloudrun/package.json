@@ -1,0 +1,34 @@
+{
+  "name": "@remotion-rattle/cloudrun",
+  "version": "1.0.0",
+  "description": "Remotion-compatible Google Cloud Run control plane, container service server, GCS storage abstraction and HMAC webhooks for rendering .rscene compositions with the native Rattle engine.",
+  "license": "MIT",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "type": "commonjs",
+  "files": [
+    "src",
+    "service-server.mjs",
+    "Dockerfile",
+    ".dockerignore",
+    "cloudbuild.yaml",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node ../tests/run_cloud_tests.mjs",
+    "check:dockerfile": "node check_context.mjs",
+    "start:service": "node service-server.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {},
+  "keywords": [
+    "remotion",
+    "cloudrun",
+    "gcp",
+    "rattle",
+    "video",
+    "render"
+  ]
+}

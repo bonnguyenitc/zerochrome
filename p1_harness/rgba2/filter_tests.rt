@@ -1,0 +1,237 @@
+//! Gaussian blur, drop shadow, and CSS color-matrix test blocks.
+
+use crate::{alloc_ok, Out};
+use remotion_rgba2::{
+    color_matrix_3x4, drop_shadow_rgba32, filter_brightness_matrix, filter_contrast_matrix,
+    filter_hue_rotate_matrix, filter_saturate_matrix, filter_sepia_matrix, gauss_blur_rgba32,
+    px_from_straight,
+};
+use std::arena::{byte_slice, byte_view, view, view_mut, AllocBuf, PageArena};
+
+fn fill_blob(
+    buf: &mut [u8], w: u32, h: u32, cx: i64, cy: i64, rad2: i64, r: u8, g: u8, b: u8,
+) -> i64 {
+    let mut sum: i64 = 0;
+    let mut y: i64 = 0;
+    while y < h as i64 {
+        let mut x: i64 = 0;
+        while x < w as i64 {
+            let dx = x - cx;
+            let dy = y - cy;
+            let alpha = if dx * dx + dy * dy <= rad2 { 255 } else { 0 };
+            let p = px_from_straight(r, g, b, alpha);
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            if idx + 3 < buf.len() {
+                buf[idx] = p.r;
+                buf[idx + 1] = p.g;
+                buf[idx + 2] = p.b;
+                buf[idx + 3] = p.a;
+                sum += p.a as i64;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    sum
+}
+
+fn sum_alpha(buf: &[u8], npx: usize) -> i64 {
+    let mut sum: i64 = 0;
+    let mut i: usize = 0;
+    while i < npx {
+        let idx = i * 4;
+        if idx + 3 < buf.len() {
+            sum += buf[idx + 3] as i64;
+        }
+        i += 1;
+    }
+    sum
+}
+
+fn kernel_sum(k: &mut [u32], need: usize) -> i64 {
+    let mut sum: i64 = 0;
+    let mut i: usize = 0;
+    while i < need && i < k.len() {
+        sum += k[i] as i64;
+        i += 1;
+    }
+    sum
+}
+
+fn blur128(out: &mut Out<'_>, arena: &mut PageArena, scal: &mut [i64], kp: *mut u32) -> bool {
+    let total: usize = 128 * 128 * 4;
+    let pb = arena.alloc_bytes(total);
+    let sb = arena.alloc_bytes(total);
+    if !alloc_ok(pb) || !alloc_ok(sb) {
+        return false;
+    }
+    let pix = unsafe { byte_slice(pb) };
+    let before = fill_blob(pix.split_at_mut(total).0, 128, 128, 64, 64, 784, 240, 160, 80);
+    scal[11] = before;
+    let pv: &[u8] = unsafe { byte_view(pb) };
+    out.append_slice(pv.split_at(total).0);
+    let pix2 = unsafe { byte_slice(pb) };
+    let sc = unsafe { byte_slice(sb) };
+    let kb = unsafe { view_mut::<u32>(kp, 256) };
+    if !gauss_blur_rgba32(pix2, 128, 128, 6, kb, sc) {
+        return false;
+    }
+    scal[10] = kernel_sum(kb, 13);
+    let pv2: &[u8] = unsafe { byte_view(pb) };
+    let out_view = pv2.split_at(total).0;
+    scal[12] = sum_alpha(out_view, 128 * 128);
+    out.append_slice(out_view);
+    true
+}
+
+fn blur800(out: &mut Out<'_>, arena: &mut PageArena, scal: &mut [i64], kp: *mut u32) -> bool {
+    let total: usize = 800 * 450 * 4;
+    let pb = arena.alloc_bytes(total);
+    let sb = arena.alloc_bytes(total);
+    if !alloc_ok(pb) || !alloc_ok(sb) {
+        return false;
+    }
+    let pix = unsafe { byte_slice(pb) };
+    scal[13] = fill_blob(pix.split_at_mut(total).0, 800, 450, 400, 225, 3600, 100, 200, 150);
+    let pv: &[u8] = unsafe { byte_view(pb) };
+    out.append_slice(pv.split_at(total).0);
+    let pix2 = unsafe { byte_slice(pb) };
+    let sc = unsafe { byte_slice(sb) };
+    let kb = unsafe { view_mut::<u32>(kp, 256) };
+    if !gauss_blur_rgba32(pix2, 800, 450, 3, kb, sc) {
+        return false;
+    }
+    let pv2: &[u8] = unsafe { byte_view(pb) };
+    let out_view = pv2.split_at(total).0;
+    scal[14] = sum_alpha(out_view, 800 * 450);
+    out.append_slice(out_view);
+    true
+}
+
+fn shadow_test(out: &mut Out<'_>, arena: &mut PageArena, scal: &mut [i64], kp: *mut u32) -> bool {
+    let total: usize = 64 * 64 * 4;
+    let sp = arena.alloc_bytes(total);
+    let op = arena.alloc_bytes(total);
+    let scratchp = arena.alloc_bytes(total);
+    if !alloc_ok(sp) || !alloc_ok(op) || !alloc_ok(scratchp) {
+        return false;
+    }
+    let src = unsafe { byte_slice(sp) };
+    fill_blob(src.split_at_mut(total).0, 64, 64, 28, 28, 196, 0, 200, 255);
+    let sv: &[u8] = unsafe { byte_view(sp) };
+    out.append_slice(sv.split_at(total).0);
+    let outbuf = unsafe { byte_slice(op) };
+    let scratch = unsafe { byte_slice(scratchp) };
+    let kb = unsafe { view_mut::<u32>(kp, 256) };
+    let ok = drop_shadow_rgba32(
+        outbuf, sv.split_at(total).0, 64, 64, 4, 4, 4, 0, 0, 0, 32768, kb, scratch,
+    );
+    scal[15] = if ok { 1 } else { 0 };
+    if !ok {
+        return false;
+    }
+    let ov: &[u8] = unsafe { byte_view(op) };
+    out.append_slice(ov.split_at(total).0);
+    true
+}
+
+fn fill_matrix_input(buf: &mut [u8]) {
+    let mut y: i64 = 0;
+    while y < 32 {
+        let mut x: i64 = 0;
+        while x < 32 {
+            let r = (x * 8) as u8;
+            let g = (y * 8) as u8;
+            let b = (((x + y) * 4) % 256) as u8;
+            let a = if (x + y) % 3 == 0 { 200 } else { 255 };
+            let p = px_from_straight(r, g, b, a);
+            let idx = ((y as usize) * 32 + (x as usize)) * 4;
+            buf[idx] = p.r;
+            buf[idx + 1] = p.g;
+            buf[idx + 2] = p.b;
+            buf[idx + 3] = p.a;
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn copy_n(dst: &mut [u8], src: &[u8], n: usize) {
+    let lim = if n <= dst.len() && n <= src.len() { n } else { 0 };
+    let mut i: usize = 0;
+    while i < lim {
+        dst[i] = src[i];
+        i += 1;
+    }
+}
+
+fn build_matrix(m: &mut [i64], kind: i64, param: i64) -> bool {
+    if kind == 0 {
+        return filter_brightness_matrix(m, param);
+    }
+    if kind == 1 {
+        return filter_contrast_matrix(m, param);
+    }
+    if kind == 2 {
+        return filter_saturate_matrix(m, param);
+    }
+    if kind == 3 {
+        return filter_sepia_matrix(m);
+    }
+    filter_hue_rotate_matrix(m, param)
+}
+
+fn matrix_case(
+    out: &mut Out<'_>, in_view: &[u8], wb: AllocBuf, mp: *mut i64, kind: i64, param: i64,
+) -> bool {
+    let m = unsafe { view_mut::<i64>(mp, 20) };
+    if !build_matrix(m, kind, param) {
+        return false;
+    }
+    let total: usize = 32 * 32 * 4;
+    let work = unsafe { byte_slice(wb) };
+    copy_n(work.split_at_mut(total).0, in_view.split_at(total).0, total);
+    let mv: &[i64] = unsafe { view::<i64>(mp as *const i64, 20) };
+    if !color_matrix_3x4(work, 32, 32, mv) {
+        return false;
+    }
+    let wv: &[u8] = unsafe { byte_view(wb) };
+    out.append_slice(wv.split_at(total).0);
+    true
+}
+
+fn matrix_test(out: &mut Out<'_>, arena: &mut PageArena) -> bool {
+    let total: usize = 32 * 32 * 4;
+    let ib = arena.alloc_bytes(total);
+    let wb = arena.alloc_bytes(total);
+    if !alloc_ok(ib) || !alloc_ok(wb) {
+        return false;
+    }
+    let mp = arena.alloc_typed::<i64>(20);
+    if !arena.ok() {
+        return false;
+    }
+    let inp = unsafe { byte_slice(ib) };
+    fill_matrix_input(inp.split_at_mut(total).0);
+    let iv: &[u8] = unsafe { byte_view(ib) };
+    let in_view = iv.split_at(total).0;
+    out.append_slice(in_view);
+    if !matrix_case(out, in_view, wb, mp, 0, 98304) { return false; }
+    if !matrix_case(out, in_view, wb, mp, 1, 32768) { return false; }
+    if !matrix_case(out, in_view, wb, mp, 2, 32768) { return false; }
+    if !matrix_case(out, in_view, wb, mp, 3, 0) { return false; }
+    if !matrix_case(out, in_view, wb, mp, 4, 16384) { return false; }
+    true
+}
+
+pub fn run(out: &mut Out<'_>, arena: &mut PageArena, scal: &mut [i64]) -> bool {
+    let kp = arena.alloc_typed::<u32>(256);
+    if !arena.ok() {
+        return false;
+    }
+    if !blur128(out, arena, scal, kp) { return false; }
+    if !blur800(out, arena, scal, kp) { return false; }
+    if !shadow_test(out, arena, scal, kp) { return false; }
+    if !matrix_test(out, arena) { return false; }
+    true
+}

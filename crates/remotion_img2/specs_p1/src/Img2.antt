@@ -1,0 +1,197 @@
+-- Formal specs and machine-checked proofs for remotion_img2.
+
+from Prim.Native.Nat use min, max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.Nat use add-mul, mul-add, div-le_of_le-mul, div-lt_iff_lt-mul, mod-lt, mul-le-mul_left, mul-le-mul_right, mul_comm, one-mul, mod-add-div, min-le_left, min-le_right
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, sym, refl, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- 1. JPEG HUFF_EXTEND sign-extension magnitude bounds
+-- ============================================================================
+
+abbrev pub pow2 : ℕ → ℕ
+pow2 zero = 1
+pow2 (suc n) = 2 * pow2 n
+
+-- |extend(v, s)| in unsigned form: negative branch is (2^s - 1 - v).
+abbrev pub extend_mag : ℕ → ℕ → ℕ
+extend_mag v s = cond (ltb v (pow2 s / 2)) (pow2 s - 1 - v) v
+
+pub extend_mag_le_max : (v s : ℕ) → v < pow2 s → extend_mag v s ≤ pow2 s - 1
+extend_mag_le_max v s hv = grind hv
+
+abbrev pub extend_mag16 : ℕ → ℕ
+extend_mag16 v = cond (ltb v 32768) (65535 - v) v
+
+pub extend_mag16_le_65535 : (v : ℕ) → v < 65536 → extend_mag16 v ≤ 65535
+extend_mag16_le_65535 v hv = grind hv
+
+-- ============================================================================
+-- 2. Huffman length loop and canonical symbol slot bounds
+-- ============================================================================
+
+abbrev pub huff_next_len : ℕ → ℕ
+huff_next_len len = len + 1
+
+pub huff_len_stays_le_16 : (len : ℕ) → len < 16 → huff_next_len len ≤ 16
+huff_len_stays_le_16 len h = omega h
+
+pub huff_count_index_lt_17 : (len : ℕ) → 1 ≤ len → len ≤ 16 → len < 17
+huff_count_index_lt_17 len h1 h2 = omega (h1, h2)
+
+abbrev pub huff_symbol_slot : ℕ → ℕ → ℕ → ℕ
+huff_symbol_slot index code first = index + (code - first)
+
+pub huff_slot_lt_count : (index code first count : ℕ) → first ≤ code → code < first + count → huff_symbol_slot index code first < index + count
+huff_slot_lt_count index code first count h1 h2 = omega (h1, h2)
+
+-- ============================================================================
+-- 3. Zigzag and coefficient block offsets
+-- ============================================================================
+
+abbrev pub zz_clamped : ℕ → ℕ
+zz_clamped k = k % 64
+
+pub zz_clamped_lt_64 : (k : ℕ) → zz_clamped k < 64
+zz_clamped_lt_64 k = mod-lt k omega
+
+pub zz_coeff_offset_in_block : (base k : ℕ) → k < 64 → base + k < base + 64
+zz_coeff_offset_in_block base k h = omega h
+
+pub idct_block_coeff_offset_bound : (block k : ℕ) → k < 64 → block * 64 + k < (block + 1) * 64
+idct_block_coeff_offset_bound block k h =
+    let e : (block + 1) * 64 ≡ block * 64 + 64 = add-mul block 1 64 ∙ omega in
+    omega (h, e)
+
+-- ============================================================================
+-- 4. IDCT level-shift clamp and YCbCr fixed-point bounds
+-- ============================================================================
+
+abbrev pub clamp255 : ℕ → ℕ
+clamp255 v = min v 255
+
+pub clamp255_le_255 : (v : ℕ) → clamp255 v ≤ 255
+clamp255_le_255 v = min-le_right v 255
+
+pub clamp255_le_self : (v : ℕ) → clamp255 v ≤ v
+clamp255_le_self v = min-le_left v 255
+
+pub ycbcr_cr_numerator_no_overflow :
+    (cr_q : ℕ) → cr_q ≤ 255 * 65536 → 91881 * cr_q + 32768 < 18446744073709551616
+ycbcr_cr_numerator_no_overflow cr_q h = omega h
+
+pub ycbcr_r_clamped_le_255 : (yv cr : ℕ) → clamp255 (yv + cr) ≤ 255
+ycbcr_r_clamped_le_255 yv cr = min-le_right (yv + cr) 255
+
+-- ============================================================================
+-- 5. MCU grid ceiling bound
+-- ============================================================================
+
+abbrev pub ceil8 : ℕ → ℕ
+ceil8 w = (w + 7) / 8
+
+pub ceil8_mul_lt_add8 : (w : ℕ) → ceil8 w * 8 < w + 8
+ceil8_mul_lt_add8 w =
+    let e : (w + 7) % 8 + 8 * ((w + 7) / 8) ≡ w + 7 = mod-add-div (w + 7) 8 in
+    let hmod : (w + 7) % 8 < 8 = mod-lt (w + 7) omega in
+    let em : ceil8 w * 8 ≡ 8 * ceil8 w = mul_comm (ceil8 w) 8 in
+    omega (e, hmod, em)
+
+pub restart_mod_lt_ri : (ri u : ℕ) → 0 < ri → u % ri < ri
+restart_mod_lt_ri ri u h = mod-lt u h
+
+-- ============================================================================
+-- 6. LRU eviction minimum tick and cache byte-budget invariants
+-- ============================================================================
+
+abbrev pub min_tick : ℕ → ℕ → ℕ
+min_tick a b = min a b
+
+pub evict_picks_min_left : (a b : ℕ) → min_tick a b ≤ a
+evict_picks_min_left a b = min-le_left a b
+
+pub evict_picks_min_right : (a b : ℕ) → min_tick a b ≤ b
+evict_picks_min_right a b = min-le_right a b
+
+abbrev pub list_min : ℕ → List ℕ → ℕ
+list_min cur [] = cur
+list_min cur (x ∷ xs) = list_min (min cur x) xs
+
+pub list_min_le_cur : (cur : ℕ) (xs : List ℕ) → list_min cur xs ≤ cur
+list_min_le_cur cur [] = omega
+list_min_le_cur cur (x ∷ xs) =
+    let h : min cur x ≤ cur = min-le_left cur x in
+    omega (list_min_le_cur (min cur x) xs, h)
+
+abbrev pub sum_sizes : List ℕ → ℕ
+sum_sizes [] = 0
+sum_sizes (x ∷ xs) = x + sum_sizes xs
+
+pub sum_sizes_cons_le : (x : ℕ) (xs : List ℕ) → sum_sizes xs ≤ sum_sizes (x ∷ xs)
+sum_sizes_cons_le x xs = omega
+
+pub evict_size_reduces : (used old : ℕ) → old ≤ used → used - old ≤ used
+evict_size_reduces used old h = omega h
+
+pub budget_after_evict_le_cap :
+    (used old len cap : ℕ) → old ≤ used → used - old + len ≤ cap → used - old + len ≤ cap
+budget_after_evict_le_cap used old len cap h1 h2 = h2
+
+-- ============================================================================
+-- 7. Lanczos weighted-average normalization bounds
+-- ============================================================================
+
+abbrev pub lanczos_avg3 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+lanczos_avg3 w0 w1 w2 v0 v1 v2 = (w0 * v0 + w1 * v1 + w2 * v2) / (w0 + w1 + w2)
+
+pub lanczos_avg3_le_255 :
+    (w0 w1 w2 v0 v1 v2 : ℕ) → v0 ≤ 255 → v1 ≤ 255 → v2 ≤ 255 →
+    0 < w0 + w1 + w2 → lanczos_avg3 w0 w1 w2 v0 v1 v2 ≤ 255
+lanczos_avg3_le_255 w0 w1 w2 v0 v1 v2 hv0 hv1 hv2 hpos =
+    let p0 : w0 * v0 ≤ w0 * 255 = mul-le-mul_left w0 hv0 in
+    let p1 : w1 * v1 ≤ w1 * 255 = mul-le-mul_left w1 hv1 in
+    let p2 : w2 * v2 ≤ w2 * 255 = mul-le-mul_left w2 hv2 in
+    let e0 : (w0 + w1) * 255 ≡ w0 * 255 + w1 * 255 = add-mul w0 w1 255 in
+    let e1 : (w0 + w1 + w2) * 255 ≡ (w0 + w1) * 255 + w2 * 255 = add-mul (w0 + w1) w2 255 in
+    let p4 : w0 * v0 + w1 * v1 + w2 * v2 ≤ (w0 + w1 + w2) * 255 = omega (p0, p1, p2, e0, e1) in
+    div-le_of_le-mul (w0 + w1 + w2) p4
+
+-- ============================================================================
+-- 8. RGBA frame size overflow and playbackRate position bounds
+-- ============================================================================
+
+abbrev pub rgba_bytes : ℕ → ℕ → ℕ
+rgba_bytes w h = w * h * 4
+
+pub rgba_bytes_i31_bound :
+    (w h : ℕ) → w ≤ 2147483647 → h ≤ 2147483647 → rgba_bytes w h < 18446744073709551616
+rgba_bytes_i31_bound w h hw hh =
+    let p1 : w * h ≤ 2147483647 * h = mul-le-mul_right h hw in
+    let p2 : 2147483647 * h ≤ 2147483647 * 2147483647 = mul-le-mul_left 2147483647 hh in
+    omega (p1, p2)
+
+abbrev pub playback_src : ℕ → ℕ → ℕ → ℕ
+playback_src f rate_q16 base = base + (f * rate_q16) / 65536
+
+pub playback_rate_le_1_bound :
+    (f r base : ℕ) → r ≤ 65536 → playback_src f r base ≤ base + f
+playback_rate_le_1_bound f r base h =
+    let hr : r * f ≤ 65536 * f = mul-le-mul_right f h in
+    let hc : f * r ≡ r * f = mul_comm f r in
+    let p1 : f * r ≤ 65536 * f = omega (hr, hc) in
+    let p2 : (f * r) / 65536 ≤ f = div-le_of_le-mul 65536 p1 in
+    omega p2
+
+-- ============================================================================
+-- 9. CMYK inverted arithmetic fits 32-bit lanes
+-- ============================================================================
+
+pub cmyk_product_fits :
+    (c k : ℕ) → c ≤ 255 → k ≤ 255 → c * k + 127 < 2147483648
+cmyk_product_fits c k hc hk =
+    let p1 : c * k ≤ 255 * k = mul-le-mul_right k hc in
+    let p2 : 255 * k ≤ 255 * 255 = mul-le-mul_left 255 hk in
+    omega (p1, p2)

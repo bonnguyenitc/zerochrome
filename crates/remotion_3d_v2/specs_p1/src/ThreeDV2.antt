@@ -1,0 +1,192 @@
+-- P3-3D-V2 machine-checked invariants for remotion_3d_v2:
+-- barycentric weights, perspective convex combination bound, Z-buffer update
+-- monotonicity, clamped channel bounds, ACES rational positivity, Schlick
+-- Fresnel bounds, 2x2 PCF shadow factor bound, NdotL clamp, translate
+-- composition, triangle/RGB24/arena index bounds and 2x2 box downsample bound.
+
+from Prim.Native.Nat use min, max, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use leb
+from native.Nat use add-mul, mul-div_cancel, mul-le-mul_left, mul-le-mul_right, mul_comm, zero-div, div-le_of_le-mul
+from std.Bool use cond
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- 1. Barycentric weights: w0 = denom - w1 - w2 (edge weights sum to denom)
+-- ============================================================================
+
+abbrev pub bary_w0 : ℕ → ℕ → ℕ → ℕ
+bary_w0 denom w1 w2 = denom - w1 - w2
+
+pub bary_w0_nonneg : (denom w1 w2 : ℕ) → w1 + w2 ≤ denom → 0 ≤ bary_w0 denom w1 w2
+bary_w0_nonneg denom w1 w2 h = omega
+
+pub bary_sum_conservation :
+    (denom w1 w2 : ℕ) → w1 + w2 ≤ denom → bary_w0 denom w1 w2 + w1 + w2 ≡ denom
+bary_sum_conservation denom w1 w2 h = omega
+
+-- ============================================================================
+-- 2. Perspective / convex combination bound: 0 <= t <= S, a <= b -> a*t <= b*S
+-- ============================================================================
+
+pub convex_scaled_monotone : (a b t s : ℕ) → a ≤ b → t ≤ s → a * t ≤ b * s
+convex_scaled_monotone a b t s hab hts =
+    let p1 : a * t ≤ b * t = mul-le-mul_right t hab in
+    let p2 : b * t ≤ b * s = mul-le-mul_left b hts in
+    omega (p1, p2)
+
+-- ============================================================================
+-- 3. Z-buffer update: write d only when d < old; old value never increases
+-- ============================================================================
+
+abbrev pub zbuf_update : ℕ → ℕ → ℕ
+zbuf_update old d = cond (leb d old) d old
+
+pub zbuf_update_le : (old d : ℕ) → zbuf_update old d ≤ old
+unfolding zbuf_update
+zbuf_update_le old d = grind
+
+pub zbuf_update_strict : (old d : ℕ) → d < old → zbuf_update old d ≡ d
+unfolding zbuf_update
+zbuf_update_strict old d h = grind
+
+pub zbuf_update_keep : (old d : ℕ) → old ≤ d → zbuf_update old d ≡ old
+unfolding zbuf_update
+zbuf_update_keep old d h = grind
+
+-- ============================================================================
+-- 4. 8-bit clamped channel output bounds (clamp [0, 255])
+-- ============================================================================
+
+abbrev pub clamp255 : ℕ → ℕ
+clamp255 x = min x 255
+
+pub clamp255_in_bounds : (x : ℕ) → clamp255 x ≤ 255
+clamp255_in_bounds x = omega
+
+pub clamp255_identity : (x : ℕ) → x ≤ 255 → clamp255 x ≡ x
+clamp255_identity x hx = omega
+
+pub clamp255_saturate : (x : ℕ) → 255 ≤ x → clamp255 x ≡ 255
+clamp255_saturate x hx = omega
+
+-- ============================================================================
+-- 5. ACES fitted tone-map rational (scaled integer polynomial model)
+--    num = 251*x^2 + 3*x, den = 243*x^2 + 59*x + 14  (scaled by 100)
+-- ============================================================================
+
+abbrev pub aces_num : ℕ → ℕ
+aces_num x = 251 * (x * x) + 3 * x
+
+abbrev pub aces_den : ℕ → ℕ
+aces_den x = 243 * (x * x) + 59 * x + 14
+
+pub aces_denom_pos : (x : ℕ) → 0 < aces_den x
+aces_denom_pos x = omega
+
+pub aces_num_nonneg : (x : ℕ) → 0 ≤ aces_num x
+aces_num_nonneg x = omega
+
+pub aces_square_le_self : (x : ℕ) → x ≤ 1 → x * x ≤ x
+aces_square_le_self x hx =
+    let p : x * x ≤ 1 * x = mul-le-mul_right x hx in
+    omega p
+
+pub aces_ratio_le_one : (x : ℕ) → x ≤ 1 → aces_num x ≤ aces_den x
+aces_ratio_le_one x hx =
+    let hs : x * x ≤ x = aces_square_le_self x hx in
+    omega (hs, hx)
+
+-- ============================================================================
+-- 6. PBR Schlick Fresnel bounds (Q16 fixed point, S = 65536)
+--    F = f0 + ((S - f0) * t) / S   with 0 <= f0 <= S, 0 <= t <= S
+-- ============================================================================
+
+abbrev pub fresnel_scaled : ℕ → ℕ → ℕ
+fresnel_scaled f0 t = f0 + ((65536 - f0) * t) / 65536
+
+pub fresnel_lower : (f0 t : ℕ) → f0 ≤ 65536 → t ≤ 65536 → f0 ≤ fresnel_scaled f0 t
+fresnel_lower f0 t hf ht = omega
+
+pub fresnel_upper :
+    (f0 t : ℕ) → f0 ≤ 65536 → t ≤ 65536 → fresnel_scaled f0 t ≤ 65536
+fresnel_upper f0 t hf ht =
+    let d : ℕ = 65536 - f0 in
+    let pm : d * t ≤ d * 65536 = mul-le-mul_left d ht in
+    let pmc : d * t ≤ 65536 * d = omega (pm, mul_comm d 65536) in
+    let pd : (d * t) / 65536 ≤ d = div-le_of_le-mul 65536 pmc in
+    omega (pd, hf)
+
+-- ============================================================================
+-- 7. Shadow map 2x2 PCF factor: (b0 + b1 + b2 + b3) * (S/4) in [0, S]
+-- ============================================================================
+
+abbrev pub pcf_factor : ℕ → ℕ → ℕ → ℕ → ℕ
+pcf_factor b0 b1 b2 b3 = (b0 + b1 + b2 + b3) * 16384
+
+abbrev pub pcf_ones : ℕ → ℕ → ℕ → ℕ → ℕ
+pcf_ones b0 b1 b2 b3 = b0 + b1 + b2 + b3
+
+pub pcf_factor_le_full :
+    (b0 b1 b2 b3 : ℕ) → pcf_ones b0 b1 b2 b3 ≤ 4 → pcf_factor b0 b1 b2 b3 ≤ 65536
+pcf_factor_le_full b0 b1 b2 b3 h =
+    let p : (b0 + b1 + b2 + b3) * 16384 ≤ 4 * 16384 = mul-le-mul_right 16384 h in
+    omega p
+
+pub pcf_factor_zero : pcf_factor 0 0 0 0 ≡ 0
+pcf_factor_zero = refl
+
+-- ============================================================================
+-- 8. Normal dot-product clamp (NdotL in [0, S] after max(dot, 0))
+-- ============================================================================
+
+abbrev pub ndotl_clamp : ℕ → ℕ
+ndotl_clamp d = min d 65536
+
+pub ndotl_clamp_bound : (d : ℕ) → ndotl_clamp d ≤ 65536
+ndotl_clamp_bound d = omega
+
+pub ndotl_clamp_identity : (d : ℕ) → d ≤ 65536 → ndotl_clamp d ≡ d
+ndotl_clamp_identity d hd = omega
+
+-- ============================================================================
+-- 9. Translation matrix composition on one axis: T(a) * (T(b) * p) = T(a+b) * p
+-- ============================================================================
+
+abbrev pub tx_apply : ℕ → ℕ → ℕ
+tx_apply t x = x + t
+
+pub translate_compose_point : (a b x : ℕ) → tx_apply a (tx_apply b x) ≡ tx_apply (a + b) x
+translate_compose_point a b x = omega
+
+pub translate_zero_point : (x : ℕ) → tx_apply 0 x ≡ x
+translate_zero_point x = omega
+
+-- ============================================================================
+-- 10. Index bounds guards: triangle indices, RGB24 output, RGBA arena bytes
+-- ============================================================================
+
+pub tri_index_in_bounds : (tri n_tris : ℕ) → tri + 1 ≤ n_tris → 3 * tri + 2 < 3 * n_tris
+tri_index_in_bounds tri n_tris h = omega
+
+pub rgb24_pixel_in_bounds :
+    (w h x y : ℕ) → x < w → y < h → (y * w + x) * 3 + 2 < w * h * 3
+rgb24_pixel_in_bounds w h x y hx hy =
+    let hy1 : y + 1 ≤ h = omega in
+    let step1 : (y + 1) * w ≤ h * w = mul-le-mul_right w hy1 in
+    let step2 : (y + 1) * w ≡ y * w + w = add-mul y 1 w ∙ omega in
+    let step3 : h * w ≡ w * h = mul_comm h w in
+    omega (step1, step2, step3)
+
+pub rgba32_frame_under_cap :
+    (w h max_px : ℕ) → w * h ≤ max_px → max_px * 4 < 18446744073709551616 → w * h * 4 < 18446744073709551616
+rgba32_frame_under_cap w h max_px hp hm = omega
+
+-- ============================================================================
+-- 11. 2x2 box downsample channel average stays within [0, 255]
+-- ============================================================================
+
+pub downsample_box_le_255 :
+    (a b c d : ℕ) → a ≤ 255 → b ≤ 255 → c ≤ 255 → d ≤ 255 → (a + b + c + d) / 4 ≤ 255
+downsample_box_le_255 a b c d ha hb hc hd =
+    let hsum : a + b + c + d ≤ 4 * 255 = omega in
+    div-le_of_le-mul 4 hsum

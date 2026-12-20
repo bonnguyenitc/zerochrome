@@ -1,0 +1,210 @@
+//! 3D triangle rasterizer with backface culling, Lambert + Blinn-Phong lighting, and painter's sort.
+
+use crate::math3d::{Vec3, vec3, sub3, dot3, cross3, normalize3, rotate_xyz, project_point};
+use remotion_animate::fixed::{SCALE, clamp_i64};
+use remotion_render::{Canvas, Rgba, draw_triangle, draw_line};
+
+const CAM_Z_Q16: i64 = 4 * SCALE;
+
+// Normalized top-left-front directional light (-0.4, 0.7, 0.6).
+const LIGHT_X: i64 = -26084;
+const LIGHT_Y: i64 = 45648;
+const LIGHT_Z: i64 = 39127;
+
+// Normalized Blinn-Phong half-vector for view (0, 0, 1) + light.
+const HALF_X: i64 = -14596;
+const HALF_Y: i64 = 25544;
+const HALF_Z: i64 = 58564;
+
+#[derive(Copy, Clone)]
+pub struct Tri3D {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub c: Vec3,
+}
+
+#[derive(Copy, Clone)]
+pub struct ProjTri {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    depth_z: i64,
+    color: Rgba,
+}
+
+#[total]
+fn shade_channel(base: u8, intensity_q16: i64, spec_add: i64) -> u8 {
+    let inten = if intensity_q16 < 0 { 0 } else { intensity_q16 };
+    let lit = ((base as i64) * inten) / SCALE + spec_add;
+    clamp_i64(lit, 0, 255) as u8
+}
+
+#[total]
+pub fn shade_color(base: Rgba, intensity_q16: i64, spec_q16: i64) -> Rgba {
+    let inten = clamp_i64(intensity_q16, 0, 2 * SCALE);
+    let spec_clamped = clamp_i64(spec_q16, 0, SCALE);
+    let spec_add = (spec_clamped * 255) / SCALE;
+    Rgba {
+        r: shade_channel(base.r, inten, spec_add),
+        g: shade_channel(base.g, inten, spec_add),
+        b: shade_channel(base.b, inten, spec_add),
+        a: base.a,
+    }
+}
+
+#[total]
+pub fn empty_proj_tri() -> ProjTri {
+    ProjTri {
+        x0: 0,
+        y0: 0,
+        x1: 0,
+        y1: 0,
+        x2: 0,
+        y2: 0,
+        depth_z: 0,
+        color: Rgba::rgba(0, 0, 0, 0),
+    }
+}
+
+#[total]
+fn compute_face_color(base_color: Rgba, normal: Vec3) -> Rgba {
+    let light_dir = vec3(LIGHT_X, LIGHT_Y, LIGHT_Z);
+    let half_dir = vec3(HALF_X, HALF_Y, HALF_Z);
+    let diff = clamp_i64(dot3(normal, light_dir), 0, SCALE);
+    let ambient: i64 = 16384;
+    let intensity = ambient + (diff * 55705) / SCALE;
+    let s1 = clamp_i64(dot3(normal, half_dir), 0, SCALE);
+    let s2 = (s1 * s1) / SCALE;
+    let s4 = (s2 * s2) / SCALE;
+    let s8 = (s4 * s4) / SCALE;
+    let spec = (s8 * 32768) / SCALE;
+    shade_color(base_color, intensity, spec)
+}
+
+#[total]
+fn build_proj_tri(
+    tri: Tri3D,
+    cx: i32,
+    cy: i32,
+    focal: i64,
+    rx: i64,
+    ry: i64,
+    rz: i64,
+    base_color: Rgba,
+) -> Option<ProjTri> {
+    let ra = rotate_xyz(tri.a, rx, ry, rz);
+    let rb = rotate_xyz(tri.b, rx, ry, rz);
+    let rc = rotate_xyz(tri.c, rx, ry, rz);
+    let raw_n = cross3(sub3(rb, ra), sub3(rc, ra));
+    if raw_n.z <= 0 {
+        return None;
+    }
+    let (x0, y0) = match project_point(vec3(ra.x, ra.y, -ra.z), cx, cy, focal, CAM_Z_Q16) {
+        Some(p) => p,
+        None => return None,
+    };
+    let (x1, y1) = match project_point(vec3(rb.x, rb.y, -rb.z), cx, cy, focal, CAM_Z_Q16) {
+        Some(p) => p,
+        None => return None,
+    };
+    let (x2, y2) = match project_point(vec3(rc.x, rc.y, -rc.z), cx, cy, focal, CAM_Z_Q16) {
+        Some(p) => p,
+        None => return None,
+    };
+    let color = compute_face_color(base_color, normalize3(raw_n));
+    let depth_z = (ra.z + rb.z + rc.z) / 3;
+    Some(ProjTri { x0, y0, x1, y1, x2, y2, depth_z, color })
+}
+
+#[total]
+fn sort_proj_tris(buf: &mut [ProjTri], count: usize) {
+    let lim = if count > buf.len() { buf.len() } else { count };
+    let mut i: usize = 1;
+    while i < lim {
+        let key = buf[i];
+        let mut j = i;
+        while j > 0 && buf[j - 1].depth_z > key.depth_z {
+            buf[j] = buf[j - 1];
+            j -= 1;
+        }
+        buf[j] = key;
+        i += 1;
+    }
+}
+
+#[total]
+fn rasterize_proj_tri(canvas: &mut Canvas<'_>, t: ProjTri, wire_color: Rgba) {
+    draw_triangle(canvas, t.x0, t.y0, t.x1, t.y1, t.x2, t.y2, t.color);
+    if wire_color.a > 0 {
+        draw_line(canvas, t.x0, t.y0, t.x1, t.y1, 1, wire_color);
+        draw_line(canvas, t.x1, t.y1, t.x2, t.y2, 1, wire_color);
+        draw_line(canvas, t.x2, t.y2, t.x0, t.y0, 1, wire_color);
+    }
+}
+
+/// Painter's-sorted triangle rasterizer over caller-owned `proj_buf` (no 32-tri cap).
+/// Requires `proj_buf.len() >= tris.len()`; returns `false` without drawing otherwise.
+#[total]
+pub fn draw_mesh_tris_scratch(
+    canvas: &mut Canvas<'_>,
+    tris: &[Tri3D],
+    cx: i32,
+    cy: i32,
+    scale_q16: i64,
+    rx: i64,
+    ry: i64,
+    rz: i64,
+    base_color: Rgba,
+    wire_color: Rgba,
+    proj_buf: &mut [ProjTri],
+) -> bool {
+    if scale_q16 <= 0 || tris.len() == 0 {
+        return true;
+    }
+    if proj_buf.len() < tris.len() {
+        return false;
+    }
+    let focal = (scale_q16 * 4) / SCALE;
+    if focal <= 0 {
+        return true;
+    }
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < tris.len() {
+        match build_proj_tri(tris[i], cx, cy, focal, rx, ry, rz, base_color) {
+            Some(pt) => {
+                proj_buf[count] = pt;
+                count += 1;
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    sort_proj_tris(proj_buf, count);
+    let mut k: usize = 0;
+    while k < count {
+        rasterize_proj_tri(canvas, proj_buf[k], wire_color);
+        k += 1;
+    }
+    true
+}
+
+#[total]
+pub fn draw_mesh_tris(
+    canvas: &mut Canvas<'_>,
+    tris: &[Tri3D],
+    cx: i32,
+    cy: i32,
+    scale_q16: i64,
+    rx: i64,
+    ry: i64,
+    rz: i64,
+    base_color: Rgba,
+    wire_color: Rgba,
+) {
+    let mut buf: [ProjTri; 256] = [empty_proj_tri(); 256];
+    let _ = draw_mesh_tris_scratch(canvas, tris, cx, cy, scale_q16, rx, ry, rz, base_color, wire_color, &mut buf);
+}

@@ -1,0 +1,119 @@
+# Rattle Mega Showcase (v4) - 640x360 @ 30fps, 150 frames (5.0s)
+# Exercises ALL 7 crates: 3D meshes, AA vector typography, masked media,
+# procedural noise, filmic light leaks, LUT grading, frosted blur, captions, and stereo audio.
+# Render with: ./scripts/render-scene.sh examples/rattle_mega_showcase.rscene
+RSCENE
+CONFIG 640 360 30 150
+
+# ==============================================================================
+# SCENE 1 (0..38): 3D Perspective Grid + Rotating Octahedron + AA Vector Title
+# ==============================================================================
+BG 0 38 10 8 34 3 6 18
+NOISE 0 38 17 5 22 14 68 56 189 248 95
+GLOW 0 38 320 132 230 124 58 237 120
+GLOW 0 38 510 86 150 34 211 238 80
+MESH3D 0 38 4 320 226 120 5 5 56 189 248 56 189 248
+MESH3D 0 38 1 320 124 72 3 5 124 58 237 125 211 252
+VTEXT 2 36 320 242 214 38 248 250 252 3 "RATTLE ENGINE"
+VTEXT 7 31 320 278 262 18 56 189 248 1 "FULL REMOTION PORT"
+LEAK 0 38 11 255 156 76 56 189 248 115
+LUT 0 38 2 22
+
+# ==============================================================================
+# SCENE 2 (38..76): Shaded 3D Cube + Circular Masked Media + Frosted Glass
+# ==============================================================================
+BG 38 38 8 18 40 4 8 20
+GLOW 38 38 164 166 185 124 58 237 125
+GLOW 38 38 460 156 180 16 185 129 110
+CIRCLE 38 38 72 96 142 138 18 36 236 72 153 130 2
+MESH3D 38 38 0 156 172 72 3 4 56 189 248 224 242 254
+BLUR 38 38 304 62 300 212 5
+RECT 38 38 640 62 304 62 300 212 16 12 20 38 178 3
+IMG_MASK 38 38 326 84 326 84 84 84 255 1 3 "examples/assets/logo.ppm"
+RING 38 38 368 126 46 43 52 211 153 165
+VTEXT 38 38 320 14 18 22 248 250 252 1 "3D MESH + MASKED MEDIA"
+VTEXT 41 35 504 94 88 18 52 211 153 3 "Q16.16 3D"
+VTEXT 43 33 504 128 122 14 226 232 240 4 "PAINTER SORT"
+VTEXT 45 31 454 186 182 14 148 163 184 1 "GPU-FREE TELEMETRY"
+BAR 42 34 326 212 256 14 56 189 248 1
+BAR 44 32 326 240 256 14 52 211 153 3
+LUT 38 38 2 18
+
+# ==============================================================================
+# SCENE 3 (76..114): Procedural Noise Plasma + 3D Diamond + Leaks + Filmic LUT
+# ==============================================================================
+BG 76 38 12 10 28 4 14 28
+NOISE 76 38 42 4 24 12 72 14 165 233 175
+GLOW 76 38 320 154 220 245 158 11 95
+MESH3D 76 38 3 320 144 76 2 5 245 158 11 254 240 138
+STAR 76 38 118 148 26 12 6 -4 56 189 248 160
+STAR 76 38 522 148 26 12 6 4 251 146 60 160
+VTEXT 78 36 320 18 22 24 255 251 235 1 "NOISE + LEAKS + LUTS"
+VTEXT 82 32 320 256 238 22 253 224 71 3 "CINEMATIC TEAL ORANGE"
+LEAK 76 38 77 255 140 52 34 211 238 165
+LUT 76 38 1 32
+
+# ==============================================================================
+# SCENE 4 (114..150): Dark Obsidian End Card + Dual 3D Pyramids + LinearDark LUT
+# ==============================================================================
+BG 114 36 7 9 18 2 4 10
+NOISE 114 36 99 5 10 14 28 38 26 78 75
+GLOW 114 36 320 132 230 124 58 237 125
+GLOW 114 36 164 140 140 34 211 238 80
+GLOW 114 36 476 140 140 16 185 129 80
+MESH3D 114 36 4 320 238 120 4 4 124 58 237 124 58 237
+MESH3D 114 36 2 72 156 52 2 5 16 185 129 167 243 208
+MESH3D 114 36 2 568 156 52 2 -5 56 189 248 224 242 254
+BLUR 114 36 136 42 368 226 5
+RECT 114 36 136 76 136 42 368 226 16 10 14 26 190 3
+IMG_MASK 114 36 280 56 280 56 80 80 255 1 3 "examples/assets/logo.ppm"
+RING 114 36 320 96 44 41 124 58 237 185
+VTEXT 117 33 320 176 156 24 248 250 252 3 "100% NATIVE RATTLE"
+VTEXT 120 30 320 218 202 16 56 189 248 1 "ZERO CHROMIUM. ZERO UB."
+VTEXT 124 26 320 246 234 13 167 243 208 4 "7 CRATES / 140+ PROOFS"
+LEAK 114 36 123 167 139 250 34 211 238 95
+LUT 114 36 2 28
+
+# Global timeline progress bar across all 150 frames
+BAR 0 150 16 346 608 6 56 189 248 0
+
+# ==============================================================================
+# TIMED <Captions> TRACK (word-by-word highlighting synced to each scene)
+# ==============================================================================
+CAPTION 0 38 "RATTLE ENGINE FULL REMOTION PORT WITH 3D AND VECTOR FONTS"
+CAPTION 38 76 "SHADED 3D MESHES CIRCULAR MEDIA MASKS AND FROSTED GLASS"
+CAPTION 76 114 "PROCEDURAL NOISE FILMIC LIGHT LEAKS AND CINEMATIC LUTS"
+CAPTION 114 150 "100% NATIVE RATTLE ZERO CHROMIUM ZERO UB!"
+
+# ==============================================================================
+# MULTI-TRACK STEREO 44.1KHZ SOUNDTRACK (0=sine, 1=tri, 2=saw, 3=noise)
+# ==============================================================================
+# Deep sub-bass progression
+AUDIO 0 40 110 110 3800 0 50
+AUDIO 38 40 98 110 3800 0 50
+AUDIO 76 40 131 131 3800 0 50
+AUDIO 114 36 110 110 4200 0 50
+
+# Stereo panned synth arpeggios
+AUDIO 2 12 220 220 2400 1 26
+AUDIO 12 12 330 330 2400 1 74
+AUDIO 22 14 440 440 2500 2 32
+AUDIO 42 12 392 392 2400 1 70
+AUDIO 52 12 523 523 2500 2 30
+AUDIO 62 12 587 587 2400 1 68
+AUDIO 80 12 330 330 2400 1 28
+AUDIO 90 12 494 494 2500 2 72
+AUDIO 100 12 659 659 2500 2 36
+
+# Scene transition sweeps & filtered noise impacts
+AUDIO 34 6 220 880 2800 0 24
+AUDIO 34 6 420 420 1300 3 76
+AUDIO 72 6 260 980 2800 0 76
+AUDIO 72 6 420 420 1300 3 24
+AUDIO 110 6 300 1100 3000 0 50
+AUDIO 110 6 420 420 1400 3 50
+
+# Triumphant final stereo triad chord (A4 + C#5 + E5)
+AUDIO 118 32 440 440 2400 0 32
+AUDIO 120 30 554 554 2200 1 50
+AUDIO 122 28 659 659 2200 1 68

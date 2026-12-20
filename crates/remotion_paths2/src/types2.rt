@@ -1,0 +1,195 @@
+//! Path IR shared by the SVG parser, metrics, rasterizer and shape builders.
+//!
+//! Every coordinate is Q16.16 fixed-point (1 px = 65536). Commands are flat
+//! `Copy` values so callers can store them in page-arena slices of any size.
+
+use crate::math2::{qmul, qsin_turn, qcos_turn, SCALE_Q16};
+
+pub const KIND_MOVE: u8 = 0;
+pub const KIND_LINE: u8 = 1;
+pub const KIND_QUAD: u8 = 2;
+pub const KIND_CUBIC: u8 = 3;
+pub const KIND_CLOSE: u8 = 4;
+
+/// `kind` selects the command; `p` holds Q16.16 coordinates:
+/// Move/Line: `p[0]=x p[1]=y`
+/// Quad: `p[0]=cx p[1]=cy p[2]=x p[3]=y`
+/// Cubic: `p[0]=c1x p[1]=c1y p[2]=c2x p[3]=c2y p[4]=x p[5]=y`
+/// Close: no coordinates.
+#[derive(Copy, Clone)]
+pub struct PCmd {
+    pub kind: u8,
+    pub p: [i64; 8],
+}
+
+#[derive(Copy, Clone)]
+pub struct ParseResult {
+    pub count: usize,
+    pub ok: bool,
+}
+
+#[derive(Copy, Clone)]
+pub struct ShapeOut {
+    pub count: usize,
+    pub width: i64,
+    pub height: i64,
+    pub origin_x: i64,
+    pub origin_y: i64,
+    pub ok: bool,
+}
+
+/// 2D affine transform in Q16.16: x' = a*x + b*y + tx, y' = c*x + d*y + ty.
+#[derive(Copy, Clone)]
+pub struct Affine2 {
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+    pub d: i64,
+    pub tx: i64,
+    pub ty: i64,
+}
+
+#[total]
+pub fn pc_zero() -> PCmd {
+    PCmd { kind: 0, p: [0, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+#[total]
+pub fn pc_move(x: i64, y: i64) -> PCmd {
+    PCmd { kind: KIND_MOVE, p: [x, y, 0, 0, 0, 0, 0, 0] }
+}
+
+#[total]
+pub fn pc_line(x: i64, y: i64) -> PCmd {
+    PCmd { kind: KIND_LINE, p: [x, y, 0, 0, 0, 0, 0, 0] }
+}
+
+#[total]
+pub fn pc_quad(cx: i64, cy: i64, x: i64, y: i64) -> PCmd {
+    PCmd { kind: KIND_QUAD, p: [cx, cy, x, y, 0, 0, 0, 0] }
+}
+
+#[total]
+pub fn pc_cubic(
+    c1x: i64, c1y: i64, c2x: i64, c2y: i64, x: i64, y: i64,
+) -> PCmd {
+    PCmd { kind: KIND_CUBIC, p: [c1x, c1y, c2x, c2y, x, y, 0, 0] }
+}
+
+#[total]
+pub fn pc_close() -> PCmd {
+    PCmd { kind: KIND_CLOSE, p: [0, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+#[total]
+pub fn pc_end_x(c: PCmd) -> i64 {
+    if c.kind == KIND_MOVE || c.kind == KIND_LINE {
+        c.p[0]
+    } else if c.kind == KIND_QUAD {
+        c.p[2]
+    } else if c.kind == KIND_CUBIC {
+        c.p[4]
+    } else {
+        0
+    }
+}
+
+#[total]
+pub fn pc_end_y(c: PCmd) -> i64 {
+    if c.kind == KIND_MOVE || c.kind == KIND_LINE {
+        c.p[1]
+    } else if c.kind == KIND_QUAD {
+        c.p[3]
+    } else if c.kind == KIND_CUBIC {
+        c.p[5]
+    } else {
+        0
+    }
+}
+
+#[total]
+pub fn pc_is_close(c: PCmd) -> bool {
+    c.kind == KIND_CLOSE
+}
+
+#[total]
+pub fn pc_push(out: &mut [PCmd], n: usize, cmd: PCmd) -> (usize, bool) {
+    if n >= out.len() {
+        (n, false)
+    } else {
+        out[n] = cmd;
+        (n + 1, true)
+    }
+}
+
+#[total]
+pub fn pc_push_move(out: &mut [PCmd], n: usize, x: i64, y: i64) -> (usize, bool) {
+    pc_push(out, n, pc_move(x, y))
+}
+
+#[total]
+pub fn pc_push_line(out: &mut [PCmd], n: usize, x: i64, y: i64) -> (usize, bool) {
+    pc_push(out, n, pc_line(x, y))
+}
+
+#[total]
+pub fn pc_push_quad(
+    out: &mut [PCmd], n: usize, cx: i64, cy: i64, x: i64, y: i64,
+) -> (usize, bool) {
+    pc_push(out, n, pc_quad(cx, cy, x, y))
+}
+
+#[total]
+pub fn pc_push_cubic(
+    out: &mut [PCmd], n: usize,
+    c1x: i64, c1y: i64, c2x: i64, c2y: i64, x: i64, y: i64,
+) -> (usize, bool) {
+    pc_push(out, n, pc_cubic(c1x, c1y, c2x, c2y, x, y))
+}
+
+#[total]
+pub fn pc_push_close(out: &mut [PCmd], n: usize) -> (usize, bool) {
+    pc_push(out, n, pc_close())
+}
+
+#[total]
+pub fn affine_identity() -> Affine2 {
+    Affine2 { a: SCALE_Q16, b: 0, c: 0, d: SCALE_Q16, tx: 0, ty: 0 }
+}
+
+#[total]
+pub fn affine_translate(dx: i64, dy: i64) -> Affine2 {
+    Affine2 { a: SCALE_Q16, b: 0, c: 0, d: SCALE_Q16, tx: dx, ty: dy }
+}
+
+#[total]
+pub fn affine_scale(sx: i64, sy: i64) -> Affine2 {
+    Affine2 { a: sx, b: 0, c: 0, d: sy, tx: 0, ty: 0 }
+}
+
+#[total]
+pub fn affine_rotate(angle_turn: i64) -> Affine2 {
+    let s = qsin_turn(angle_turn);
+    let c = qcos_turn(angle_turn);
+    Affine2 { a: c, b: -s, c: s, d: c, tx: 0, ty: 0 }
+}
+
+/// Composes `self` after `other` (apply other first, then self).
+#[total]
+pub fn affine_compose(self_: Affine2, other: Affine2) -> Affine2 {
+    Affine2 {
+        a: qmul(self_.a, other.a) + qmul(self_.b, other.c),
+        b: qmul(self_.a, other.b) + qmul(self_.b, other.d),
+        c: qmul(self_.c, other.a) + qmul(self_.d, other.c),
+        d: qmul(self_.c, other.b) + qmul(self_.d, other.d),
+        tx: qmul(self_.a, other.tx) + qmul(self_.b, other.ty) + self_.tx,
+        ty: qmul(self_.c, other.tx) + qmul(self_.d, other.ty) + self_.ty,
+    }
+}
+
+#[total]
+pub fn affine_apply(m: Affine2, x: i64, y: i64) -> (i64, i64) {
+    let nx = qmul(m.a, x) + qmul(m.b, y) + m.tx;
+    let ny = qmul(m.c, x) + qmul(m.d, y) + m.ty;
+    (nx, ny)
+}

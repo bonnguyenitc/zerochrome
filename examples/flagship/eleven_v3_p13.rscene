@@ -1,0 +1,143 @@
+RSCENE 4
+# ElevenLabs "Eleven v3 (alpha)" P1-P3 Flagship Showcase (nuT-L5Dq1yM)
+# 1280x720 HD @ 30fps, 540 frames (18.00s) @ 124 BPM
+# Exercises: P0 PageArena (default ulimit -s 8192, unclamped BLUR), P1 HarfBuzz/FreeType
+# multi-script typography (Latin/Polish/Greek/Catalan/Arabic RTL/Japanese CJK),
+# P1 pure-Rattle procedural cinema shaders + 124 BPM stereo SCORE, and P2 Unified CLI
+# zero-raw-RGB24 streaming H.264/AAC pipe with --asset-root confinement.
+CONFIG 1280 720 30 540
+
+# ==============================================================================
+# SCENES 01-03 (0..90): Glowing Word-by-Word Hook -> Sparkles -> Wireframe Wash
+# ==============================================================================
+MESH_BG 0 16 0 210 195 255 48
+SPRITE 2 14 640 374 640 360 94 103 0 0 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/h1_control.qoi"
+
+MESH_BG 16 14 0 240 62 178 96
+SPRITE 16 14 640 372 640 360 92 106 0 235 255 0 3 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/h1_whisper.qoi"
+
+MESH_BG 30 14 0 246 196 42 92
+SPRITE 30 14 640 372 640 360 92 106 0 235 255 0 3 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/h1_laugh.qoi"
+
+MESH_BG 44 12 0 46 168 255 96
+SPRITE 44 12 640 372 640 360 92 106 0 235 255 0 3 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/h1_word.qoi"
+
+MESH_BG 56 20 0 216 68 232 105
+SPRITE 56 16 640 370 640 360 92 103 0 215 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/h2_imagined.qoi"
+SPRITE 72 4 640 360 640 356 103 108 0 255 0 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/h2_imagined.qoi"
+SPARKLE 56 20 0 255
+
+# Red-Coral / Magenta-Violet / Electric-Cyan Wash + Sweeping White Wireframe Arcs
+MESH_BG 76 54 1 0 0 0 0
+SPARKLE 76 16 2 185
+FADE 76 6 14 6 26 235 0 1
+
+# ==============================================================================
+# SCENE 04 (90..130): Hairline Outline V3 -> Directional Frosted Glass V3
+# ==============================================================================
+SPRITE 90 12 640 360 640 360 98 104 0 50 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/v3_outline.qoi"
+SPRITE 98 14 640 360 640 360 102 107 0 0 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/v3_hero.qoi"
+SPRITE 112 18 640 360 640 360 107 114 0 255 0 0 2 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/v3_hero.qoi"
+FADE 122 8 12 6 24 0 245 2
+
+# ==============================================================================
+# SCENES 05-08 (130..205): Live PageArena Frosted BLUR + HarfBuzz Glass UI Cards
+# ==============================================================================
+MESH_BG 130 118 2 0 0 0 0
+FADE 130 5 12 6 24 235 0 1
+BLUR 134 28 242 200 796 320 10
+SPRITE 132 16 640 388 640 360 102 114 0 0 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/card_florence_surprised.qoi"
+SPRITE 148 14 640 360 640 356 114 117 0 255 255 0 0 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/card_florence_miserable.qoi"
+SPRITE 162 18 640 370 640 354 94 124 0 220 255 0 2 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/h_delivery.qoi"
+BLUR 182 23 232 194 816 332 10
+SPRITE 180 10 640 384 640 360 104 114 0 0 255 0 3 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/card_blacktooth.qoi"
+SPRITE 190 15 640 360 640 356 114 117 0 255 255 0 0 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/card_blacktooth.qoi"
+
+# ==============================================================================
+# SCENES 09-10 (205..248): HarfBuzz Multi-Script (Greek/Arabic RTL/CJK/Polish)
+# ==============================================================================
+SPRITE 205 43 600 350 680 370 106 116 0 190 220 0 0 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/bg_langs_blur.qoi"
+SPRITE 205 15 640 366 640 360 98 104 0 0 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/h_70_en.qoi"
+SPRITE 220 14 640 360 640 360 104 109 0 255 255 0 0 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/h_70_pl.qoi"
+SPRITE 234 14 640 360 640 360 109 138 0 255 0 0 2 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/h_70_en.qoi"
+
+# ==============================================================================
+# SCENE 11 (248..295): Single Cobalt Orb Splits into 3 Glossy Pinwheel Orbs
+# ==============================================================================
+MESH_BG 248 47 3 0 0 0 0
+ORB 248 16 640 360 640 360 112 138 36 0 0 120 255 0 1
+ORB 264 16 640 360 448 338 96 106 -30 40 1 180 255 0 3
+ORB 264 16 640 360 760 254 96 108 34 120 2 180 255 0 3
+ORB 264 16 640 360 688 514 138 108 40 200 0 255 255 0 3
+ORB 280 15 448 338 438 348 106 110 -28 240 1 255 255 0 0
+ORB 280 15 760 254 768 244 108 112 32 300 2 255 255 0 0
+ORB 280 15 688 514 680 522 108 110 36 20 0 255 255 0 0
+FADE 248 5 14 6 28 220 0 1
+
+# ==============================================================================
+# SCENE 12 (295..345): Frosted-Blur Dark Dialogue Editor (Rory + Alexander)
+# ==============================================================================
+MESH_BG 295 50 2 0 0 0 0
+BLUR 298 40 242 150 796 420 10
+SPRITE 295 16 640 384 640 360 100 110 0 0 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/dlg_stage1.qoi"
+SPRITE 311 13 640 360 640 360 110 112 0 255 255 0 0 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/dlg_stage2.qoi"
+SPRITE 324 13 640 360 640 360 112 114 0 255 255 0 0 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/dlg_stage3.qoi"
+SPRITE 337 8 640 360 640 360 114 10 0 255 0 0 2 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/dlg_stage3.qoi"
+
+# ==============================================================================
+# SCENES 13-17 (345..410): 3D Hexagonal Emotion Radar -> "Built for ..."
+# ==============================================================================
+MESH_BG 345 33 0 142 46 218 82
+HEX_RADAR 345 33 640 360 192
+SPRITE 347 31 640 360 640 360 98 104 0 0 245 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/hex_labels.qoi"
+
+MESH_BG 378 11 0 240 62 178 92
+SPRITE 378 11 640 370 640 360 95 104 0 220 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/bf_quality.qoi"
+MESH_BG 389 11 0 246 196 42 90
+SPRITE 389 11 640 370 640 360 95 104 0 220 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/bf_realism.qoi"
+MESH_BG 400 10 0 56 178 255 96
+SPRITE 400 10 640 370 640 360 95 106 0 220 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/bf_creativity.qoi"
+
+# ==============================================================================
+# SCENES 18-20 (410..452): Left Pinwheel Orb + Right Vertical Emotion Wheel
+# ==============================================================================
+MESH_BG 410 42 0 124 44 196 74
+ORB 410 42 415 360 415 360 158 164 30 15 3 235 255 0 0
+SPRITE 412 10 920 396 920 360 102 102 0 180 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/wheel_laugh.qoi"
+SPRITE 422 10 920 396 920 360 102 102 0 220 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/wheel_cry.qoi"
+SPRITE 432 10 920 396 920 360 102 102 0 220 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/wheel_sneeze.qoi"
+SPRITE 442 10 920 396 920 360 102 102 0 255 0 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/wheel_excited.qoi"
+
+# ==============================================================================
+# SCENES 21-26 (452..495): Jeremiah Frosted Card -> Waveform Bars Over Rain
+# ==============================================================================
+MESH_BG 452 16 2 0 0 0 0
+WAVEFORM 452 16 640 120 680 112 0
+BLUR 454 12 240 284 800 294 10
+SPRITE 452 14 640 448 640 430 104 112 0 0 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/card_jeremiah.qoi"
+SPRITE 466 4 640 430 640 430 112 116 0 255 0 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/card_jeremiah.qoi"
+
+MESH_BG 468 27 4 0 0 0 0
+RAIN 468 27 120 26 175
+WAVEFORM 468 27 640 360 900 290 1
+FADE 490 5 244 246 254 0 255 2
+
+# ==============================================================================
+# SCENES 27-28 (495..540): Feathered Pearl Orb -> Black || ElevenLabs
+# ==============================================================================
+MESH_BG 495 27 5 0 0 0 0
+ORB 495 27 640 296 640 296 205 222 24 30 4 255 255 1 1
+SPARKLE 495 27 1 220
+SPRITE 498 22 640 606 640 594 98 102 0 0 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/outro_tagline.qoi"
+FADE 495 6 244 246 254 255 0 1
+FADE 518 4 247 248 252 0 255 2
+
+MESH_BG 522 18 6 0 0 0 0
+SPRITE 522 10 640 364 640 360 96 102 0 0 255 0 1 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/logo_black_offwhite.qoi"
+SPRITE 532 8 640 360 640 360 102 103 0 255 255 0 0 "/home/antigravity/eleven-v3-rattle/p13_flagship/sprites/logo_black_offwhite.qoi"
+
+# ==============================================================================
+# GLOBAL 35MM ANALOG GRAIN + 100% NATIVE RATTLE 124 BPM STEREO SCORE
+# ==============================================================================
+GRAIN 0 540 3
+SCORE 0 540 124 98

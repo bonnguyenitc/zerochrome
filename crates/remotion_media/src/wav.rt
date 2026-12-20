@@ -1,0 +1,249 @@
+use remotion_render::mix_clamp_i16;
+
+#[derive(Copy, Clone)]
+pub struct WavHeader {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub data_offset: usize,
+    pub total_sample_frames: u32,
+}
+
+#[total]
+fn read_u16_le(bytes: &[u8], off: usize) -> u16 {
+    if off + 1 >= bytes.len() {
+        return 0;
+    }
+    (bytes[off] as u16) | ((bytes[off + 1] as u16) << 8)
+}
+
+#[total]
+fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+    if off + 3 >= bytes.len() {
+        return 0;
+    }
+    (bytes[off] as u32)
+        | ((bytes[off + 1] as u32) << 8)
+        | ((bytes[off + 2] as u32) << 16)
+        | ((bytes[off + 3] as u32) << 24)
+}
+
+#[total]
+fn read_i16_le(bytes: &[u8], off: usize) -> i16 {
+    read_u16_le(bytes, off) as i16
+}
+
+#[total]
+fn tag_eq(bytes: &[u8], off: usize, a: u8, b: u8, c: u8, d: u8) -> bool {
+    off + 3 < bytes.len()
+        && bytes[off] == a
+        && bytes[off + 1] == b
+        && bytes[off + 2] == c
+        && bytes[off + 3] == d
+}
+
+#[derive(Copy, Clone)]
+struct WavScan {
+    found_fmt: bool,
+    found_data: bool,
+    sample_rate: u32,
+    channels: u16,
+    data_offset: usize,
+    data_size: usize,
+}
+
+#[total]
+fn parse_fmt_chunk(bytes: &[u8], payload: usize, chunk_size: usize, scan: WavScan) -> Option<WavScan> {
+    if chunk_size < 16 || payload + 16 > bytes.len() {
+        return None;
+    }
+    let audio_fmt = read_u16_le(bytes, payload);
+    let channels = read_u16_le(bytes, payload + 2);
+    let sample_rate = read_u32_le(bytes, payload + 4);
+    let bits = read_u16_le(bytes, payload + 14);
+    if audio_fmt != 1 || (channels != 1 && channels != 2) || sample_rate == 0 || bits != 16 {
+        return None;
+    }
+    Some(WavScan {
+        found_fmt: true,
+        found_data: scan.found_data,
+        sample_rate,
+        channels,
+        data_offset: scan.data_offset,
+        data_size: scan.data_size,
+    })
+}
+
+#[total]
+fn advance_chunk(len: usize, payload: usize, csize: usize) -> Option<usize> {
+    if payload > len {
+        return None;
+    }
+    let rem = len - payload;
+    if csize > rem {
+        return None;
+    }
+    let pad = csize & 1;
+    if pad > rem - csize {
+        return None;
+    }
+    Some(payload + csize + pad)
+}
+
+#[total]
+pub fn parse_wav_header(bytes: &[u8]) -> Option<WavHeader> {
+    if bytes.len() < 12 || !tag_eq(bytes, 0, b'R', b'I', b'F', b'F') || !tag_eq(bytes, 8, b'W', b'A', b'V', b'E') {
+        return None;
+    }
+    let mut scan = WavScan {
+        found_fmt: false, found_data: false,
+        sample_rate: 0, channels: 0, data_offset: 0, data_size: 0,
+    };
+    let mut pos: usize = 12;
+    while pos + 8 <= bytes.len() && !(scan.found_fmt && scan.found_data) {
+        let csize = read_u32_le(bytes, pos + 4) as usize;
+        let payload = pos + 8;
+        if tag_eq(bytes, pos, b'f', b'm', b't', b' ') {
+            scan = match parse_fmt_chunk(bytes, payload, csize, scan) {
+                Some(s) => s,
+                None => return None,
+            };
+        } else if tag_eq(bytes, pos, b'd', b'a', b't', b'a') {
+            let avail = bytes.len() - payload;
+            scan.data_offset = payload;
+            scan.data_size = if csize < avail { csize } else { avail };
+            scan.found_data = true;
+        }
+        pos = match advance_chunk(bytes.len(), payload, csize) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    if !scan.found_fmt || !scan.found_data {
+        return None;
+    }
+    let frame_bytes = (scan.channels as usize) * 2;
+    let total = if frame_bytes == 0 { 0 } else { (scan.data_size / frame_bytes) as u32 };
+    Some(WavHeader {
+        sample_rate: scan.sample_rate, channels: scan.channels,
+        data_offset: scan.data_offset, total_sample_frames: total,
+    })
+}
+
+#[total]
+fn clamp_i16(v: i64) -> i16 {
+    if v > 32767 {
+        32767
+    } else if v < -32768 {
+        -32768
+    } else {
+        v as i16
+    }
+}
+
+#[total]
+fn read_wav_stereo_sample(wav: &[u8], hdr: WavHeader, idx: u64) -> (i64, i64) {
+    if idx >= (hdr.total_sample_frames as u64) {
+        return (0, 0);
+    }
+    if hdr.channels == 1 {
+        let off = hdr.data_offset + (idx as usize) * 2;
+        let v = read_i16_le(wav, off) as i64;
+        (v, v)
+    } else {
+        let off = hdr.data_offset + (idx as usize) * 4;
+        let l = read_i16_le(wav, off) as i64;
+        let r = read_i16_le(wav, off + 2) as i64;
+        (l, r)
+    }
+}
+
+#[total]
+fn sample_wav_interp(wav: &[u8], hdr: WavHeader, out_s: u64, out_sr: u64) -> (i64, i64) {
+    if out_sr == 0 || hdr.total_sample_frames == 0 {
+        return (0, 0);
+    }
+    let num = out_s * (hdr.sample_rate as u64);
+    let src_idx = num / out_sr;
+    let total = hdr.total_sample_frames as u64;
+    if src_idx >= total {
+        return (0, 0);
+    }
+    let (l0, r0) = read_wav_stereo_sample(wav, hdr, src_idx);
+    let rem = num % out_sr;
+    if rem == 0 || src_idx + 1 >= total {
+        return (l0, r0);
+    }
+    let frac = ((rem * 65536) / out_sr) as i64;
+    let (l1, r1) = read_wav_stereo_sample(wav, hdr, src_idx + 1);
+    (l0 + ((l1 - l0) * frac) / 65536, r0 + ((r1 - r0) * frac) / 65536)
+}
+
+#[derive(Copy, Clone)]
+struct MixParams {
+    out_base: u64,
+    out_sr: u64,
+    count: usize,
+    l_scale: i64,
+    r_scale: i64,
+}
+
+#[total]
+fn mix_wav_samples(wav: &[u8], hdr: WavHeader, p: MixParams, out_stereo: &mut [i16]) {
+    let mut s: usize = 0;
+    while s < p.count {
+        let idx = s * 2;
+        if idx + 1 < out_stereo.len() {
+            let (sl, sr) = sample_wav_interp(wav, hdr, p.out_base + (s as u64), p.out_sr);
+            let l = clamp_i16((sl * p.l_scale) / 5000);
+            let r = clamp_i16((sr * p.r_scale) / 5000);
+            out_stereo[idx] = mix_clamp_i16(out_stereo[idx], l);
+            out_stereo[idx + 1] = mix_clamp_i16(out_stereo[idx + 1], r);
+        }
+        s += 1;
+    }
+}
+
+#[total]
+pub fn mix_wav_frame(
+    wav_bytes: &[u8],
+    start_frame: u32,
+    duration_frames: u32,
+    trim_frames: u32,
+    volume_pct: u32,
+    pan_pct: u32,
+    frame: u32,
+    fps: u32,
+    out_sample_rate: u32,
+    out_stereo: &mut [i16],
+) -> bool {
+    let hdr = match parse_wav_header(wav_bytes) {
+        Some(h) => h,
+        None => return false,
+    };
+    if fps == 0 || out_sample_rate == 0 {
+        return false;
+    }
+    if frame < start_frame || (duration_frames > 0 && (frame - start_frame) >= duration_frames) {
+        return true;
+    }
+    if volume_pct == 0 || hdr.total_sample_frames == 0 {
+        return true;
+    }
+    let spf = (out_sample_rate / fps) as usize;
+    let max_frames = out_stereo.len() / 2;
+    let count = if spf < max_frames { spf } else { max_frames };
+    let vol = if volume_pct > 200 { 200 } else { volume_pct as i64 };
+    let pan = if pan_pct > 100 { 100 } else { pan_pct as i64 };
+    let l_gain = if pan <= 50 { 50 } else { 100 - pan };
+    let r_gain = if pan >= 50 { 50 } else { pan };
+    let src_frame = ((frame - start_frame) as u64) + (trim_frames as u64);
+    let p = MixParams {
+        out_base: src_frame * (spf as u64),
+        out_sr: out_sample_rate as u64,
+        count,
+        l_scale: vol * l_gain,
+        r_scale: vol * r_gain,
+    };
+    mix_wav_samples(wav_bytes, hdr, p, out_stereo);
+    true
+}

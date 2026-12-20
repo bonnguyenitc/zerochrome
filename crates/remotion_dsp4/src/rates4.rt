@@ -1,0 +1,149 @@
+//! Drift-free rational audio sample accounting.
+//!
+//! A timeline frame maps to an exact rational time `frame * fps_den / fps_num`
+//! seconds, so its sample boundary is `floor(frame * sample_rate * fps_den / fps_num)`.
+//! Per-frame sample counts are consecutive boundary differences, which telescope
+//! exactly: summing counts over any frame range equals the end boundary minus the
+//! start boundary with zero cumulative drift.
+
+const U64_MAX: u64 = 18446744073709551615;
+const I64_MAX_U: u64 = 9223372036854775807;
+const I64_MIN_MAG: u64 = 9223372036854775808;
+
+/// Saturating unsigned multiply guarded against overflow.
+#[total]
+fn mul_u64_sat(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        return 0;
+    }
+    if a == 0 {
+        return 0;
+    }
+    if a > U64_MAX / b {
+        return U64_MAX;
+    }
+    a * b
+}
+
+/// Saturating unsigned add guarded against overflow.
+#[total]
+pub fn add_u64_sat(a: u64, b: u64) -> u64 {
+    if b > U64_MAX - a {
+        U64_MAX
+    } else {
+        a + b
+    }
+}
+
+/// Exact positive sample boundary: `floor(frame * sr * den / num)`.
+/// Returns 0 for non-positive frames or a zero fps numerator.
+#[total]
+pub fn sample_boundary(frame: i64, sample_rate: u32, fps_num: u32, fps_den: u32) -> u64 {
+    if frame <= 0 || fps_num == 0 || sample_rate == 0 || fps_den == 0 {
+        return 0;
+    }
+    let f = frame as u64;
+    let sr = sample_rate as u64;
+    let den = fps_den as u64;
+    let num = fps_num as u64;
+    let prod = mul_u64_sat(mul_u64_sat(f, sr), den);
+    prod / num
+}
+
+/// Signed sample boundary using floor division toward negative infinity.
+/// Returns 0 when `fps_num == 0` or `sample_rate == 0`.
+#[total]
+pub fn sample_boundary_signed(frame: i64, sample_rate: u32, fps_num: u32, fps_den: u32) -> i64 {
+    if fps_num == 0 || sample_rate == 0 || fps_den == 0 {
+        return 0;
+    }
+    if frame >= 0 {
+        let b = sample_boundary(frame, sample_rate, fps_num, fps_den);
+        if b > I64_MAX_U {
+            return 9223372036854775807;
+        }
+        return b as i64;
+    }
+    let mag: u64 = if frame == (-9223372036854775807 - 1) {
+        I64_MIN_MAG
+    } else {
+        (-frame) as u64
+    };
+    let prod = mul_u64_sat(mul_u64_sat(mag, sample_rate as u64), fps_den as u64);
+    let num = fps_num as u64;
+    let q = prod / num;
+    let r = prod % num;
+    let fl = if r != 0 { q + 1 } else { q };
+    if fl >= I64_MIN_MAG {
+        -9223372036854775807 - 1
+    } else {
+        -(fl as i64)
+    }
+}
+
+/// Number of output samples belonging to `frame`: `boundary(frame+1) - boundary(frame)`.
+#[total]
+pub fn frame_sample_count(frame: i64, sample_rate: u32, fps_num: u32, fps_den: u32) -> u64 {
+    if frame < 0 || frame == 9223372036854775807 {
+        return 0;
+    }
+    let a = sample_boundary(frame, sample_rate, fps_num, fps_den);
+    let b = sample_boundary(frame + 1, sample_rate, fps_num, fps_den);
+    if b > a {
+        b - a
+    } else {
+        0
+    }
+}
+
+/// Milliseconds to sample index: `floor(ms * sr / 1000)`.
+#[total]
+pub fn ms_to_sample(ms: u64, sample_rate: u32) -> u64 {
+    let n = mul_u64_sat(ms, sample_rate as u64);
+    n / 1000
+}
+
+/// Sample index to milliseconds: `floor(sample * 1000 / sr)`.
+#[total]
+pub fn sample_to_ms(sample: u64, sample_rate: u32) -> u64 {
+    if sample_rate == 0 {
+        return 0;
+    }
+    let n = mul_u64_sat(sample, 1000);
+    n / (sample_rate as u64)
+}
+
+/// Sample index to Q16.16 frame position: `sample * fps_num * 65536 / (sr * fps_den)`.
+#[total]
+pub fn sample_to_frame_q16(sample: u64, sample_rate: u32, fps_num: u32, fps_den: u32) -> i64 {
+    if sample_rate == 0 || fps_den == 0 {
+        return 0;
+    }
+    let denom = mul_u64_sat(sample_rate as u64, fps_den as u64);
+    if denom == 0 {
+        return 0;
+    }
+    let num = mul_u64_sat(mul_u64_sat(sample, fps_num as u64), 65536);
+    let q = num / denom;
+    if q > I64_MAX_U {
+        9223372036854775807
+    } else {
+        q as i64
+    }
+}
+
+/// Frame index to Q16.16 milliseconds: `frame * fps_den * 1000 * 65536 / fps_num`.
+#[total]
+pub fn frame_to_ms_q16(frame: i64, fps_num: u32, fps_den: u32) -> i64 {
+    if frame <= 0 || fps_num == 0 || fps_den == 0 {
+        return 0;
+    }
+    let n = mul_u64_sat(mul_u64_sat(frame as u64, fps_den as u64), 1000);
+    let scaled = mul_u64_sat(n, 65536);
+    let q = scaled / (fps_num as u64);
+    if q > I64_MAX_U {
+        9223372036854775807
+    } else {
+        q as i64
+    }
+}

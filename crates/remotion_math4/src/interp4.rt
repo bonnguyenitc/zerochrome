@@ -1,0 +1,125 @@
+//! Remotion-compatible numeric interpolation with easing, multi-stop keyframes and
+//! extrapolation modes (Q16.16 values/inputs; easing kinds from easing4).
+
+use crate::m4math::{SCALE_Q16, mul_q16_round};
+use crate::easing4::ease_remotion;
+
+pub const EXTRAP_EXTEND: u8 = 0;
+pub const EXTRAP_CLAMP: u8 = 1;
+pub const EXTRAP_IDENTITY: u8 = 2;
+pub const EXTRAP_WRAP: u8 = 3;
+
+#[total]
+fn ratio_q16(num: i64, den: i64) -> i64 {
+    if den == 0 {
+        return 0;
+    }
+    let p = num * SCALE_Q16;
+    let half = den / 2;
+    if p >= 0 {
+        (p + half) / den
+    } else {
+        -(((-p) + half) / den)
+    }
+}
+
+#[total]
+pub fn interpolate_q16_eased(
+    input: i64,
+    in_min: i64,
+    in_max: i64,
+    out_min: i64,
+    out_max: i64,
+    ease_kind: u8,
+    ease_param: i64,
+    left_mode: u8,
+    right_mode: u8,
+) -> i64 {
+    let mut result = input;
+    if result < in_min {
+        if left_mode == EXTRAP_IDENTITY {
+            return result;
+        }
+        if left_mode == EXTRAP_CLAMP {
+            result = in_min;
+        }
+    } else if result > in_max {
+        if right_mode == EXTRAP_IDENTITY {
+            return result;
+        }
+        if right_mode == EXTRAP_CLAMP {
+            result = in_max;
+        }
+    }
+    if out_min == out_max {
+        return out_min;
+    }
+    if in_max == in_min {
+        return out_min;
+    }
+    let t = ratio_q16(result - in_min, in_max - in_min);
+    let eased = ease_remotion(ease_kind, t, ease_param);
+    out_min + mul_q16_round(eased, out_max - out_min)
+}
+
+#[total]
+fn find_segment(input: i64, inputs: &[i64], m: usize) -> usize {
+    let mut i: usize = 1;
+    while i + 1 < m {
+        if inputs[i] >= input {
+            break;
+        }
+        i += 1;
+    }
+    i - 1
+}
+
+#[total]
+fn segment_kind(ease_kinds: &[u8], seg: usize) -> u8 {
+    let n = ease_kinds.len();
+    if n == 0 {
+        0
+    } else if n == 1 {
+        ease_kinds[0]
+    } else if seg < n {
+        ease_kinds[seg]
+    } else {
+        0
+    }
+}
+
+#[total]
+pub fn interpolate_stops_eased(
+    input: i64,
+    inputs: &[i64],
+    outputs: &[i64],
+    ease_kinds: &[u8],
+    ease_param: i64,
+    left_mode: u8,
+    right_mode: u8,
+) -> i64 {
+    let m = if inputs.len() < outputs.len() {
+        inputs.len()
+    } else {
+        outputs.len()
+    };
+    if m == 0 {
+        return 0;
+    }
+    if m == 1 {
+        return outputs[0];
+    }
+    let seg = find_segment(input, inputs, m);
+    let kind = segment_kind(ease_kinds, seg);
+    interpolate_q16_eased(
+        input,
+        inputs[seg],
+        inputs[seg + 1],
+        outputs[seg],
+        outputs[seg + 1],
+        kind,
+        ease_param,
+        left_mode,
+        right_mode,
+    )
+}

@@ -1,0 +1,21 @@
+-- Crate-level formal specifications for remotion_core.
+
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, eqb, leb, ltb, ℕ, ◌%◌, ◌&&◌, ◌-◌, ◌/◌
+
+abbrev pub video_config_valid : ℕ → ℕ → ℕ → ℕ → Bool
+video_config_valid width height fps duration =
+    ltb 0 width && ltb 0 height && ltb 0 fps && ltb 0 duration
+
+abbrev pub seq_local_frame : ℕ → ℕ → ℕ → Option ℕ
+seq_local_frame from dur global =
+    cond (ltb global from) None (cond (ltb (global - from) dur) (Some (global - from)) None)
+
+abbrev pub seq_is_active : ℕ → ℕ → ℕ → Bool
+seq_is_active from dur global =
+    leb from global && ltb (global - from) dur
+
+abbrev pub loop_local_frame : ℕ → ℕ → ℕ → Option ℕ
+loop_local_frame dur times frame =
+    cond (eqb dur 0) None
+      (cond (ltb 0 times && leb times (frame / dur)) None (Some (frame % dur)))

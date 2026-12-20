@@ -1,0 +1,27 @@
+# dockerignore for @remotion-rattle/cloudrun (build context = repository root).
+# BuildKit automatically uses Dockerfile.dockerignore (kept identical) when
+# building with `docker build -f cloud/cloudrun/Dockerfile .`.
+.git
+.gitignore
+node_modules
+**/node_modules
+build/stage0-work
+build/render
+build/render-dsl
+build/render-mega
+build/remotion-rattle.baseline
+build/stage0-crates.manifest
+crates
+p1_harness
+scripts
+specs
+studio
+tests
+tools
+examples
+cloud/lambda
+cloud/tests
+cloud/cloudrun/dist
+cloud/cloudrun/test-out
+**/test-out
+*.log

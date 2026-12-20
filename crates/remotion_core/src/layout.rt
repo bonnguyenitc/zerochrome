@@ -1,0 +1,139 @@
+//! 2D rectangle geometry and deterministic flexbox layout primitives.
+
+#[total]
+fn clamp_to_i32(v: i64) -> i32 {
+    let clamped: i64 = if v < -2147483648 {
+        -2147483648
+    } else if v > 2147483647 {
+        2147483647
+    } else {
+        v
+    };
+    clamped as i32
+}
+
+#[total]
+fn clamp_nonneg_i32(v: i64) -> i32 {
+    let clamped: i64 = if v <= 0 {
+        0
+    } else if v > 2147483647 {
+        2147483647
+    } else {
+        v
+    };
+    clamped as i32
+}
+
+#[derive(Copy, Clone)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    #[total]
+    pub fn new(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        let cw = if w < 0 { 0 } else { w };
+        let ch = if h < 0 { 0 } else { h };
+        Rect { x, y, w: cw, h: ch }
+    }
+
+    #[total]
+    pub fn right(&self) -> i32 {
+        clamp_to_i32((self.x as i64) + (self.w as i64))
+    }
+
+    #[total]
+    pub fn bottom(&self) -> i32 {
+        clamp_to_i32((self.y as i64) + (self.h as i64))
+    }
+
+    #[total]
+    pub fn center_x(&self) -> i32 {
+        clamp_to_i32((self.x as i64) + (self.w as i64) / 2)
+    }
+
+    #[total]
+    pub fn center_y(&self) -> i32 {
+        clamp_to_i32((self.y as i64) + (self.h as i64) / 2)
+    }
+
+    #[total]
+    pub fn inset(&self, pad_x: i32, pad_y: i32) -> Rect {
+        let nx = clamp_to_i32((self.x as i64) + (pad_x as i64));
+        let ny = clamp_to_i32((self.y as i64) + (pad_y as i64));
+        let nw = clamp_nonneg_i32((self.w as i64) - 2 * (pad_x as i64));
+        let nh = clamp_nonneg_i32((self.h as i64) - 2 * (pad_y as i64));
+        Rect::new(nx, ny, nw, nh)
+    }
+
+    #[total]
+    pub fn intersect(&self, other: Rect) -> Rect {
+        let ax1 = self.x as i64;
+        let ay1 = self.y as i64;
+        let ax2 = ax1 + (self.w as i64);
+        let ay2 = ay1 + (self.h as i64);
+        let bx1 = other.x as i64;
+        let by1 = other.y as i64;
+        let bx2 = bx1 + (other.w as i64);
+        let by2 = by1 + (other.h as i64);
+        let x1 = if ax1 > bx1 { ax1 } else { bx1 };
+        let y1 = if ay1 > by1 { ay1 } else { by1 };
+        let x2 = if ax2 < bx2 { ax2 } else { bx2 };
+        let y2 = if ay2 < by2 { ay2 } else { by2 };
+        let w = clamp_nonneg_i32(x2 - x1);
+        let h = clamp_nonneg_i32(y2 - y1);
+        Rect::new(clamp_to_i32(x1), clamp_to_i32(y1), w, h)
+    }
+}
+
+#[total]
+pub fn flex_row_item(container: Rect, count: u32, gap: i32, index: u32) -> Rect {
+    if count == 0 || index >= count {
+        return Rect::new(container.x, container.y, 0, container.h);
+    }
+    let count_i = count as i64;
+    let gap_i = gap as i64;
+    let raw_gap = gap_i * (count_i - 1);
+    let total_gap = if raw_gap < 0 { 0 } else { raw_gap };
+    let raw_avail = (container.w as i64) - total_gap;
+    let avail_w = if raw_avail < 0 { 0 } else { raw_avail };
+    let item_w = if count_i == 0 { 0 } else { avail_w / count_i };
+    let item_x = (container.x as i64) + (index as i64) * (item_w + gap_i);
+    Rect::new(
+        clamp_to_i32(item_x),
+        container.y,
+        clamp_nonneg_i32(item_w),
+        container.h,
+    )
+}
+
+#[total]
+pub fn flex_col_item(container: Rect, count: u32, gap: i32, index: u32) -> Rect {
+    if count == 0 || index >= count {
+        return Rect::new(container.x, container.y, container.w, 0);
+    }
+    let count_i = count as i64;
+    let gap_i = gap as i64;
+    let raw_gap = gap_i * (count_i - 1);
+    let total_gap = if raw_gap < 0 { 0 } else { raw_gap };
+    let raw_avail = (container.h as i64) - total_gap;
+    let avail_h = if raw_avail < 0 { 0 } else { raw_avail };
+    let item_h = if count_i == 0 { 0 } else { avail_h / count_i };
+    let item_y = (container.y as i64) + (index as i64) * (item_h + gap_i);
+    Rect::new(
+        container.x,
+        clamp_to_i32(item_y),
+        container.w,
+        clamp_nonneg_i32(item_h),
+    )
+}
+
+#[total]
+pub fn center_in(container: Rect, child_w: i32, child_h: i32) -> Rect {
+    let cx = (container.x as i64) + ((container.w as i64) - (child_w as i64)) / 2;
+    let cy = (container.y as i64) + ((container.h as i64) - (child_h as i64)) / 2;
+    Rect::new(clamp_to_i32(cx), clamp_to_i32(cy), child_w, child_h)
+}

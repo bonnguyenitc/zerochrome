@@ -1,0 +1,558 @@
+//! SVG parse/serialize round-trip cases and arc-length metric tests.
+
+use crate::hbuf::{
+    bytes_ptr, i64_ptr, pcms_ptr, segs_ptr, t_flush, t_pair_i, t_pair_is,
+    t_pair_s, txt_new,
+};
+use remotion_paths2::{
+    abs_i64, affine_compose, affine_scale, affine_translate, build_arc_lut, evolve_path,
+    flatten_path, get_path_length, get_point_at_length, get_tangent_at_length, interpolate_path,
+    lut_point_at_length, make_circle, parse_svg_d, qmul, serialize_svg_d, transform_path,
+    warp_path_bilinear, warp_points, FlattenResult, ParseResult, PCmd, Seg2, SCALE_Q16,
+    DEFAULT_FLATTEN_TOL_Q16,
+};
+use std::arena::{view_mut, PageArena};
+
+fn svg_max_diff(c1: &[PCmd], c2: &[PCmd]) -> i64 {
+    let mut maxd: i64 = if c1.len() == c2.len() { 0 } else { 1000000000 };
+    let n = if c1.len() < c2.len() { c1.len() } else { c2.len() };
+    let mut i: usize = 0;
+    while i < n {
+        if c1[i].kind != c2[i].kind {
+            maxd = 1000000000;
+        }
+        let mut k: usize = 0;
+        while k < 8 {
+            let d = abs_i64(c1[i].p[k] - c2[i].p[k]);
+            if d > maxd {
+                maxd = d;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    maxd
+}
+
+fn svg_pt_diff(
+    segs: &[Seg2], f1: FlattenResult, segs2: &[Seg2], f2: FlattenResult,
+) -> i64 {
+    if !f1.ok || !f2.ok || f1.count == 0 || f2.count == 0 {
+        return -1;
+    }
+    let mut maxd: i64 = 0;
+    let mut a = [0i64; 2];
+    let mut b = [0i64; 2];
+    let mut k: usize = 0;
+    while k <= 4 {
+        let frac = if k == 4 { SCALE_Q16 } else { ((k as i64) * SCALE_Q16) / 4 };
+        let l1 = qmul(f1.total_len, frac);
+        let l2 = qmul(f2.total_len, frac);
+        let ok1 = get_point_at_length(segs, f1.count, f1.total_len, l1, &mut a);
+        let ok2 = get_point_at_length(segs2, f2.count, f2.total_len, l2, &mut b);
+        if !ok1 || !ok2 {
+            return -1;
+        }
+        let dx = abs_i64(a[0] - b[0]);
+        let dy = abs_i64(a[1] - b[1]);
+        if dx > maxd { maxd = dx; }
+        if dy > maxd { maxd = dy; }
+        k += 1;
+    }
+    maxd
+}
+
+fn svg_case(
+    idx: u32, d: &[u8], cmds: &mut [PCmd], cmds2: &mut [PCmd],
+    segs: &mut [Seg2], segs2: &mut [Seg2], sbuf: &mut [u8],
+) {
+    let r1 = parse_svg_d(d, cmds);
+    let mut t = txt_new();
+    t_pair_i(&mut t, b"svg", idx as i64);
+    if !r1.ok {
+        t_pair_i(&mut t, b"parse", 0); t_flush(&mut t); return;
+    }
+    let c1: &[PCmd] = cmds.split_at(r1.count).0;
+    let slen = serialize_svg_d(c1, sbuf);
+    if slen == 0 {
+        t_pair_i(&mut t, b"parse", 1); t_pair_i(&mut t, b"ser", 0); t_flush(&mut t); return;
+    }
+    let sb: &[u8] = sbuf.split_at(slen).0;
+    let r2 = parse_svg_d(sb, cmds2);
+    if !r2.ok {
+        t_pair_i(&mut t, b"parse", 1); t_pair_i(&mut t, b"ser", 1);
+        t_pair_i(&mut t, b"round", 0); t_flush(&mut t); return;
+    }
+    let c2: &[PCmd] = cmds2.split_at(r2.count).0;
+    let maxd = svg_max_diff(c1, c2);
+    let f1 = flatten_path(c1, segs, DEFAULT_FLATTEN_TOL_Q16);
+    let f2 = flatten_path(c2, segs2, DEFAULT_FLATTEN_TOL_Q16);
+    let ptd = svg_pt_diff(segs, f1, segs2, f2);
+    t_pair_i(&mut t, b"parse", 1);
+    t_pair_i(&mut t, b"ser", 1);
+    t_pair_i(&mut t, b"round", 1);
+    t_pair_i(&mut t, b"cnt", r1.count as i64);
+    t_pair_i(&mut t, b"rcnt", r2.count as i64);
+    t_pair_i(&mut t, b"serlen", slen as i64);
+    t_pair_i(&mut t, b"maxd", maxd);
+    t_pair_i(&mut t, b"len1", f1.total_len);
+    t_pair_i(&mut t, b"len2", f2.total_len);
+    t_pair_i(&mut t, b"ptd", ptd);
+    t_pair_i(&mut t, b"closed", f1.closed_count as i64);
+    t_flush(&mut t);
+}
+
+fn svg_cases_a(
+    cmds: &mut [PCmd], cmds2: &mut [PCmd], segs: &mut [Seg2], segs2: &mut [Seg2],
+    sbuf: &mut [u8],
+) {
+    svg_case(1, b"M 10 10 L 100 10 L 100 100 L 10 100 Z", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(2, b"m 10,10 l 90,0 l 0,90 l -90,0 z", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(3, b"M 10 20 40 50 70 80", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(4, b"m 5 5 20 0 0 20 -20 0 z", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(5, b"M 10 10 H 100 V 100 H 10 Z", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(6, b"m 10 10 h 90 v 90 h -90 z", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(7, b"M10 80 C 40 10, 65 10, 95 80 S 150 150, 180 80", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(8, b"m10 80 c 30 -70 55 -70 85 0 s 55 70 85 0", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(9, b"M10 80 Q 52.5 10, 95 80 T 180 80", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(10, b"m10 80 q 42.5 -70 85 0 t 85 0", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(11, b"M10 10 L40 10 L40 40 L10 40 Z M60 10 L90 10 L90 40 L60 40 Z", cmds, cmds2, segs, segs2, sbuf);
+}
+
+fn svg_cases_b(
+    cmds: &mut [PCmd], cmds2: &mut [PCmd], segs: &mut [Seg2], segs2: &mut [Seg2],
+    sbuf: &mut [u8],
+) {
+    svg_case(12, b"M 10 10 L 50 10 Q 70 10 70 30 T 50 50 C 50 70 20 70 20 50 S 5 30 20 30 H 30 V 20 A 10 10 0 0 1 40 20 Z", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(13, b"M 100 100 A 50 50 0 0 1 150 150", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(14, b"M 100 50 A 50 30 0 1 0 0 50", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(15, b"M 100 100 a 40 20 30 1 1 60 -20", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(16, b"M 50 50 A 25 25 0 0 0 50 100", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(17, b"M.5.5L10.25 20.75Q30.5 40.5 50.25 60.75Z", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(18, b"M 10. 20. L 30.5 40. Z", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(19, b"M 1e1 2e1 L 1.5e2 2.5e2 C 3e1 4e1 5e1 6e1 7e1 8e1 Z", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(20, b"M1.5e-2 2.5e-2 L3e-1 4E-1", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(21, b"M0 0 A10 10 0 0 1 20 0 10 10 0 0 0 40 0", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(22, b"M10-20L30-40-50-60z", cmds, cmds2, segs, segs2, sbuf);
+}
+
+fn svg_cases_c(
+    cmds: &mut [PCmd], cmds2: &mut [PCmd], segs: &mut [Seg2], segs2: &mut [Seg2],
+    sbuf: &mut [u8],
+) {
+    svg_case(23, b"M+10+20L+30+40", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(24, b"M 0 , 0  L 10 , 10  C 10 , 20  20 , 20  30 , 10", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(25, b"M0 0 L20 0 L20 20 Z M40 40 L60 40 L60 60 Z", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(26, b"M10 10 L30 10 L30 30 Z m10 0 l20 0 l0 20 z", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(27, b"M 150 100 A 50 50 0 1 1 149.5 100", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(28, b"M30 50 A 80 40 -20 0 1 90 70", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(29, b"M 0 0 C 0 100 100 100 100 0 C 100 -100 200 -100 200 0", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(30, b"M 10 200 Q 100 -50 190 200 Q 280 450 370 200 Z", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(31, b"M 0 0 L 10 0 L 10 10 Z m 5 5 l 10 0 l 0 10 z", cmds, cmds2, segs, segs2, sbuf);
+    svg_case(32, b"M 20 20 a 15 25 60 0 0 30 10 l 5 5 h 10 v -10 z", cmds, cmds2, segs, segs2, sbuf);
+}
+
+fn bad_case(idx: u32, d: &[u8], cmds: &mut [PCmd]) {
+    let r = parse_svg_d(d, cmds);
+    let mut t = txt_new();
+    t_pair_i(&mut t, b"bad", idx as i64);
+    if r.ok {
+        t_pair_i(&mut t, b"ok", 1);
+    } else {
+        t_pair_i(&mut t, b"ok", 0);
+    }
+    t_flush(&mut t);
+}
+
+pub fn run_svg_roundtrip(arena: &mut PageArena) {
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 8192), 8192) };
+    let cmds2 = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 8192), 8192) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 65536), 65536) };
+    let segs2 = unsafe { view_mut::<Seg2>(segs_ptr(arena, 65536), 65536) };
+    let sbuf = unsafe { view_mut::<u8>(bytes_ptr(arena, 65536), 65536) };
+    svg_cases_a(cmds, cmds2, segs, segs2, sbuf);
+    svg_cases_b(cmds, cmds2, segs, segs2, sbuf);
+    svg_cases_c(cmds, cmds2, segs, segs2, sbuf);
+    bad_case(1, b"", cmds);
+    bad_case(2, b"L 10 10", cmds);
+    bad_case(3, b"M 10", cmds);
+    bad_case(4, b"M 10 10 L", cmds);
+    bad_case(5, b"M 10 10 X 20 20", cmds);
+    bad_case(6, b"M 0 0 L 1e 2", cmds);
+    bad_case(7, b"M 0 0 A 10 10 0 2 0 20 20", cmds);
+    bad_case(8, b"M 0 0 Z 10 10", cmds);
+}
+
+fn metric_line(arena: &mut PageArena) {
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 4096), 4096) };
+    let r = parse_svg_d(b"M 10 20 L 110 20", cmds);
+    let mut t = txt_new();
+    t_pair_s(&mut t, b"case", b"line");
+    if !r.ok {
+        t_pair_i(&mut t, b"ok", 0);
+        t_flush(&mut t);
+        return;
+    }
+    let c: &[PCmd] = cmds.split_at(r.count).0;
+    let f = flatten_path(c, segs, DEFAULT_FLATTEN_TOL_Q16);
+    let half = qmul(f.total_len, 32768);
+    let mut xy = [0i64; 2];
+    let mut tn = [0i64; 2];
+    get_point_at_length(segs, f.count, f.total_len, half, &mut xy);
+    get_tangent_at_length(segs, f.count, f.total_len, half, &mut tn);
+    t_pair_i(&mut t, b"len", f.total_len);
+    t_pair_i(&mut t, b"px", xy[0]);
+    t_pair_i(&mut t, b"py", xy[1]);
+    t_pair_i(&mut t, b"tx", tn[0]);
+    t_pair_i(&mut t, b"ty", tn[1]);
+    t_pair_i(&mut t, b"ok", 1);
+    t_flush(&mut t);
+}
+
+fn metric_rect(arena: &mut PageArena) {
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 4096), 4096) };
+    let r = parse_svg_d(b"M 0 0 L 200 0 L 200 100 L 0 100 Z", cmds);
+    let mut t = txt_new();
+    t_pair_s(&mut t, b"case", b"rect");
+    if !r.ok {
+        t_pair_i(&mut t, b"ok", 0);
+        t_flush(&mut t);
+        return;
+    }
+    let c: &[PCmd] = cmds.split_at(r.count).0;
+    let f = flatten_path(c, segs, DEFAULT_FLATTEN_TOL_Q16);
+    let mut xy = [0i64; 2];
+    let mut k: usize = 0;
+    while k <= 4 {
+        let frac = ((k as i64) * SCALE_Q16) / 4;
+        get_point_at_length(segs, f.count, f.total_len, qmul(f.total_len, frac), &mut xy);
+        t_pair_is(&mut t, b"x", b'0' + (k as u8), xy[0]);
+        t_pair_is(&mut t, b"y", b'0' + (k as u8), xy[1]);
+        k += 1;
+    }
+    let fr: [i64; 3] = [6554, 26214, 49152];
+    let mut tn = [0i64; 2];
+    let mut j: usize = 0;
+    while j < 3 {
+        get_tangent_at_length(segs, f.count, f.total_len, qmul(f.total_len, fr[j]), &mut tn);
+        t_pair_is(&mut t, b"tx", b'0' + (j as u8), tn[0]);
+        t_pair_is(&mut t, b"ty", b'0' + (j as u8), tn[1]);
+        j += 1;
+    }
+    t_pair_i(&mut t, b"len", f.total_len);
+    t_pair_i(&mut t, b"ok", 1);
+    t_flush(&mut t);
+}
+
+fn metric_circle(arena: &mut PageArena) {
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 16384), 16384) };
+    let cx = 128 * SCALE_Q16;
+    let cy = 128 * SCALE_Q16;
+    let rrad = 80 * SCALE_Q16;
+    let so = make_circle(cmds, cx, cy, rrad);
+    let mut t = txt_new();
+    t_pair_s(&mut t, b"case", b"circle");
+    if !so.ok {
+        t_pair_i(&mut t, b"ok", 0);
+        t_flush(&mut t);
+        return;
+    }
+    let c: &[PCmd] = cmds.split_at(so.count).0;
+    let f = flatten_path(c, segs, DEFAULT_FLATTEN_TOL_Q16);
+    let mut xy = [0i64; 2];
+    let fr: [i64; 4] = [0, 16384, 32768, 49152];
+    let mut k: usize = 0;
+    while k < 4 {
+        get_point_at_length(segs, f.count, f.total_len, qmul(f.total_len, fr[k]), &mut xy);
+        t_pair_is(&mut t, b"x", b'0' + (k as u8), xy[0]);
+        t_pair_is(&mut t, b"y", b'0' + (k as u8), xy[1]);
+        k += 1;
+    }
+    let mut tn = [0i64; 2];
+    get_tangent_at_length(segs, f.count, f.total_len, 0, &mut tn);
+    t_pair_i(&mut t, b"tx0", tn[0]);
+    t_pair_i(&mut t, b"ty0", tn[1]);
+    get_tangent_at_length(segs, f.count, f.total_len, qmul(f.total_len, 32768), &mut tn);
+    t_pair_i(&mut t, b"tx1", tn[0]);
+    t_pair_i(&mut t, b"ty1", tn[1]);
+    t_pair_i(&mut t, b"len", f.total_len);
+    t_pair_i(&mut t, b"cnt", so.count as i64);
+    t_pair_i(&mut t, b"w", so.width);
+    t_pair_i(&mut t, b"h", so.height);
+    t_pair_i(&mut t, b"ox", so.origin_x);
+    t_pair_i(&mut t, b"oy", so.origin_y);
+    t_pair_i(&mut t, b"ok", 1);
+    t_flush(&mut t);
+}
+
+fn metric_lut(arena: &mut PageArena) {
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 16384), 16384) };
+    let xs = unsafe { view_mut::<i64>(i64_ptr(arena, 16384), 16384) };
+    let ys = unsafe { view_mut::<i64>(i64_ptr(arena, 16384), 16384) };
+    let lens = unsafe { view_mut::<i64>(i64_ptr(arena, 16384), 16384) };
+    let so = make_circle(cmds, 100 * SCALE_Q16, 100 * SCALE_Q16, 60 * SCALE_Q16);
+    let mut t = txt_new();
+    t_pair_s(&mut t, b"case", b"lut");
+    if !so.ok {
+        t_pair_i(&mut t, b"ok", 0); t_flush(&mut t); return;
+    }
+    let c: &[PCmd] = cmds.split_at(so.count).0;
+    let f = flatten_path(c, segs, DEFAULT_FLATTEN_TOL_Q16);
+    let info = build_arc_lut(segs, f.count, xs, ys, lens);
+    let mut viol: i64 = 0;
+    let mut i: usize = 1;
+    while i < info.count {
+        let d = lens[i - 1] - lens[i];
+        if d > viol { viol = d; }
+        i += 1;
+    }
+    let mut maxd: i64 = 0;
+    let mut a = [0i64; 2];
+    let mut b = [0i64; 2];
+    let fr: [i64; 3] = [16384, 32768, 49152];
+    let mut k: usize = 0;
+    while k < 3 && info.ok {
+        let l = qmul(f.total_len, fr[k]);
+        lut_point_at_length(xs, ys, lens, info.count, l, &mut a);
+        get_point_at_length(segs, f.count, f.total_len, l, &mut b);
+        let dx = abs_i64(a[0] - b[0]); let dy = abs_i64(a[1] - b[1]);
+        if dx > maxd { maxd = dx; } if dy > maxd { maxd = dy; }
+        k += 1;
+    }
+    t_pair_i(&mut t, b"count", info.count as i64);
+    t_pair_i(&mut t, b"viol", viol);
+    t_pair_i(&mut t, b"maxd", maxd);
+    t_pair_i(&mut t, b"ok", 1);
+    t_flush(&mut t);
+}
+
+fn max_of(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+fn metric_evolve(arena: &mut PageArena) {
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let out = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 4096), 4096) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 16384), 16384) };
+    let segs2 = unsafe { view_mut::<Seg2>(segs_ptr(arena, 16384), 16384) };
+    let so = make_circle(cmds, 128 * SCALE_Q16, 128 * SCALE_Q16, 70 * SCALE_Q16);
+    let mut t = txt_new();
+    t_pair_s(&mut t, b"case", b"evolve");
+    if !so.ok {
+        t_pair_i(&mut t, b"ok", 0);
+        t_flush(&mut t);
+        return;
+    }
+    let c: &[PCmd] = cmds.split_at(so.count).0;
+    let f = flatten_path(c, segs, DEFAULT_FLATTEN_TOL_Q16);
+    let l0 = qmul(f.total_len, 16384);
+    let l1 = qmul(f.total_len, 49152);
+    let mut p0 = [0i64; 2];
+    let mut p1 = [0i64; 2];
+    get_point_at_length(segs, f.count, f.total_len, l0, &mut p0);
+    get_point_at_length(segs, f.count, f.total_len, l1, &mut p1);
+    let cnt = evolve_path(c, segs, 16384, 49152, out);
+    if cnt == 0 {
+        t_pair_i(&mut t, b"ok", 0);
+        t_flush(&mut t);
+        return;
+    }
+    let o: &[PCmd] = out.split_at(cnt).0;
+    let f2 = flatten_path(o, segs2, DEFAULT_FLATTEN_TOL_Q16);
+    let mut q0 = [0i64; 2];
+    let mut q1 = [0i64; 2];
+    get_point_at_length(segs2, f2.count, f2.total_len, 0, &mut q0);
+    get_point_at_length(segs2, f2.count, f2.total_len, f2.total_len, &mut q1);
+    let sd = max_of(abs_i64(p0[0] - q0[0]), abs_i64(p0[1] - q0[1]));
+    let ed = max_of(abs_i64(p1[0] - q1[0]), abs_i64(p1[1] - q1[1]));
+    t_pair_i(&mut t, b"total", f.total_len);
+    t_pair_i(&mut t, b"target", qmul(f.total_len, 32768));
+    t_pair_i(&mut t, b"elen", f2.total_len);
+    t_pair_i(&mut t, b"cnt", cnt as i64);
+    t_pair_i(&mut t, b"sd", sd);
+    t_pair_i(&mut t, b"ed", ed);
+    t_pair_i(&mut t, b"ok", 1);
+    t_flush(&mut t);
+}
+
+fn max_diff_pairs(a: &[PCmd], b: &[PCmd], n: usize) -> i64 {
+    let mut maxd: i64 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let mut k: usize = 0;
+        while k < 8 {
+            let d = abs_i64(a[i].p[k] - b[i].p[k]);
+            if d > maxd { maxd = d; }
+            k += 1;
+        }
+        i += 1;
+    }
+    maxd
+}
+
+fn last_xy(cmds: &[PCmd], n: usize) -> (i64, i64) {
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        if cmds[i].kind == 1 || cmds[i].kind == 0 {
+            return (cmds[i].p[0], cmds[i].p[1]);
+        }
+    }
+    (0, 0)
+}
+
+fn metric_interp_same(arena: &mut PageArena) {
+    let a = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let b = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let out = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 4096), 4096) };
+    let segs2 = unsafe { view_mut::<Seg2>(segs_ptr(arena, 4096), 4096) };
+    let ra = parse_svg_d(b"M 20 20 L 100 20 L 100 100 L 20 100 Z", a);
+    let rb = parse_svg_d(b"M 40 40 L 160 40 L 160 160 L 40 160 Z", b);
+    let mut t = txt_new();
+    t_pair_s(&mut t, b"case", b"interp_same");
+    if !ra.ok || !rb.ok {
+        t_pair_i(&mut t, b"ok", 0);
+        t_flush(&mut t);
+        return;
+    }
+    let ca: &[PCmd] = a.split_at(ra.count).0;
+    let cb: &[PCmd] = b.split_at(rb.count).0;
+    let n0 = interpolate_path(ca, cb, 0, segs, segs2, out);
+    let d0 = if n0 == ra.count { max_diff_pairs(out, ca, ra.count) } else { -1 };
+    let n1 = interpolate_path(ca, cb, 32768, segs, segs2, out);
+    let midx = if n1 == ra.count { out[0].p[0] } else { -1 };
+    let n2 = interpolate_path(ca, cb, SCALE_Q16, segs, segs2, out);
+    let d2 = if n2 == rb.count { max_diff_pairs(out, cb, rb.count) } else { -1 };
+    t_pair_i(&mut t, b"n0", n0 as i64);
+    t_pair_i(&mut t, b"d0", d0);
+    t_pair_i(&mut t, b"n1", n1 as i64);
+    t_pair_i(&mut t, b"midx", midx);
+    t_pair_i(&mut t, b"midxe", 30 * SCALE_Q16);
+    t_pair_i(&mut t, b"n2", n2 as i64);
+    t_pair_i(&mut t, b"d2", d2);
+    t_pair_i(&mut t, b"ok", 1);
+    t_flush(&mut t);
+}
+
+fn metric_interp_resample(arena: &mut PageArena) {
+    let a = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let b = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 256), 256) };
+    let out = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 4096), 4096) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 8192), 8192) };
+    let segs2 = unsafe { view_mut::<Seg2>(segs_ptr(arena, 8192), 8192) };
+    let ra = parse_svg_d(b"M 20 20 L 100 20 L 100 100 L 20 100 Z", a);
+    let sb = make_circle(b, 60 * SCALE_Q16, 60 * SCALE_Q16, 45 * SCALE_Q16);
+    let mut t = txt_new();
+    t_pair_s(&mut t, b"case", b"interp_resample");
+    if !ra.ok || !sb.ok {
+        t_pair_i(&mut t, b"ok", 0);
+        t_flush(&mut t);
+        return;
+    }
+    let ca: &[PCmd] = a.split_at(ra.count).0;
+    let cb: &[PCmd] = b.split_at(sb.count).0;
+    let ts: [i64; 3] = [0, 32768, SCALE_Q16];
+    let mut k: usize = 0;
+    while k < 3 {
+        let n = interpolate_path(ca, cb, ts[k], segs, segs2, out);
+        if n == 0 {
+            t_pair_i(&mut t, b"ok", 0);
+            t_flush(&mut t);
+            return;
+        }
+        let (lx, ly) = last_xy(out, n);
+        let s = b'0' + (k as u8);
+        t_pair_is(&mut t, b"n", s, n as i64);
+        t_pair_is(&mut t, b"fx", s, out[0].p[0]);
+        t_pair_is(&mut t, b"fy", s, out[0].p[1]);
+        t_pair_is(&mut t, b"lx", s, lx);
+        t_pair_is(&mut t, b"ly", s, ly);
+        k += 1;
+    }
+    t_pair_i(&mut t, b"ok", 1);
+    t_flush(&mut t);
+}
+
+fn metric_transform(arena: &mut PageArena) {
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let out = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let r = parse_svg_d(b"M 0 0 L 100 0 L 100 100 L 0 100 Z", cmds);
+    let mut t = txt_new();
+    t_pair_s(&mut t, b"case", b"transform");
+    if !r.ok {
+        t_pair_i(&mut t, b"ok", 0);
+        t_flush(&mut t);
+        return;
+    }
+    let c: &[PCmd] = cmds.split_at(r.count).0;
+    let m = affine_compose(
+        affine_translate(100 * SCALE_Q16, 50 * SCALE_Q16),
+        affine_scale(2 * SCALE_Q16, 2 * SCALE_Q16),
+    );
+    let n = transform_path(c, m, out);
+    let mut i: usize = 0;
+    while i < 3 && i < n {
+        let s = b'0' + (i as u8);
+        t_pair_is(&mut t, b"x", s, out[i].p[0]);
+        t_pair_is(&mut t, b"y", s, out[i].p[1]);
+        i += 1;
+    }
+    t_pair_i(&mut t, b"n", n as i64);
+    t_pair_i(&mut t, b"ok", 1);
+    t_flush(&mut t);
+}
+
+fn metric_warp(arena: &mut PageArena) {
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let out = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let r = parse_svg_d(b"M 0 0 L 100 0 L 100 100 L 0 100 Z", cmds);
+    let quad: [i64; 8] = [
+        10 * SCALE_Q16, 10 * SCALE_Q16, 210 * SCALE_Q16, 10 * SCALE_Q16,
+        230 * SCALE_Q16, 210 * SCALE_Q16, 10 * SCALE_Q16, 230 * SCALE_Q16,
+    ];
+    let q: &[i64] = quad.split_at(8).0;
+    let mut t = txt_new();
+    t_pair_s(&mut t, b"case", b"warp");
+    if !r.ok {
+        t_pair_i(&mut t, b"ok", 0);
+        t_flush(&mut t);
+        return;
+    }
+    let c: &[PCmd] = cmds.split_at(r.count).0;
+    let n = warp_path_bilinear(c, 0, 0, 100 * SCALE_Q16, 100 * SCALE_Q16, q, out);
+    let mut i: usize = 0;
+    while i < 4 && i < n {
+        let s = b'0' + (i as u8);
+        t_pair_is(&mut t, b"x", s, out[i].p[0]);
+        t_pair_is(&mut t, b"y", s, out[i].p[1]);
+        i += 1;
+    }
+    let mut xs: [i64; 2] = [0, 100 * SCALE_Q16];
+    let mut ys: [i64; 2] = [0, 100 * SCALE_Q16];
+    let wok = warp_points(&mut xs, &mut ys, 2, 0, 0, 100 * SCALE_Q16, 100 * SCALE_Q16, q);
+    t_pair_i(&mut t, b"wx0", xs[0]);
+    t_pair_i(&mut t, b"wy0", ys[0]);
+    t_pair_i(&mut t, b"wx1", xs[1]);
+    t_pair_i(&mut t, b"wy1", ys[1]);
+    t_pair_i(&mut t, b"n", n as i64);
+    t_pair_i(&mut t, b"wok", if wok { 1 } else { 0 });
+    t_pair_i(&mut t, b"ok", 1);
+    t_flush(&mut t);
+}
+
+pub fn run_metrics(arena: &mut PageArena) {
+    metric_line(arena);
+    metric_rect(arena);
+    metric_circle(arena);
+    metric_lut(arena);
+    metric_evolve(arena);
+    metric_interp_same(arena);
+    metric_interp_resample(arena);
+    metric_transform(arena);
+    metric_warp(arena);
+}

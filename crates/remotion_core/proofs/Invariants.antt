@@ -1,0 +1,20 @@
+-- Loop invariants and termination measures for remotion_core.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.remotion_core.crate.given use
+    sequence-series_start-given, sequence-series_total_duration-given
+from RattleGenerated.Prelude use length, ◌-◌, ◌≤◌
+
+abbrev pub sequence-series_start {𝓁} : sequence-series_start-given {𝓁, _}
+sequence-series_start = record {
+  loop-i = λ now. now.i ≤ now.limit;
+  loop-i-measure = λ now. now.limit - now.i;
+}
+
+abbrev pub sequence-series_total_duration {𝓁} : sequence-series_total_duration-given {𝓁, _}
+sequence-series_total_duration = record {
+  loop-i = λ now. now.i ≤ length now.durations.now;
+  loop-i-measure = λ now. length now.durations - now.i;
+}

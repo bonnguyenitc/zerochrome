@@ -1,0 +1,127 @@
+//! Linear-light motion blur, trail composition, and sRGB LUT test blocks.
+
+use crate::{alloc_ok, Out};
+use remotion_rgba2::{
+    linear_q16_to_srgb, mblur_resolve, mblur_sample_accum, px_from_straight, srgb_lut_build,
+    srgb_to_linear_q16, trail_compose,
+};
+use std::arena::{byte_slice, byte_view, view, view_mut, PageArena};
+
+const Q: i64 = 65536;
+const FRAME_BYTES: usize = 64 * 64 * 4;
+const FRAME_PIXELS: usize = 64 * 64;
+
+fn fill_frames(buf: &mut [u8]) {
+    let mut f: i64 = 0;
+    while f < 4 {
+        let mut y: i64 = 0;
+        while y < 64 {
+            let mut x: i64 = 0;
+            while x < 64 {
+                let inside = y >= 16 && y < 48 && x >= 10 + f * 4 && x < 22 + f * 4;
+                let a = if inside { 255 } else { 0 };
+                let p = px_from_straight(220, 180, 100, a);
+                let idx = ((f as usize) * FRAME_BYTES) + ((y as usize) * 64 + (x as usize)) * 4;
+                buf[idx] = p.r;
+                buf[idx + 1] = p.g;
+                buf[idx + 2] = p.b;
+                buf[idx + 3] = p.a;
+                x += 1;
+            }
+            y += 1;
+        }
+        f += 1;
+    }
+}
+
+fn zero_acc(buf: &mut [u64]) {
+    let mut i: usize = 0;
+    while i < buf.len() {
+        buf[i] = 0;
+        i += 1;
+    }
+}
+
+fn lut_block(out: &mut Out<'_>, arena: &mut PageArena, scal: &mut [i64]) -> bool {
+    let lp = arena.alloc_typed::<u32>(256);
+    if !arena.ok() {
+        return false;
+    }
+    let lmut = unsafe { view_mut::<u32>(lp, 256) };
+    if !srgb_lut_build(lmut) {
+        return false;
+    }
+    let lv: &[u32] = unsafe { view::<u32>(lp as *const u32, 256) };
+    let mut i: usize = 0;
+    while i < 256 {
+        out.append_u32_le(lv[i]);
+        i += 1;
+    }
+    let mut err: i64 = 0;
+    let mut c: u32 = 0;
+    while c < 256 {
+        let lin = srgb_to_linear_q16(c as u8);
+        let back = linear_q16_to_srgb(lin);
+        if back as u32 != c {
+            err += 1;
+        }
+        c += 1;
+    }
+    scal[16] = err;
+    true
+}
+
+fn mblur_blocks(out: &mut Out<'_>, arena: &mut PageArena) -> bool {
+    let fb = arena.alloc_bytes(4 * FRAME_BYTES);
+    let ob = arena.alloc_bytes(FRAME_BYTES);
+    let tb = arena.alloc_bytes(FRAME_BYTES);
+    if !alloc_ok(fb) || !alloc_ok(ob) || !alloc_ok(tb) {
+        return false;
+    }
+    let ap = arena.alloc_typed::<u64>(FRAME_PIXELS * 4);
+    if !arena.ok() {
+        return false;
+    }
+    let frames = unsafe { byte_slice(fb) };
+    fill_frames(frames.split_at_mut(4 * FRAME_BYTES).0);
+    let fv: &[u8] = unsafe { byte_view(fb) };
+    let all_frames = fv.split_at(4 * FRAME_BYTES).0;
+    out.append_slice(all_frames);
+    let az = unsafe { view_mut::<u64>(ap, FRAME_PIXELS * 4) };
+    zero_acc(az);
+    let mut f: usize = 0;
+    while f < 4 {
+        let a = unsafe { view_mut::<u64>(ap, FRAME_PIXELS * 4) };
+        let frame = all_frames.split_at(f * FRAME_BYTES).1.split_at(FRAME_BYTES).0;
+        if !mblur_sample_accum(a, frame, 16384) {
+            return false;
+        }
+        f += 1;
+    }
+    let av: &[u64] = unsafe { view::<u64>(ap as *const u64, FRAME_PIXELS * 4) };
+    let obuf = unsafe { byte_slice(ob) };
+    if !mblur_resolve(av, 65536, obuf) {
+        return false;
+    }
+    let ov: &[u8] = unsafe { byte_view(ob) };
+    out.append_slice(ov.split_at(FRAME_BYTES).0);
+    let ops_arr: [i64; 3] = [Q, Q / 2, Q / 4];
+    let ops: &[i64] = &ops_arr;
+    let tbuf = unsafe { byte_slice(tb) };
+    if !trail_compose(tbuf, all_frames, 3, 64, 64, ops) {
+        return false;
+    }
+    let tv: &[u8] = unsafe { byte_view(tb) };
+    out.append_slice(tv.split_at(FRAME_BYTES).0);
+    true
+}
+
+pub fn run(out: &mut Out<'_>, arena: &mut PageArena, scal: &mut [i64]) -> bool {
+    if !mblur_blocks(out, arena) {
+        return false;
+    }
+    if !lut_block(out, arena, scal) {
+        return false;
+    }
+    true
+}

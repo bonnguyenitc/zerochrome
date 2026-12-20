@@ -1,0 +1,139 @@
+//! P1 harness for remotion_rgba2: emits deterministic binary test blocks to stdout.
+
+#![targets("x86_64-linux")]
+
+mod blend_tests;
+mod canvas_tests;
+mod filter_tests;
+mod timeline_tests;
+mod mblur_tests;
+
+use std::arena::{byte_slice, byte_view, view, view_mut, AllocBuf, PageArena};
+
+const OUT_CAP: usize = 3600000;
+const SCALAR_COUNT: usize = 64;
+const EINTR_CODE: i32 = 4;
+
+#[derive(Drop)]
+pub struct Out<'a> {
+    pub buf: &'a mut [u8],
+    pub pos: usize,
+}
+
+impl<'a> Out<'a> {
+    pub fn new(buf: &'a mut [u8]) -> Out<'a> {
+        Out { buf, pos: 0 }
+    }
+
+    pub fn append_byte(&mut self, v: u8) {
+        if self.pos < self.buf.len() {
+            self.buf[self.pos] = v;
+            self.pos += 1;
+        }
+    }
+
+    pub fn append_slice(&mut self, data: &[u8]) {
+        if self.pos >= self.buf.len() {
+            return;
+        }
+        let left = self.buf.len() - self.pos;
+        let n = if data.len() < left { data.len() } else { left };
+        let mut i: usize = 0;
+        while i < n {
+            self.buf[self.pos + i] = data[i];
+            i += 1;
+        }
+        self.pos += n;
+    }
+
+    pub fn append_u32_le(&mut self, v: u32) {
+        self.append_byte((v & 255) as u8);
+        self.append_byte(((v >> 8) & 255) as u8);
+        self.append_byte(((v >> 16) & 255) as u8);
+        self.append_byte(((v >> 24) & 255) as u8);
+    }
+
+    pub fn append_u64_le(&mut self, v: u64) {
+        self.append_byte((v & 255) as u8);
+        self.append_byte(((v >> 8) & 255) as u8);
+        self.append_byte(((v >> 16) & 255) as u8);
+        self.append_byte(((v >> 24) & 255) as u8);
+        self.append_byte(((v >> 32) & 255) as u8);
+        self.append_byte(((v >> 40) & 255) as u8);
+        self.append_byte(((v >> 48) & 255) as u8);
+        self.append_byte(((v >> 56) & 255) as u8);
+    }
+
+    pub fn append_i64_le(&mut self, v: i64) {
+        let u = v as u64;
+        self.append_u64_le(u);
+    }
+}
+
+pub fn write_all(fd: u32, data: &[u8]) -> bool {
+    let mut rest = data;
+    while rest.len() > 0 {
+        match std::io::write(fd, rest) {
+            Ok(count) => {
+                if count == 0 || count > rest.len() {
+                    return false;
+                }
+                rest = rest.split_at(count).1;
+            }
+            Err(err) => {
+                if err.code == EINTR_CODE {
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn alloc_ok(b: AllocBuf) -> bool {
+    b.ptr_addr != 0 && b.len > 0
+}
+
+fn main() -> u8 {
+    let mut arena = PageArena::new();
+    let ob = arena.alloc_bytes(OUT_CAP);
+    if !alloc_ok(ob) {
+        arena.free();
+        return 1;
+    }
+    let oslice = unsafe { byte_slice(ob) };
+    let mut out = Out::new(oslice);
+    out.append_slice(b"RGBA2P1\n");
+    let sp = arena.alloc_typed::<i64>(SCALAR_COUNT);
+    if !arena.ok() { arena.free(); return 1; }
+    let z = unsafe { view_mut::<i64>(sp, SCALAR_COUNT) };
+    let mut zi: usize = 0;
+    while zi < SCALAR_COUNT { z[zi] = 0; zi += 1; }
+    let mut ok = true;
+    if !blend_tests::run(&mut out, &mut arena) { ok = false; }
+    let s1 = unsafe { view_mut::<i64>(sp, SCALAR_COUNT) };
+    if !canvas_tests::run(&mut out, &mut arena, s1) { ok = false; }
+    let s2 = unsafe { view_mut::<i64>(sp, SCALAR_COUNT) };
+    if !filter_tests::run(&mut out, &mut arena, s2) { ok = false; }
+    let s3 = unsafe { view_mut::<i64>(sp, SCALAR_COUNT) };
+    if !timeline_tests::run(&mut out, &mut arena, s3) { ok = false; }
+    let s4 = unsafe { view_mut::<i64>(sp, SCALAR_COUNT) };
+    if !mblur_tests::run(&mut out, &mut arena, s4) { ok = false; }
+    if !canvas_tests::run_large(&mut out, &mut arena) { ok = false; }
+    if !ok {
+        arena.free();
+        return 2;
+    }
+    let sv = unsafe { view::<i64>(sp as *const i64, SCALAR_COUNT) };
+    let mut si: usize = 0;
+    while si < SCALAR_COUNT {
+        out.append_i64_le(sv[si]);
+        si += 1;
+    }
+    let final_pos = out.pos;
+    let ov = unsafe { byte_view(ob) };
+    let wrote = write_all(1, ov.split_at(final_pos).0);
+    arena.free();
+    if wrote { 0 } else { 3 }
+}

@@ -1,0 +1,30 @@
+#![targets("x86_64-linux")]
+
+//! Pure-Rattle Q16.16 Flexbox & Grid layout solvers plus text measurement and
+//! fitting utilities (`measure_text`, `fit_text`, `fit_text_on_n_lines`,
+//! `fill_text_box`).
+
+pub mod flex;
+pub mod grid;
+pub mod layout_utils;
+
+pub use flex::{
+    Q16, NO_MAX, MAX_LAYOUT, MAX_FACTOR,
+    DIR_ROW, DIR_COL, WRAP_NOWRAP, WRAP_WRAP,
+    JUSTIFY_START, JUSTIFY_CENTER, JUSTIFY_END, JUSTIFY_SPACE_BETWEEN,
+    JUSTIFY_SPACE_AROUND, JUSTIFY_SPACE_EVENLY,
+    ALIGN_STRETCH, ALIGN_START, ALIGN_CENTER, ALIGN_END, ALIGN_AUTO,
+    FlexStyle, NodeBox, LineSums, LineCtx,
+    default_flex_style, node_box_empty, justify_spacing, flex_layout,
+};
+pub use grid::{
+    TrackSpan, GridCtx, grid_compute_tracks, grid_track_span, grid_layout,
+};
+pub use layout_utils::{
+    FitLinesResult, FillBoxResult,
+    utf8_codepoint_count, count_lines, multiline_height,
+    measure_text, measure_advance_units, fit_text, wrap_word_lines,
+    fit_text_on_n_lines, fill_text_box,
+};
+
+pub fn seed_remotion_layout() -> u32 { 1 }

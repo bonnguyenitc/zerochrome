@@ -1,0 +1,232 @@
+//! RGBA32 presentation transition nodes: fade, slide (4 dirs), wipe (4 dirs), flip, none.
+
+use crate::premul2::px_lerp;
+use crate::util2::clamp_q16;
+
+pub const TRANS_NONE: u32 = 0;
+pub const TRANS_FADE: u32 = 1;
+pub const TRANS_SLIDE_LEFT: u32 = 2;
+pub const TRANS_SLIDE_RIGHT: u32 = 3;
+pub const TRANS_SLIDE_UP: u32 = 4;
+pub const TRANS_SLIDE_DOWN: u32 = 5;
+pub const TRANS_WIPE_LEFT: u32 = 6;
+pub const TRANS_WIPE_RIGHT: u32 = 7;
+pub const TRANS_WIPE_UP: u32 = 8;
+pub const TRANS_WIPE_DOWN: u32 = 9;
+pub const TRANS_FLIP: u32 = 10;
+
+#[total]
+fn copy_px(out: &mut [u8], d: usize, src: &[u8], s: usize) {
+    if d + 3 < out.len() && s + 3 < src.len() {
+        out[d] = src[s];
+        out[d + 1] = src[s + 1];
+        out[d + 2] = src[s + 2];
+        out[d + 3] = src[s + 3];
+    }
+}
+
+#[total]
+fn trans_fade(out: &mut [u8], a: &[u8], b: &[u8], w: u32, h: u32, p: i64) {
+    let npx = (w as usize) * (h as usize);
+    let mut i: usize = 0;
+    while i < npx {
+        let idx = i * 4;
+        if idx + 3 < out.len() && idx + 3 < a.len() && idx + 3 < b.len() {
+            let pa = crate::premul2::Px { r: a[idx], g: a[idx + 1], b: a[idx + 2], a: a[idx + 3] };
+            let pb = crate::premul2::Px { r: b[idx], g: b[idx + 1], b: b[idx + 2], a: b[idx + 3] };
+            let o = px_lerp(pa, pb, p);
+            out[idx] = o.r;
+            out[idx + 1] = o.g;
+            out[idx + 2] = o.b;
+            out[idx + 3] = o.a;
+        }
+        i += 1;
+    }
+}
+
+#[total]
+fn trans_slide_left(out: &mut [u8], a: &[u8], b: &[u8], w: u32, h: u32, p: i64) {
+    let shift = (((w as i64) * p) / 65536) as i64;
+    let split = w as i64 - shift;
+    let w_us = w as usize;
+    let mut y: i64 = 0;
+    while y < h as i64 {
+        let mut x: i64 = 0;
+        while x < w as i64 {
+            let d = ((y as usize) * w_us + (x as usize)) * 4;
+            if x < split {
+                copy_px(out, d, a, ((y as usize) * w_us + ((x + shift) as usize)) * 4);
+            } else {
+                copy_px(out, d, b, ((y as usize) * w_us + ((x - split) as usize)) * 4);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[total]
+fn trans_slide_right(out: &mut [u8], a: &[u8], b: &[u8], w: u32, h: u32, p: i64) {
+    let shift = (((w as i64) * p) / 65536) as i64;
+    let w_us = w as usize;
+    let mut y: i64 = 0;
+    while y < h as i64 {
+        let mut x: i64 = 0;
+        while x < w as i64 {
+            let d = ((y as usize) * w_us + (x as usize)) * 4;
+            if x < shift {
+                copy_px(out, d, b, ((y as usize) * w_us + ((w as i64 - shift + x) as usize)) * 4);
+            } else {
+                copy_px(out, d, a, ((y as usize) * w_us + ((x - shift) as usize)) * 4);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[total]
+fn trans_slide_vertical(
+    out: &mut [u8], a: &[u8], b: &[u8], w: u32, h: u32, p: i64, from_bottom: bool,
+) {
+    let shift = (((h as i64) * p) / 65536) as i64;
+    let split = h as i64 - shift;
+    let w_us = w as usize;
+    let mut y: i64 = 0;
+    while y < h as i64 {
+        let src_y_a = if from_bottom {
+            if y < split { y + shift } else { -1 }
+        } else {
+            if y < shift { -1 } else { y - shift }
+        };
+        let mut x: i64 = 0;
+        while x < w as i64 {
+            let d = ((y as usize) * w_us + (x as usize)) * 4;
+            if src_y_a >= 0 {
+                copy_px(out, d, a, ((src_y_a as usize) * w_us + (x as usize)) * 4);
+            } else {
+                let sy = if from_bottom { y - split } else { split + y };
+                copy_px(out, d, b, ((sy as usize) * w_us + (x as usize)) * 4);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[total]
+fn trans_wipe_horizontal(
+    out: &mut [u8], a: &[u8], b: &[u8], w: u32, h: u32, p: i64, from_right: bool,
+) {
+    let shift = (((w as i64) * p) / 65536) as i64;
+    let threshold = if from_right { w as i64 - shift } else { shift };
+    let w_us = w as usize;
+    let mut y: i64 = 0;
+    while y < h as i64 {
+        let mut x: i64 = 0;
+        while x < w as i64 {
+            let idx = ((y as usize) * w_us + (x as usize)) * 4;
+            let show_a = if from_right { x < threshold } else { x >= threshold };
+            if show_a {
+                copy_px(out, idx, a, idx);
+            } else {
+                copy_px(out, idx, b, idx);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[total]
+fn trans_wipe_vertical(
+    out: &mut [u8], a: &[u8], b: &[u8], w: u32, h: u32, p: i64, from_bottom: bool,
+) {
+    let shift = (((h as i64) * p) / 65536) as i64;
+    let threshold = if from_bottom { h as i64 - shift } else { shift };
+    let w_us = w as usize;
+    let mut y: i64 = 0;
+    while y < h as i64 {
+        let show_a = if from_bottom { y < threshold } else { y >= threshold };
+        let mut x: i64 = 0;
+        while x < w as i64 {
+            let idx = ((y as usize) * w_us + (x as usize)) * 4;
+            if show_a {
+                copy_px(out, idx, a, idx);
+            } else {
+                copy_px(out, idx, b, idx);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[total]
+fn trans_flip(out: &mut [u8], a: &[u8], b: &[u8], w: u32, h: u32, p: i64) {
+    let w_us = w as usize;
+    let mut y: i64 = 0;
+    while y < h as i64 {
+        let mut x: i64 = 0;
+        while x < w as i64 {
+            let d = ((y as usize) * w_us + (x as usize)) * 4;
+            if p >= 32768 {
+                copy_px(out, d, b, ((y as usize) * w_us + ((w as i64 - 1 - x) as usize)) * 4);
+            } else {
+                copy_px(out, d, a, d);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[total]
+fn trans_copy_a(out: &mut [u8], a: &[u8], nbytes: usize) {
+    let n = if nbytes <= out.len() && nbytes <= a.len() { nbytes } else { 0 };
+    let mut i: usize = 0;
+    while i < n {
+        out[i] = a[i];
+        i += 1;
+    }
+}
+
+/// Blends two premultiplied RGBA32 frames according to transition `kind` and progress.
+#[total]
+pub fn transition_blend_rgba32(
+    out: &mut [u8], a: &[u8], b: &[u8], w: u32, h: u32, progress_q16: i64, kind: u32,
+) -> bool {
+    let total = (w as u64) * (h as u64);
+    if total > 4611686018427387903 {
+        return false;
+    }
+    let bytes = (total as usize) * 4;
+    if out.len() < bytes || a.len() < bytes || b.len() < bytes {
+        return false;
+    }
+    let p = clamp_q16(progress_q16);
+    if kind == TRANS_FADE {
+        trans_fade(out, a, b, w, h, p);
+    } else if kind == TRANS_SLIDE_LEFT {
+        trans_slide_left(out, a, b, w, h, p);
+    } else if kind == TRANS_SLIDE_RIGHT {
+        trans_slide_right(out, a, b, w, h, p);
+    } else if kind == TRANS_SLIDE_UP {
+        trans_slide_vertical(out, a, b, w, h, p, true);
+    } else if kind == TRANS_SLIDE_DOWN {
+        trans_slide_vertical(out, a, b, w, h, p, false);
+    } else if kind == TRANS_WIPE_LEFT {
+        trans_wipe_horizontal(out, a, b, w, h, p, true);
+    } else if kind == TRANS_WIPE_RIGHT {
+        trans_wipe_horizontal(out, a, b, w, h, p, false);
+    } else if kind == TRANS_WIPE_UP {
+        trans_wipe_vertical(out, a, b, w, h, p, true);
+    } else if kind == TRANS_WIPE_DOWN {
+        trans_wipe_vertical(out, a, b, w, h, p, false);
+    } else if kind == TRANS_FLIP {
+        trans_flip(out, a, b, w, h, p);
+    } else {
+        trans_copy_a(out, a, bytes);
+    }
+    true
+}

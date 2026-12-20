@@ -1,0 +1,360 @@
+//! Smooth anti-aliased geometric sans-serif vector stroke typography (`@remotion/fonts`).
+//! Every glyph is stored as packed 4-bit nibble segments `(x0, y0, x1, y1)` and rasterized
+//! via unified Euclidean signed-distance round-cap capsules with subpixel anti-aliasing.
+
+use remotion_animate::fixed::clamp_i64;
+use remotion_render::canvas::Canvas;
+use remotion_render::color::Rgba;
+
+const VFONT_SEGS: &[u16; 268] = &[
+    0x1E61, 0x61BE, 0x3A9A, // 'A'
+    0x212E, 0x2171, 0x7192, 0x9295, 0x9577, 0x2787, 0x87A9, 0xA9AC, 0xAC8E, 0x8E2E, // 'B'
+    0xA381, 0x8141, 0x4123, 0x2316, 0x1619, 0x192C, 0x2C4E, 0x4E8E, 0x8EAC, // 'C'
+    0x212E, 0x2161, 0x6193, 0x93A6, 0xA6A9, 0xA99C, 0x9C6E, 0x6E2E, // 'D'
+    0x212E, 0x21A1, 0x2797, 0x2EAE, // 'E'
+    0x212E, 0x21A1, 0x2797, // 'F'
+    0xA381, 0x8141, 0x4123, 0x2316, 0x1619, 0x192C, 0x2C4E, 0x4E8E, 0x8EAC, 0xACA8, 0xA868, // 'G'
+    0x212E, 0xA1AE, 0x27A7, // 'H'
+    0x4181, 0x616E, 0x4E8E, // 'I'
+    0x919A, 0x9A8D, 0x8D6E, 0x6E4E, 0x4E2C, // 'J'
+    0x212E, 0xA128, 0x56AE, // 'K'
+    0x212E, 0x2EAE, // 'L'
+    0x1E11, 0x1169, 0x69B1, 0xB1BE, // 'M'
+    0x2E21, 0x21AE, 0xAEA1, // 'N'
+    0x4181, 0x81A3, 0xA3B6, 0xB6B9, 0xB9AC, 0xAC8E, 0x8E4E, 0x4E2C, 0x2C19, 0x1916, 0x1623, 0x2341, // 'O'
+    0x2E21, 0x2171, 0x71A3, 0xA3A6, 0xA678, 0x7828, // 'P'
+    0x4181, 0x81A3, 0xA3B6, 0xB6B9, 0xB9AC, 0xAC8E, 0x8E4E, 0x4E2C, 0x2C19, 0x1916, 0x1623, 0x2341, 0x7BBF, // 'Q'
+    0x2E21, 0x2171, 0x71A3, 0xA3A6, 0xA678, 0x7828, 0x68AE, // 'R'
+    0xA381, 0x8141, 0x4123, 0x2325, 0x2547, 0x4788, 0x88AA, 0xAAAC, 0xAC8E, 0x8E4E, 0x4E2C, // 'S'
+    0x11B1, 0x616E, // 'T'
+    0x212A, 0x2A3D, 0x3D5E, 0x5E7E, 0x7E9D, 0x9DAA, 0xAAA1, // 'U'
+    0x116E, 0x6EB1, // 'V'
+    0x113E, 0x3E66, 0x669E, 0x9EB1, // 'W'
+    0x21AE, 0xA12E, // 'X'
+    0x1167, 0xB167, 0x676E, // 'Y'
+    0x21A1, 0xA12E, 0x2EAE, // 'Z'
+    0x4181, 0x81A3, 0xA3AC, 0xAC8E, 0x8E4E, 0x4E2C, 0x2C23, 0x2341, 0x3B94, // '0'
+    0x3461, 0x616E, 0x3E9E, // '1'
+    0x2441, 0x4181, 0x81A3, 0xA3A6, 0xA62E, 0x2EAE, // '2'
+    0x2341, 0x4181, 0x81A3, 0xA3A5, 0xA587, 0x5787, 0x87A9, 0xA9AC, 0xAC8E, 0x8E4E, 0x4E2C, // '3'
+    0x8E81, 0x811A, 0x1ABA, // '4'
+    0xA131, 0x3126, 0x2676, 0x76A8, 0xA8AC, 0xAC8E, 0x8E4E, 0x4E2C, // '5'
+    0x9271, 0x7141, 0x4124, 0x242C, 0x2C4E, 0x4E8E, 0x8EAC, 0xACA9, 0xA987, 0x8747, 0x4729, // '6'
+    0x21A1, 0xA14E, // '7'
+    0x4181, 0x81A3, 0xA3A5, 0xA587, 0x8747, 0x4725, 0x2523, 0x2341, 0x4729, 0x292C, 0x2C4E, 0x4E8E, 0x8EAC, 0xACA9, 0xA987, // '8'
+    0x3D5E, 0x5E8E, 0x8EAB, 0xABA3, 0xA381, 0x8141, 0x4123, 0x2326, 0x2648, 0x4888, 0x88A6, // '9'
+    0x28A8, // '-'
+    0x5D6E, // '.'
+    0x5565, 0x5C6C, // ':'
+    0x2EA1, // '/'
+    0x616A, 0x6D6E, // '!'
+    0x28A8, 0x646C, // '+'
+    0x2EA1, 0x2242, 0x4244, 0x4424, 0x2422, 0x8BAB, 0xABAD, 0xAD8D, 0x8D8B, // '%'
+    0x1EBE, // '_'
+    0xAE36, 0x3633, 0x3351, 0x5171, 0x7183, 0x8375, 0x7529, 0x292C, 0x2C4E, 0x4E7E, 0x7EAA, // '&'
+    0x6C5F, // ','
+    0x2341, 0x4181, 0x81A3, 0xA3A5, 0xA568, 0x686A, 0x6D6E, // '?'
+    0x8154, 0x5448, 0x485C, 0x5C8F, // '('
+    0x4174, 0x7488, 0x887C, 0x7C4F, // ')'
+];
+
+const VFONT_OFFSETS: &[u16; 49] = &[
+    0, 3, 13, 22, 30, 34, 37, 48, 51, 54, 59, 62, 64, 68, 71, 83, 89, 102, 109, 120, 122,
+    129, 131, 135, 137, 140, 143, 152, 155, 161, 172, 175, 183, 194, 196, 211, 222, 223,
+    224, 226, 227, 229, 231, 240, 241, 252, 253, 260, 264,
+];
+
+const VFONT_COUNTS: &[u8; 49] = &[
+    3, 10, 9, 8, 4, 3, 11, 3, 3, 5, 3, 2, 4, 3, 12, 6, 13, 7, 11, 2, 7,
+    2, 4, 2, 3, 3, 9, 3, 6, 11, 3, 8, 11, 2, 15, 11, 1, 1,
+    2, 1, 2, 2, 9, 1, 11, 1, 7, 4, 4,
+];
+
+#[derive(Copy, Clone)]
+struct GlyphSegs {
+    x0: [i64; 16],
+    y0: [i64; 16],
+    x1: [i64; 16],
+    y1: [i64; 16],
+    len: usize,
+}
+
+#[total]
+fn isqrt_i64(n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        if x <= 0 {
+            return 0;
+        }
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+#[total]
+fn clamp_axis(v: i64, limit: u32) -> i32 {
+    let lim = limit as i64;
+    if v < 0 {
+        0
+    } else if v > lim {
+        lim as i32
+    } else {
+        v as i32
+    }
+}
+
+#[total]
+fn symbol_index(ch: u8) -> i32 {
+    if ch == 45 { 36 }
+    else if ch == 46 { 37 }
+    else if ch == 58 { 38 }
+    else if ch == 47 { 39 }
+    else if ch == 33 { 40 }
+    else if ch == 43 { 41 }
+    else if ch == 37 { 42 }
+    else if ch == 95 { 43 }
+    else if ch == 38 { 44 }
+    else if ch == 44 { 45 }
+    else if ch == 63 { 46 }
+    else if ch == 40 { 47 }
+    else if ch == 41 { 48 }
+    else { -1 }
+}
+
+#[total]
+fn glyph_index(ch: u8) -> (i32, bool) {
+    if ch >= 65 && ch <= 90 {
+        ((ch - 65) as i32, false)
+    } else if ch >= 97 && ch <= 122 {
+        ((ch - 97) as i32, true)
+    } else if ch >= 48 && ch <= 57 {
+        ((ch - 48 + 26) as i32, false)
+    } else {
+        (symbol_index(ch), false)
+    }
+}
+
+#[total]
+fn seg_dist2_q8(px: i64, py: i64, x0: i64, y0: i64, x1: i64, y1: i64) -> i64 {
+    let vx = x1 - x0;
+    let vy = y1 - y0;
+    let wx = px - x0;
+    let wy = py - y0;
+    let len2 = vx * vx + vy * vy;
+    if len2 <= 0 {
+        return wx * wx + wy * wy;
+    }
+    let dot = wx * vx + wy * vy;
+    if dot <= 0 {
+        return wx * wx + wy * wy;
+    }
+    if dot >= len2 {
+        let ex = px - x1;
+        let ey = py - y1;
+        return ex * ex + ey * ey;
+    }
+    let cx = x0 + (vx * dot) / len2;
+    let cy = y0 + (vy * dot) / len2;
+    let dx = px - cx;
+    let dy = py - cy;
+    dx * dx + dy * dy
+}
+
+#[total]
+fn cov_from_dist2(d2: i64, inner2: i64, outer: i64, outer2: i64, span: i64) -> i64 {
+    if d2 >= outer2 {
+        0
+    } else if d2 <= inner2 {
+        255
+    } else if span <= 0 {
+        255
+    } else {
+        let dist = isqrt_i64(d2);
+        clamp_i64(((outer - dist) * 255) / span, 0, 255)
+    }
+}
+
+#[total]
+fn load_glyph_segs(idx: usize, x: i32, y: i32, size_px: i32, is_lower: bool) -> GlyphSegs {
+    let mut g = GlyphSegs { x0: [0; 16], y0: [0; 16], x1: [0; 16], y1: [0; 16], len: 0 };
+    if idx >= 49 {
+        return g;
+    }
+    let start = VFONT_OFFSETS[idx] as usize;
+    let cnt_raw = VFONT_COUNTS[idx] as usize;
+    let cnt = if cnt_raw > 16 { 16 } else { cnt_raw };
+    let w_q8 = ((size_px as i64) * 168) / 1;
+    let h_q8 = if is_lower { (size_px as i64) * 208 } else { (size_px as i64) * 256 };
+    let x_base = (x as i64) * 256;
+    let y_base = (y as i64) * 256 + if is_lower { (size_px as i64) * 44 } else { 0 };
+    let mut k: usize = 0;
+    while k < cnt {
+        let si = start + k;
+        if si < 268 {
+            let p = VFONT_SEGS[si] as u32;
+            let gx0 = ((p >> 12) & 15) as i64;
+            let gy0 = ((p >> 8) & 15) as i64;
+            let gx1 = ((p >> 4) & 15) as i64;
+            let gy1 = (p & 15) as i64;
+            g.x0[k] = x_base + (gx0 * w_q8) / 12;
+            g.y0[k] = y_base + (gy0 * h_q8) / 15;
+            g.x1[k] = x_base + (gx1 * w_q8) / 12;
+            g.y1[k] = y_base + (gy1 * h_q8) / 15;
+        }
+        k += 1;
+    }
+    g.len = cnt;
+    g
+}
+
+#[total]
+fn min_glyph_dist2(segs: &GlyphSegs, px_q8: i64, py_q8: i64) -> i64 {
+    let mut best: i64 = 9_000_000_000_000;
+    let mut k: usize = 0;
+    while k < segs.len && k < 16 {
+        let d2 = seg_dist2_q8(px_q8, py_q8, segs.x0[k], segs.y0[k], segs.x1[k], segs.y1[k]);
+        if d2 < best {
+            best = d2;
+        }
+        k += 1;
+    }
+    best
+}
+
+#[total]
+fn vchar_advance(size_px: i32) -> i32 {
+    let adv = ((size_px as i64) * 76 + 50) / 100;
+    if adv < 1 { 1 } else { adv as i32 }
+}
+
+#[total]
+pub fn measure_vtext_width(len: usize, size_px: i32) -> i32 {
+    if len == 0 || size_px <= 0 {
+        return 0;
+    }
+    let adv = vchar_advance(size_px) as i64;
+    let gw = ((size_px as i64) * 66 + 50) / 100;
+    let glyph_w = if gw < 1 { 1 } else { gw };
+    (((len as i64) - 1) * adv + glyph_w) as i32
+}
+
+#[total]
+pub fn fit_vtext_size(len: usize, max_width: i32, max_size: i32) -> i32 {
+    if max_size <= 1 {
+        return 1;
+    }
+    if len == 0 {
+        return max_size;
+    }
+    if max_width <= 0 {
+        return 1;
+    }
+    let denom = ((len as i64) - 1) * 76 + 66;
+    if denom <= 0 {
+        return max_size;
+    }
+    let est = ((max_width as i64) * 100) / denom;
+    let mut s = clamp_i64(est, 1, max_size as i64) as i32;
+    while s > 1 && measure_vtext_width(len, s) > max_width {
+        s -= 1;
+    }
+    s
+}
+
+#[total]
+pub fn draw_vchar(canvas: &mut Canvas<'_>, ch: u8, x: i32, y: i32, size_px: i32, color: Rgba) {
+    if size_px <= 0 || color.a == 0 || ch == 32 {
+        return;
+    }
+    let (idx_i32, is_lower) = glyph_index(ch);
+    if idx_i32 < 0 {
+        return;
+    }
+    let segs = load_glyph_segs(idx_i32 as usize, x, y, size_px, is_lower);
+    if segs.len == 0 {
+        return;
+    }
+    let r_raw = ((size_px as i64) * 256) / 17;
+    let radius_q8 = if r_raw < 176 { 176 } else { r_raw };
+    let feather: i64 = 160;
+    let outer = radius_q8 + feather;
+    let inner = if radius_q8 > feather { radius_q8 - feather } else { 0 };
+    let outer2 = outer * outer;
+    let inner2 = inner * inner;
+    let span = outer - inner;
+    let pad = (outer / 256) + 2;
+    let gw = ((size_px as i64) * 70) / 100 + 2;
+    let x0 = clamp_axis((x as i64) - pad, canvas.width);
+    let x1 = clamp_axis((x as i64) + gw + pad, canvas.width);
+    let y0 = clamp_axis((y as i64) - pad, canvas.height);
+    let y1 = clamp_axis((y as i64) + (size_px as i64) + pad, canvas.height);
+    let mut py = y0;
+    while py < y1 {
+        let py_q8 = (py as i64) * 256 + 128;
+        let mut px = x0;
+        while px < x1 {
+            let d2 = min_glyph_dist2(&segs, (px as i64) * 256 + 128, py_q8);
+            let cov = cov_from_dist2(d2, inner2, outer, outer2, span);
+            if cov > 0 {
+                let a = (((color.a as i64) * cov + 127) / 255) as u8;
+                if a > 0 {
+                    canvas.blend_pixel(px, py, color.with_alpha(a));
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+#[total]
+pub fn draw_vtext(canvas: &mut Canvas<'_>, text: &[u8], x: i32, y: i32, size_px: i32, color: Rgba) {
+    if size_px <= 0 || color.a == 0 {
+        return;
+    }
+    let adv = vchar_advance(size_px);
+    let mut cx = x;
+    let mut i: usize = 0;
+    while i < text.len() {
+        draw_vchar(canvas, text[i], cx, y, size_px, color);
+        cx += adv;
+        i += 1;
+    }
+}
+
+#[total]
+pub fn draw_vtext_centered(
+    canvas: &mut Canvas<'_>,
+    text: &[u8],
+    cx: i32,
+    y: i32,
+    size_px: i32,
+    color: Rgba,
+) {
+    let w = measure_vtext_width(text.len(), size_px);
+    draw_vtext(canvas, text, cx - w / 2, y, size_px, color);
+}
+
+#[total]
+pub fn draw_vtext_shadow(
+    canvas: &mut Canvas<'_>,
+    text: &[u8],
+    cx: i32,
+    y: i32,
+    size_px: i32,
+    color: Rgba,
+    shadow: Rgba,
+) {
+    if size_px <= 0 {
+        return;
+    }
+    let off_x = if size_px / 18 < 1 { 1 } else { size_px / 18 };
+    let off_y = if size_px / 14 < 1 { 1 } else { size_px / 14 };
+    draw_vtext_centered(canvas, text, cx + off_x, y + off_y, size_px, shadow);
+    draw_vtext_centered(canvas, text, cx, y, size_px, color);
+}

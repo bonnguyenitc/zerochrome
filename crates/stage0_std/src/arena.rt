@@ -1,0 +1,195 @@
+//! Non-moving page-backed bump arena built on Rattle's `map_pages` / `unmap_pages`.
+//!
+//! All slices handed to pure kernels come from mapped slabs and never move, so
+//! slab pointers stored in `DslScene` remain valid for the arena's lifetime.
+
+use core::operations::{map_pages, unmap_pages, size_of, align_of};
+use core::slice::{from_raw_parts, from_raw_parts_mut};
+
+const SLAB_HEADER: usize = 64;
+const DEFAULT_SLAB_BYTES: usize = 16777216;
+const MAX_SINGLE_ALLOC: usize = 1099511627776;
+
+#[derive(Copy, Clone)]
+struct SlabHeader {
+    next_addr: usize,
+    mapped_bytes: usize,
+    used: usize,
+}
+
+#[derive(Copy, Clone)]
+pub struct AllocBuf {
+    pub ptr_addr: usize,
+    pub len: usize,
+}
+
+#[derive(Drop)]
+pub struct PageArena {
+    head_addr: usize,
+    slab_bytes: usize,
+    failed: bool,
+}
+
+#[total]
+fn round_up(v: usize, align: usize) -> usize {
+    if align == 0 {
+        return v;
+    }
+    let rem = v % align;
+    if rem == 0 {
+        v
+    } else if v > 18446744073709551615 - (align - rem) {
+        18446744073709551615
+    } else {
+        v + (align - rem)
+    }
+}
+
+#[total]
+fn norm_align(align: usize) -> usize {
+    let mut a: usize = 1;
+    while a < align && a < 4096 {
+        a *= 2;
+    }
+    a
+}
+
+fn load_header(s: *mut u8) -> SlabHeader {
+    unsafe { core::operations::load::<SlabHeader>(s as *const SlabHeader) }
+}
+
+fn store_header(s: *mut u8, h: SlabHeader) {
+    unsafe { core::operations::store::<SlabHeader>(s as *mut SlabHeader, h) };
+}
+
+fn slab_ptr(addr: usize) -> *mut u8 {
+    addr as *mut u8
+}
+
+fn slab_total(min_payload: usize, slab_bytes: usize) -> usize {
+    let min_total = min_payload + SLAB_HEADER;
+    let want = round_up(min_total, 4096);
+    if want > slab_bytes { want } else { slab_bytes }
+}
+
+impl PageArena {
+    pub fn new() -> PageArena {
+        PageArena { head_addr: 0, slab_bytes: DEFAULT_SLAB_BYTES, failed: false }
+    }
+
+    pub fn with_slab_bytes(slab_bytes: usize) -> PageArena {
+        let sb = round_up(slab_bytes, 4096);
+        let effective = if sb < 65536 { 65536 } else { sb };
+        PageArena { head_addr: 0, slab_bytes: effective, failed: false }
+    }
+
+    pub fn ok(&self) -> bool {
+        !self.failed
+    }
+
+    fn push_slab(&mut self, need_bytes: usize) -> bool {
+        if need_bytes > MAX_SINGLE_ALLOC - SLAB_HEADER - 8192 {
+            self.failed = true;
+            return false;
+        }
+        let total = slab_total(need_bytes, self.slab_bytes);
+        let s = unsafe { map_pages(total) };
+        if s.is_null() {
+            self.failed = true;
+            return false;
+        }
+        let h = SlabHeader { next_addr: self.head_addr, mapped_bytes: total, used: 0 };
+        store_header(s, h);
+        self.head_addr = s.addr();
+        true
+    }
+
+    fn try_alloc_in(head_addr: usize, size: usize, align: usize) -> (*mut u8, bool) {
+        let a = norm_align(align);
+        let mut cur = head_addr;
+        while cur != 0 {
+            let s = slab_ptr(cur);
+            let mut h = load_header(s);
+            if h.mapped_bytes < SLAB_HEADER {
+                return (core::ptr::null_mut::<u8>(), false);
+            }
+            let payload_cap = h.mapped_bytes - SLAB_HEADER;
+            let aligned = round_up(h.used, a);
+            if aligned <= payload_cap && size <= payload_cap - aligned {
+                h.used = aligned + size;
+                store_header(s, h);
+                let off = SLAB_HEADER + aligned;
+                return (slab_ptr(cur + off), true);
+            }
+            cur = h.next_addr;
+        }
+        (core::ptr::null_mut::<u8>(), false)
+    }
+
+    pub fn alloc(&mut self, size: usize, align: usize) -> *mut u8 {
+        let sz = if size == 0 { 1 } else { size };
+        if self.failed || sz > MAX_SINGLE_ALLOC {
+            self.failed = true;
+            return core::ptr::null_mut::<u8>();
+        }
+        let (p, ok) = Self::try_alloc_in(self.head_addr, sz, align);
+        if ok {
+            return p;
+        }
+        if !self.push_slab(sz + 4096) {
+            return core::ptr::null_mut::<u8>();
+        }
+        let (p2, ok2) = Self::try_alloc_in(self.head_addr, sz, align);
+        if !ok2 {
+            self.failed = true;
+            return core::ptr::null_mut::<u8>();
+        }
+        p2
+    }
+
+    pub fn alloc_bytes(&mut self, len: usize) -> AllocBuf {
+        let p = self.alloc(len, 16);
+        if p.is_null() {
+            AllocBuf { ptr_addr: 0, len: 0 }
+        } else {
+            AllocBuf { ptr_addr: p.addr(), len }
+        }
+    }
+
+    pub fn alloc_typed<T>(&mut self, count: usize) -> *mut T {
+        let esz = unsafe { size_of::<T>() };
+        let al = unsafe { align_of::<T>() };
+        if esz == 0 || count > MAX_SINGLE_ALLOC / esz {
+            self.failed = true;
+            return core::ptr::null_mut::<T>();
+        }
+        self.alloc(count * esz, al) as *mut T
+    }
+
+    pub fn free(&mut self) {
+        let mut cur = self.head_addr;
+        while cur != 0 {
+            let s = slab_ptr(cur);
+            let h = load_header(s);
+            unsafe { unmap_pages(s, h.mapped_bytes) };
+            cur = h.next_addr;
+        }
+        self.head_addr = 0;
+    }
+}
+
+pub unsafe fn view_mut<'a, T>(p: *mut T, n: usize) -> &'a mut [T] {
+    from_raw_parts_mut(p, n)
+}
+
+pub unsafe fn view<'a, T>(p: *const T, n: usize) -> &'a [T] {
+    from_raw_parts(p, n)
+}
+
+pub unsafe fn byte_slice<'a>(b: AllocBuf) -> &'a mut [u8] {
+    from_raw_parts_mut(b.ptr_addr as *mut u8, b.len)
+}
+
+pub unsafe fn byte_view<'a>(b: AllocBuf) -> &'a [u8] {
+    from_raw_parts(b.ptr_addr as *const u8, b.len)
+}

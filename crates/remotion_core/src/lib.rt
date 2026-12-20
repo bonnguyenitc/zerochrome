@@ -1,0 +1,13 @@
+#![targets("x86_64-linux")]
+
+//! Core timeline, composition, sequencing, and deterministic PRNG primitives for Remotion in Rattle.
+
+pub mod config;
+pub mod sequence;
+pub mod random;
+pub mod layout;
+
+pub use config::{VideoConfig, Composition};
+pub use sequence::{Sequence, Loop, Freeze, series_start, series_total_duration};
+pub use random::{random_u32, random_q16, random_range};
+pub use layout::{Rect, flex_row_item, flex_col_item, center_in};

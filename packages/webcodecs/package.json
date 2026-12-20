@@ -1,0 +1,14 @@
+{
+  "name": "@remotion-rattle/webcodecs",
+  "version": "0.1.0",
+  "description": "Browser WebCodecs bridges: extractFrames (VideoDecoder + MP4 demux), convertMedia (VideoEncoder + WebM muxer)",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "dependencies": {
+    "@remotion-rattle/media-parser": "0.1.0"
+  },
+  "license": "MIT"
+}

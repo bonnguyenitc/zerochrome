@@ -1,0 +1,652 @@
+use crate::canvas::Canvas;
+use crate::color::Rgba;
+use remotion_animate::fixed::{SCALE, clamp_i64};
+use remotion_animate::trig::{TURN_Q16, sin_q16, cos_q16, Transform2D};
+
+#[total]
+fn clamp_axis(v: i64, limit: u32) -> i32 {
+    let lim = limit as i64;
+    if v < 0 {
+        0
+    } else if v > lim {
+        lim as i32
+    } else {
+        v as i32
+    }
+}
+
+#[total]
+fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+#[total]
+fn max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+#[total]
+pub fn draw_rect(canvas: &mut Canvas<'_>, x: i32, y: i32, w: i32, h: i32, color: Rgba) {
+    if w <= 0 || h <= 0 || color.a == 0 {
+        return;
+    }
+    let x0 = clamp_axis(x as i64, canvas.width);
+    let y0 = clamp_axis(y as i64, canvas.height);
+    let x1 = clamp_axis((x as i64) + (w as i64), canvas.width);
+    let y1 = clamp_axis((y as i64) + (h as i64), canvas.height);
+    let mut py = y0;
+    while py < y1 {
+        let mut px = x0;
+        while px < x1 {
+            canvas.blend_pixel(px, py, color);
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+#[total]
+pub fn draw_rect_outline(
+    canvas: &mut Canvas<'_>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    thickness: i32,
+    color: Rgba,
+) {
+    if w <= 0 || h <= 0 || thickness <= 0 || color.a == 0 {
+        return;
+    }
+    if (thickness as i64) * 2 >= (w as i64) || (thickness as i64) * 2 >= (h as i64) {
+        draw_rect(canvas, x, y, w, h, color);
+        return;
+    }
+    let inner_h = h - thickness * 2;
+    draw_rect(canvas, x, y, w, thickness, color);
+    draw_rect(canvas, x, y + h - thickness, w, thickness, color);
+    draw_rect(canvas, x, y + thickness, thickness, inner_h, color);
+    draw_rect(canvas, x + w - thickness, y + thickness, thickness, inner_h, color);
+}
+
+#[total]
+fn in_rounded_corner(lx: i32, ly: i32, w: i32, h: i32, r: i32) -> bool {
+    let r2 = (r as i64) * 2;
+    let dx2: i64 = if lx < r {
+        r2 - ((lx as i64) * 2 + 1)
+    } else if lx >= w - r {
+        ((lx as i64) * 2 + 1) - ((w - r) as i64) * 2
+    } else {
+        return true;
+    };
+    let dy2: i64 = if ly < r {
+        r2 - ((ly as i64) * 2 + 1)
+    } else if ly >= h - r {
+        ((ly as i64) * 2 + 1) - ((h - r) as i64) * 2
+    } else {
+        return true;
+    };
+    dx2 * dx2 + dy2 * dy2 <= r2 * r2
+}
+
+#[total]
+pub fn draw_rounded_rect(
+    canvas: &mut Canvas<'_>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    color: Rgba,
+) {
+    if w <= 0 || h <= 0 || color.a == 0 {
+        return;
+    }
+    let r = min_i32(radius, min_i32(w / 2, h / 2));
+    if r <= 0 {
+        draw_rect(canvas, x, y, w, h, color);
+        return;
+    }
+    let x0 = clamp_axis(x as i64, canvas.width);
+    let y0 = clamp_axis(y as i64, canvas.height);
+    let x1 = clamp_axis((x as i64) + (w as i64), canvas.width);
+    let y1 = clamp_axis((y as i64) + (h as i64), canvas.height);
+    let mut py = y0;
+    while py < y1 {
+        let mut px = x0;
+        while px < x1 {
+            if in_rounded_corner(px - x, py - y, w, h, r) {
+                canvas.blend_pixel(px, py, color);
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+#[total]
+pub fn draw_circle(canvas: &mut Canvas<'_>, cx: i32, cy: i32, radius: i32, color: Rgba) {
+    if radius <= 0 || color.a == 0 {
+        return;
+    }
+    let r64 = radius as i64;
+    let r2 = r64 * r64;
+    let x0 = clamp_axis((cx as i64) - r64, canvas.width);
+    let x1 = clamp_axis((cx as i64) + r64 + 1, canvas.width);
+    let y0 = clamp_axis((cy as i64) - r64, canvas.height);
+    let y1 = clamp_axis((cy as i64) + r64 + 1, canvas.height);
+    let mut py = y0;
+    while py < y1 {
+        let dy = (py - cy) as i64;
+        let dy2 = dy * dy;
+        let mut px = x0;
+        while px < x1 {
+            let dx = (px - cx) as i64;
+            if dx * dx + dy2 <= r2 {
+                canvas.blend_pixel(px, py, color);
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+#[total]
+pub fn draw_ring(
+    canvas: &mut Canvas<'_>,
+    cx: i32,
+    cy: i32,
+    outer_r: i32,
+    inner_r: i32,
+    color: Rgba,
+) {
+    if outer_r <= 0 || color.a == 0 || inner_r >= outer_r {
+        return;
+    }
+    let o64 = outer_r as i64;
+    let outer2 = o64 * o64;
+    let inner2 = if inner_r <= 0 { 0 } else { (inner_r as i64) * (inner_r as i64) };
+    let x0 = clamp_axis((cx as i64) - o64, canvas.width);
+    let x1 = clamp_axis((cx as i64) + o64 + 1, canvas.width);
+    let y0 = clamp_axis((cy as i64) - o64, canvas.height);
+    let y1 = clamp_axis((cy as i64) + o64 + 1, canvas.height);
+    let mut py = y0;
+    while py < y1 {
+        let dy = (py - cy) as i64;
+        let dy2 = dy * dy;
+        let mut px = x0;
+        while px < x1 {
+            let dx = (px - cx) as i64;
+            let d2 = dx * dx + dy2;
+            if d2 <= outer2 && (inner_r <= 0 || d2 >= inner2) {
+                canvas.blend_pixel(px, py, color);
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+#[total]
+fn point_near_segment(
+    px: i32,
+    py: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thresh: i64,
+) -> bool {
+    let vx = (x1 - x0) as i64;
+    let vy = (y1 - y0) as i64;
+    let wx = (px - x0) as i64;
+    let wy = (py - y0) as i64;
+    let len2 = vx * vx + vy * vy;
+    if len2 == 0 {
+        return 4 * (wx * wx + wy * wy) <= thresh;
+    }
+    let dot = wx * vx + wy * vy;
+    if dot <= 0 {
+        return 4 * (wx * wx + wy * wy) <= thresh;
+    }
+    if dot >= len2 {
+        let ex = (px - x1) as i64;
+        let ey = (py - y1) as i64;
+        return 4 * (ex * ex + ey * ey) <= thresh;
+    }
+    let cross = wx * vy - wy * vx;
+    4 * cross * cross <= thresh * len2
+}
+
+#[total]
+pub fn draw_line(
+    canvas: &mut Canvas<'_>,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thickness: i32,
+    color: Rgba,
+) {
+    if thickness <= 0 || color.a == 0 {
+        return;
+    }
+    let pad = (thickness as i64) / 2 + 1;
+    let min_x = clamp_axis((min_i32(x0, x1) as i64) - pad, canvas.width);
+    let max_x = clamp_axis((max_i32(x0, x1) as i64) + pad + 1, canvas.width);
+    let min_y = clamp_axis((min_i32(y0, y1) as i64) - pad, canvas.height);
+    let max_y = clamp_axis((max_i32(y0, y1) as i64) + pad + 1, canvas.height);
+    let t64 = thickness as i64;
+    let thresh = if thickness == 1 { 2 } else { t64 * t64 };
+    let mut py = min_y;
+    while py < max_y {
+        let mut px = min_x;
+        while px < max_x {
+            if point_near_segment(px, py, x0, y0, x1, y1, thresh) {
+                canvas.blend_pixel(px, py, color);
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+#[total]
+fn edge_fn(ax: i32, ay: i32, bx: i32, by: i32, px: i32, py: i32) -> i64 {
+    ((px - ax) as i64) * ((by - ay) as i64) - ((py - ay) as i64) * ((bx - ax) as i64)
+}
+
+#[total]
+pub fn draw_triangle(
+    canvas: &mut Canvas<'_>,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    color: Rgba,
+) {
+    if color.a == 0 {
+        return;
+    }
+    let min_x = clamp_axis(min_i32(x0, min_i32(x1, x2)) as i64, canvas.width);
+    let max_x = clamp_axis((max_i32(x0, max_i32(x1, x2)) as i64) + 1, canvas.width);
+    let min_y = clamp_axis(min_i32(y0, min_i32(y1, y2)) as i64, canvas.height);
+    let max_y = clamp_axis((max_i32(y0, max_i32(y1, y2)) as i64) + 1, canvas.height);
+    let mut py = min_y;
+    while py < max_y {
+        let mut px = min_x;
+        while px < max_x {
+            let e0 = edge_fn(x0, y0, x1, y1, px, py);
+            let e1 = edge_fn(x1, y1, x2, y2, px, py);
+            let e2 = edge_fn(x2, y2, x0, y0, px, py);
+            if (e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0) {
+                canvas.blend_pixel(px, py, color);
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+#[total]
+pub fn draw_progress_bar(
+    canvas: &mut Canvas<'_>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    progress_q16: i64,
+    bg: Rgba,
+    fg: Rgba,
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let p = clamp_i64(progress_q16, 0, SCALE);
+    let r = min_i32(h / 2, w / 2);
+    draw_rounded_rect(canvas, x, y, w, h, r, bg);
+    let fill_w = (((w as i64) * p) / SCALE) as i32;
+    if fill_w > 0 {
+        let fg_r = min_i32(fill_w / 2, r);
+        draw_rounded_rect(canvas, x, y, fill_w, h, fg_r, fg);
+    }
+}
+
+#[total]
+fn isqrt_i64(n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        if x <= 0 {
+            return 0;
+        }
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+#[total]
+fn scale_alpha_16(a: u8, cov: i64) -> u8 {
+    if cov <= 0 {
+        0
+    } else if cov >= 16 {
+        a
+    } else {
+        (((a as i64) * cov + 8) / 16) as u8
+    }
+}
+
+#[total]
+pub fn draw_circle_aa(canvas: &mut Canvas<'_>, cx: i32, cy: i32, radius: i32, color: Rgba) {
+    if radius <= 0 || color.a == 0 {
+        return;
+    }
+    let r64 = radius as i64;
+    let r16 = r64 * 16;
+    let inner2 = if r64 > 1 { (r64 - 1) * (r64 - 1) } else { 0 };
+    let outer2 = (r64 + 1) * (r64 + 1);
+    let x0 = clamp_axis((cx as i64) - r64 - 1, canvas.width);
+    let x1 = clamp_axis((cx as i64) + r64 + 2, canvas.width);
+    let y0 = clamp_axis((cy as i64) - r64 - 1, canvas.height);
+    let y1 = clamp_axis((cy as i64) + r64 + 2, canvas.height);
+    let mut py = y0;
+    while py < y1 {
+        let dy = (py - cy) as i64;
+        let dy2 = dy * dy;
+        let mut px = x0;
+        while px < x1 {
+            let dx = (px - cx) as i64;
+            let d2 = dx * dx + dy2;
+            if d2 <= inner2 {
+                canvas.blend_pixel(px, py, color);
+            } else if d2 < outer2 {
+                let dist16 = isqrt_i64(d2 * 256);
+                let cov = clamp_i64(r16 + 8 - dist16, 0, 16);
+                let a = scale_alpha_16(color.a, cov);
+                if a > 0 {
+                    canvas.blend_pixel(px, py, color.with_alpha(a));
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+#[total]
+fn rounded_corner_cov16(lx: i32, ly: i32, w: i32, h: i32, r: i32) -> i64 {
+    let r16 = (r as i64) * 16;
+    let dx16: i64 = if lx < r {
+        r16 - ((lx as i64) * 16 + 8)
+    } else if lx >= w - r {
+        ((lx as i64) * 16 + 8) - ((w - r) as i64) * 16
+    } else {
+        return 16;
+    };
+    let dy16: i64 = if ly < r {
+        r16 - ((ly as i64) * 16 + 8)
+    } else if ly >= h - r {
+        ((ly as i64) * 16 + 8) - ((h - r) as i64) * 16
+    } else {
+        return 16;
+    };
+    let dist16 = isqrt_i64(dx16 * dx16 + dy16 * dy16);
+    clamp_i64(r16 + 8 - dist16, 0, 16)
+}
+
+#[total]
+pub fn draw_rounded_rect_aa(
+    canvas: &mut Canvas<'_>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    color: Rgba,
+) {
+    if w <= 0 || h <= 0 || color.a == 0 {
+        return;
+    }
+    let r = min_i32(radius, min_i32(w / 2, h / 2));
+    if r <= 0 {
+        draw_rect(canvas, x, y, w, h, color);
+        return;
+    }
+    let x0 = clamp_axis(x as i64, canvas.width);
+    let y0 = clamp_axis(y as i64, canvas.height);
+    let x1 = clamp_axis((x as i64) + (w as i64), canvas.width);
+    let y1 = clamp_axis((y as i64) + (h as i64), canvas.height);
+    let mut py = y0;
+    while py < y1 {
+        let mut px = x0;
+        while px < x1 {
+            let cov = rounded_corner_cov16(px - x, py - y, w, h, r);
+            let a = scale_alpha_16(color.a, cov);
+            if a > 0 {
+                canvas.blend_pixel(px, py, color.with_alpha(a));
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+#[total]
+pub fn draw_shadow_rect(
+    canvas: &mut Canvas<'_>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    spread: i32,
+    color: Rgba,
+) {
+    if w <= 0 || h <= 0 || color.a == 0 {
+        return;
+    }
+    if spread <= 0 {
+        draw_rounded_rect_aa(canvas, x, y, w, h, radius, color);
+        return;
+    }
+    let steps = min_i32(spread, 8);
+    let denom = (steps * (steps + 1)) / 2;
+    if steps <= 0 || denom <= 0 {
+        return;
+    }
+    let mut s = steps;
+    while s >= 1 {
+        let off = (s * spread) / steps;
+        let weight = steps + 1 - s;
+        let a_i32 = ((color.a as i32) * weight + denom / 2) / denom;
+        let layer_a = if a_i32 > 255 { 255 } else if a_i32 < 1 { 1 } else { a_i32 as u8 };
+        draw_rounded_rect_aa(
+            canvas,
+            x - off,
+            y - off,
+            w + off * 2,
+            h + off * 2,
+            radius + off,
+            color.with_alpha(layer_a),
+        );
+        s -= 1;
+    }
+}
+
+#[total]
+fn collect_scanline_hits(
+    xs: &[i32],
+    ys: &[i32],
+    n: usize,
+    py: i32,
+    hits: &mut [i32],
+) -> usize {
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < n && i < xs.len() && i < ys.len() {
+        let j = if i + 1 < n { i + 1 } else { 0 };
+        if j < xs.len() && j < ys.len() {
+            let y0 = ys[i];
+            let y1 = ys[j];
+            if (y0 <= py && y1 > py) || (y1 <= py && y0 > py) {
+                let dy = (y1 - y0) as i64;
+                if dy != 0 && count < hits.len() {
+                    let x0 = xs[i] as i64;
+                    let x1 = xs[j] as i64;
+                    let ix = x0 + (((py as i64) - (y0 as i64)) * (x1 - x0)) / dy;
+                    hits[count] = ix as i32;
+                    count += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    count
+}
+
+#[total]
+fn sort_hits(hits: &mut [i32], count: usize) {
+    let lim = if count > hits.len() { hits.len() } else { count };
+    let mut i: usize = 1;
+    while i < lim {
+        let key = hits[i];
+        let mut j = i;
+        while j > 0 && hits[j - 1] > key {
+            hits[j] = hits[j - 1];
+            j -= 1;
+        }
+        hits[j] = key;
+        i += 1;
+    }
+}
+
+/// Scanline even-odd polygon fill over caller scratch `hits` (no 16-vert cap).
+#[total]
+pub fn draw_polygon_scratch(
+    canvas: &mut Canvas<'_>,
+    xs: &[i32],
+    ys: &[i32],
+    hits: &mut [i32],
+    color: Rgba,
+) -> bool {
+    let n0 = if xs.len() < ys.len() { xs.len() } else { ys.len() };
+    if hits.len() < n0 {
+        return false;
+    }
+    let n = n0;
+    if n < 3 || color.a == 0 {
+        return true;
+    }
+    let mut min_y = ys[0];
+    let mut max_y = ys[0];
+    let mut i: usize = 1;
+    while i < n {
+        min_y = min_i32(min_y, ys[i]);
+        max_y = max_i32(max_y, ys[i]);
+        i += 1;
+    }
+    let y0 = clamp_axis(min_y as i64, canvas.height);
+    let y1 = clamp_axis((max_y as i64) + 1, canvas.height);
+    let mut py = y0;
+    while py < y1 {
+        let hc = collect_scanline_hits(xs, ys, n, py, hits);
+        sort_hits(hits, hc);
+        let mut k: usize = 0;
+        while k + 1 < hc {
+            let sx0 = clamp_axis(hits[k] as i64, canvas.width);
+            let sx1 = clamp_axis(hits[k + 1] as i64, canvas.width);
+            let mut px = sx0;
+            while px < sx1 {
+                canvas.blend_pixel(px, py, color);
+                px += 1;
+            }
+            k += 2;
+        }
+        py += 1;
+    }
+    true
+}
+
+#[total]
+pub fn draw_polygon(canvas: &mut Canvas<'_>, xs: &[i32], ys: &[i32], color: Rgba) {
+    let mut hits = [0i32; 1024];
+    let _ = draw_polygon_scratch(canvas, xs, ys, &mut hits, color);
+}
+
+/// Unbounded star rasterizer: caller `buf` needs `>= 6 * points` `i32` elements.
+#[total]
+pub fn draw_star_scratch(
+    canvas: &mut Canvas<'_>,
+    cx: i32,
+    cy: i32,
+    outer_r: i32,
+    inner_r: i32,
+    points: u32,
+    angle_turns_q16: i64,
+    color: Rgba,
+    buf: &mut [i32],
+) -> bool {
+    if points < 3 || outer_r <= 0 || color.a == 0 {
+        return true;
+    }
+    let two_p = (points as usize) * 2;
+    if buf.len() < two_p * 3 {
+        return false;
+    }
+    let (xs, rest) = buf.split_at_mut(two_p);
+    let (ys, hits) = rest.split_at_mut(two_p);
+    let n = two_p;
+    let mut i: usize = 0;
+    while i < n {
+        let angle = angle_turns_q16 - (TURN_Q16 / 4) + ((i as i64) * TURN_Q16) / (n as i64);
+        let r = if (i % 2) == 0 { outer_r as i64 } else { inner_r as i64 };
+        xs[i] = cx + ((r * cos_q16(angle)) / SCALE) as i32;
+        ys[i] = cy + ((r * sin_q16(angle)) / SCALE) as i32;
+        i += 1;
+    }
+    draw_polygon_scratch(canvas, xs, ys, hits, color)
+}
+
+#[total]
+pub fn draw_star(
+    canvas: &mut Canvas<'_>,
+    cx: i32,
+    cy: i32,
+    outer_r: i32,
+    inner_r: i32,
+    points: u32,
+    angle_turns_q16: i64,
+    color: Rgba,
+) {
+    let mut buf = [0i32; 3072];
+    let _ = draw_star_scratch(canvas, cx, cy, outer_r, inner_r, points, angle_turns_q16, color, &mut buf);
+}
+
+#[total]
+pub fn draw_transformed_rect(
+    canvas: &mut Canvas<'_>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    xform: Transform2D,
+    color: Rgba,
+) {
+    if w <= 0 || h <= 0 || color.a == 0 {
+        return;
+    }
+    let (x0, y0) = xform.apply_i32(x, y);
+    let (x1, y1) = xform.apply_i32(x + w, y);
+    let (x2, y2) = xform.apply_i32(x + w, y + h);
+    let (x3, y3) = xform.apply_i32(x, y + h);
+    let xs: [i32; 4] = [x0, x1, x2, x3];
+    let ys: [i32; 4] = [y0, y1, y2, y3];
+    draw_polygon(canvas, &xs, &ys, color);
+}
+

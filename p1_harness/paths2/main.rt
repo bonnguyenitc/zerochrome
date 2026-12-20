@@ -1,0 +1,21 @@
+#![targets("x86_64-linux")]
+
+//! Deterministic test harness for `remotion_paths2`.
+//! Emits framed text lines (`TXT00000`) and RGB24 images (`IMG000NN`) to stdout.
+
+mod hbuf;
+mod tests_svg;
+mod tests_raster;
+mod tests_shapes;
+
+use std::arena::PageArena;
+
+fn main() -> u8 {
+    let mut arena = PageArena::with_slab_bytes(64 * 1024 * 1024);
+    tests_svg::run_svg_roundtrip(&mut arena);
+    tests_svg::run_metrics(&mut arena);
+    tests_raster::run_raster(&mut arena);
+    tests_shapes::run_shapes(&mut arena);
+    arena.free();
+    0
+}

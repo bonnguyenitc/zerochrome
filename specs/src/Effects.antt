@@ -1,0 +1,109 @@
+-- Formal specifications and machine-checked proofs for remotion_fx.
+-- Covers 8-bit channel clamping, temporal motion-blur averaging,
+-- radial vignette attenuation, and Q16.16 procedural noise interpolation.
+
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Nat use div-le_of_le-mul, mul-div_cancel, mul-le-mul, mul-le-mul_left, mul-zero, mul_comm, zero-div
+from std.Path use ◌≡◌
+
+-- 8-bit channel upper-bound clamp.
+abbrev pub clamp255 : ℕ → ℕ
+clamp255 n = min n 255
+
+pub clamp255_in_bounds : (n : ℕ) → clamp255 n ≤ 255
+clamp255_in_bounds n = omega
+
+pub clamp255_idempotent : (n : ℕ) → clamp255 (clamp255 n) ≡ clamp255 n
+clamp255_idempotent n = omega
+
+pub clamp255_le : (n : ℕ) → n ≤ 255 → clamp255 n ≡ n
+clamp255_le n h = omega
+
+-- Temporal motion-blur frame accumulator average.
+abbrev pub mblur_avg : ℕ → ℕ → ℕ
+mblur_avg sum samples = sum / samples
+
+pub mblur_avg_in_bounds : (sum samples : ℕ) → 0 < samples → sum ≤ samples * 255 → mblur_avg sum samples ≤ 255
+mblur_avg_in_bounds sum samples hs hbound = div-le_of_le-mul samples hbound
+
+pub mblur_avg_zero : (samples : ℕ) → mblur_avg 0 samples ≡ 0
+mblur_avg_zero samples = zero-div samples
+
+pub mblur_avg_const : (c samples : ℕ) → 0 < samples → mblur_avg (samples * c) samples ≡ c
+mblur_avg_const c samples hs =
+    let step : samples * c ≡ c * samples = mul_comm samples c in
+    let res : c * samples / samples ≡ c = mul-div_cancel c omega in
+    rw step res
+
+-- Radial vignette channel attenuation: (c * factor) / 255.
+abbrev pub vignette_apply : ℕ → ℕ → ℕ
+vignette_apply c factor = (c * factor) / 255
+
+pub vignette_in_bounds : (c factor : ℕ) → c ≤ 255 → factor ≤ 255 → vignette_apply c factor ≤ 255
+vignette_in_bounds c factor hc hf = div-le_of_le-mul 255 (mul-le-mul hc hf)
+
+pub vignette_identity : (c : ℕ) → c ≤ 255 → vignette_apply c 255 ≡ c
+vignette_identity c hc = omega
+
+pub vignette_zero : (c : ℕ) → vignette_apply c 0 ≡ 0
+vignette_zero c = omega
+
+-- Q16.16 procedural value-noise interpolation: a + (b - a) * t / 65536.
+abbrev pub noise_mix : ℕ → ℕ → ℕ → ℕ
+noise_mix a b t = a + (b - a) * t / 65536
+
+pub noise_mix_in_bounds :
+    (a b t : ℕ) → a ≤ b → b ≤ 65536 → t ≤ 65536 → noise_mix a b t ≤ 65536
+noise_mix_in_bounds a b t hab hb ht =
+    let step1 : (b - a) * t ≤ (b - a) * 65536 = mul-le-mul_left (b - a) ht in
+    let step2 : (b - a) * 65536 ≡ 65536 * (b - a) = mul_comm (b - a) 65536 in
+    let step3 : (b - a) * t ≤ 65536 * (b - a) = rw (← step2) step1 in
+    let step4 : (b - a) * t / 65536 ≤ b - a = div-le_of_le-mul 65536 step3 in
+    omega step4
+
+pub noise_mix_zero : (a b : ℕ) → noise_mix a b 0 ≡ a
+noise_mix_zero a b =
+    let z1 : (b - a) * 0 ≡ 0 = mul-zero (b - a) in
+    let z2 : 0 / 65536 ≡ 0 = zero-div 65536 in
+    omega (z1, z2)
+
+pub noise_mix_one : (a b : ℕ) → a ≤ b → noise_mix a b 65536 ≡ b
+noise_mix_one a b hab =
+    let c : (b - a) * 65536 / 65536 ≡ b - a = mul-div_cancel (b - a) omega in
+    omega c
+
+-- Q8.8 cinema shader RGB channel interpolation: (a * (256 - t) + b * t) / 256.
+abbrev pub lerp256 : ℕ → ℕ → ℕ → ℕ
+lerp256 a b t = (a * (256 - t) + b * t) / 256
+
+pub lerp256_in_bounds : (a b t : ℕ) → a ≤ 255 → b ≤ 255 → t ≤ 256 → lerp256 a b t ≤ 255
+lerp256_in_bounds a b t ha hb ht =
+    let h1 : a * (256 - t) ≤ 255 * (256 - t) = mul-le-mul ha omega in
+    let h2 : b * t ≤ 255 * t = mul-le-mul hb omega in
+    let h3 : a * (256 - t) + b * t ≤ 255 * (256 - t) + 255 * t = omega (h1, h2) in
+    let h4 : 255 * (256 - t) + 255 * t ≤ 256 * 255 = omega ht in
+    let h5 : a * (256 - t) + b * t ≤ 256 * 255 = omega (h3, h4) in
+    div-le_of_le-mul 256 h5
+
+pub lerp256_zero : (a b : ℕ) → lerp256 a b 0 ≡ a
+lerp256_zero a b =
+    let z : b * 0 ≡ 0 = mul-zero b in
+    let c : a * 256 / 256 ≡ a = mul-div_cancel a omega in
+    omega (z, c)
+
+pub lerp256_one : (a b : ℕ) → lerp256 a b 256 ≡ b
+lerp256_one a b =
+    let z : a * 0 ≡ 0 = mul-zero a in
+    let c : b * 256 / 256 ≡ b = mul-div_cancel b omega in
+    omega (z, c)
+
+-- Cinema stereo audio soft-knee saturator upper bound: 24576 + (ex * 8191) / (24576 + ex) ≤ 32767.
+abbrev pub soft_clip_pos : ℕ → ℕ
+soft_clip_pos ex = 24576 + (ex * 8191) / (24576 + ex)
+
+pub soft_clip_pos_bounded : (ex : ℕ) → soft_clip_pos ex ≤ 32767
+soft_clip_pos_bounded ex =
+    let h1 : ex * 8191 ≤ (24576 + ex) * 8191 = mul-le-mul omega omega in
+    let h2 : (ex * 8191) / (24576 + ex) ≤ 8191 = div-le_of_le-mul (24576 + ex) h1 in
+    omega h2
+

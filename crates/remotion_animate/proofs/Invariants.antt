@@ -1,0 +1,27 @@
+-- Loop invariants and termination measures for remotion_animate.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.remotion_animate.crate.given use
+    interpolate-interpolate_keyframes-given, spring-measure_spring-given, spring-spring-given
+from RattleGenerated.Prelude use length, ◌-◌, ◌≤◌
+
+abbrev pub interpolate-interpolate_keyframes {𝓁} : interpolate-interpolate_keyframes-given {𝓁, _}
+interpolate-interpolate_keyframes = record {
+  loop-i = λ now.
+      (now.i ≤ now.n) × (now.n ≤ length now.inputs.now) × (now.n ≤ length now.outputs.now);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub spring-spring {𝓁} : spring-spring-given {𝓁, _}
+spring-spring = record {
+  loop-f = λ now. now.f ≤ now.frame;
+  loop-f-measure = λ now. now.frame - now.f;
+}
+
+abbrev pub spring-measure_spring {𝓁} : spring-measure_spring-given {𝓁, _}
+spring-measure_spring = record {
+  loop-f = λ now. now.f ≤ now.max_frames;
+  loop-f-measure = λ now. now.max_frames - now.f;
+}

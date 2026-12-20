@@ -1,0 +1,40 @@
+#![targets("x86_64-linux")]
+
+//! Pure-Rattle Remotion v4 math kernels: physics spring, easing/bezier, colors,
+//! deterministic random, and 2D/3D/4D simplex noise (deterministic fixed point).
+
+pub mod m4math;
+pub mod spring4;
+pub mod easing4;
+pub mod interp4;
+pub mod color4;
+pub mod random4;
+pub mod simplex4;
+
+pub use m4math::{
+    ONE_Q24, SCALE_Q16, clamp_i64, mul_q24, div_q24, q16_to_q24, q24_to_q16, mul_q16_round,
+    sin_cos_q24, exp_q24, sqrt_q24, atan2_q24, cbrt_q24, ln_q24, pow_q24,
+};
+pub use spring4::{
+    SpringCfg4, spring_default_cfg, spring_q16, measure_spring_q16, spring_state_at_q24,
+};
+pub use easing4::{
+    EASE_LINEAR, EASE_QUAD, EASE_CUBIC, EASE_SIN, EASE_CIRCLE, EASE_EXP, EASE_ELASTIC,
+    EASE_BACK, EASE_BOUNCE, EASE_POLY, EASE_STEP0, EASE_STEP1, EASE_BEZIER_EASE,
+    bezier_q16, bezier_q24, ease_remotion, ease_in, ease_out, ease_in_out, ease_combinator,
+};
+pub use interp4::{
+    EXTRAP_EXTEND, EXTRAP_CLAMP, EXTRAP_IDENTITY, EXTRAP_WRAP,
+    interpolate_q16_eased, interpolate_stops_eased,
+};
+pub use color4::{
+    parse_color_rgba, interpolate_color_q16, interpolate_color_alpha_lerp,
+};
+pub use random4::{
+    random_remotion_q32, random_remotion_q16, random_number_int_q32, random_number_q16_q32,
+    random_number_int_q16, random_number_q16_q16, random_null_q16, hash_seed_bytes,
+};
+pub use simplex4::{
+    perm_table_from_seed, perm_table_from_u32, simplex2_q16, simplex3_q16, simplex4_q16,
+    simplex2_q24, simplex3_q24, simplex4_q24,
+};

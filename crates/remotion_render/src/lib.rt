@@ -1,0 +1,34 @@
+#![targets("x86_64-linux")]
+
+pub mod color;
+pub mod canvas;
+pub mod shapes;
+pub mod paths;
+pub mod text;
+pub mod transitions;
+pub mod audio;
+pub mod media;
+pub mod captions;
+pub mod filters;
+
+pub use color::{Rgba, BlendMode, blend_u8, blend_channel_mode, blend_mode, source_over, lerp_color};
+pub use canvas::Canvas;
+pub use shapes::{
+    draw_rect, draw_rect_outline, draw_rounded_rect, draw_circle, draw_ring,
+    draw_line, draw_triangle, draw_progress_bar,
+    draw_circle_aa, draw_rounded_rect_aa, draw_shadow_rect,
+    draw_polygon, draw_star, draw_transformed_rect,
+    draw_polygon_scratch, draw_star_scratch,
+};
+pub use paths::{PathCmd, draw_path_stroke};
+pub use text::{
+    draw_char, draw_text, draw_text_centered, measure_text_width, draw_u32,
+    draw_text_shadow, draw_text_centered_shadow, fit_text_scale,
+    draw_text_smooth, draw_text_centered_smooth, draw_text_wrapped,
+};
+pub use transitions::{TransitionKind, composite_transition};
+pub use audio::{synth_sample, mix_clamp_i16, AudioWaveform, AudioClip, render_audio_frame};
+pub use media::{PpmInfo, parse_ppm, draw_ppm_scaled};
+pub use captions::{CaptionCue, active_caption_index, caption_word_index, draw_caption_bar};
+pub use filters::{box_blur_rect, box_blur_rect_scratch, tint_rect};
+

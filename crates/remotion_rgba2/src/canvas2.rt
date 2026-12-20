@@ -1,0 +1,484 @@
+//! Slice-backed premultiplied RGBA32 drawing primitives and clip stack.
+
+use crate::premul2::{
+    px_clamp_premul, px_from_straight, px_scale_alpha, source_over, Px,
+};
+use crate::util2::{clamp_q16, isqrt_u64, max_i64, min_i64};
+
+/// Clips the four coordinates to non-negative canvas bounds.
+#[total]
+fn clamp_rect_bounds(
+    rx: i32, ry: i32, rw: i32, rh: i32,
+    cx0: i32, cy0: i32, cx1: i32, cy1: i32,
+    w: u32, h: u32,
+) -> (i64, i64, i64, i64) {
+    let bx0 = max_i64(max_i64(rx as i64, cx0 as i64), 0);
+    let by0 = max_i64(max_i64(ry as i64, cy0 as i64), 0);
+    let bx1 = min_i64(min_i64((rx as i64) + (rw as i64), cx1 as i64), w as i64);
+    let by1 = min_i64(min_i64((ry as i64) + (rh as i64), cy1 as i64), h as i64);
+    if bx1 <= bx0 || by1 <= by0 {
+        return (0, 0, 0, 0);
+    }
+    (bx0, by0, bx1, by1)
+}
+
+/// Fills the whole canvas with a premultiplied color.
+#[total]
+pub fn rgba_clear(pixels: &mut [u8], w: u32, h: u32, color: Px) {
+    let total = (w as u64) * (h as u64);
+    if total > 4611686018427387903 {
+        return;
+    }
+    let npx = total as usize;
+    if pixels.len() < npx * 4 {
+        return;
+    }
+    let c = px_clamp_premul(color);
+    let mut i: usize = 0;
+    while i < npx {
+        let idx = i * 4;
+        pixels[idx] = c.r;
+        pixels[idx + 1] = c.g;
+        pixels[idx + 2] = c.b;
+        pixels[idx + 3] = c.a;
+        i += 1;
+    }
+}
+
+/// Overwrites a clipped rectangle with a premultiplied color (no blending).
+#[total]
+pub fn rgba_fill_rect(
+    pixels: &mut [u8], w: u32, h: u32,
+    x0: i32, y0: i32, x1: i32, y1: i32,
+    clip_x0: i32, clip_y0: i32, clip_x1: i32, clip_y1: i32,
+    color: Px,
+) {
+    let total = (w as u64) * (h as u64);
+    if total > 4611686018427387903 {
+        return;
+    }
+    let npx = total as usize;
+    if pixels.len() < npx * 4 {
+        return;
+    }
+    let (bx0, by0, bx1, by1) =
+        clamp_rect_bounds(x0, y0, x1 - x0, y1 - y0, clip_x0, clip_y0, clip_x1, clip_y1, w, h);
+    let c = px_clamp_premul(color);
+    let mut y = by0;
+    while y < by1 {
+        let mut x = bx0;
+        while x < bx1 {
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            pixels[idx] = c.r;
+            pixels[idx + 1] = c.g;
+            pixels[idx + 2] = c.b;
+            pixels[idx + 3] = c.a;
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+/// Blends a clipped rectangle with a color using W3C blend mode, opacity, alpha.
+#[total]
+pub fn rgba_blend_rect(
+    pixels: &mut [u8], w: u32, h: u32,
+    x0: i32, y0: i32, x1: i32, y1: i32,
+    clip_x0: i32, clip_y0: i32, clip_x1: i32, clip_y1: i32,
+    color: Px, blend: u8, opacity_q16: i64,
+) {
+    let total = (w as u64) * (h as u64);
+    if total > 4611686018427387903 {
+        return;
+    }
+    let npx = total as usize;
+    if pixels.len() < npx * 4 {
+        return;
+    }
+    let (bx0, by0, bx1, by1) =
+        clamp_rect_bounds(x0, y0, x1 - x0, y1 - y0, clip_x0, clip_y0, clip_x1, clip_y1, w, h);
+    let src = px_scale_alpha(px_clamp_premul(color), opacity_q16);
+    if src.a == 0 {
+        return;
+    }
+    let mut y = by0;
+    while y < by1 {
+        let mut x = bx0;
+        while x < bx1 {
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            let dst = Px {
+                r: pixels[idx], g: pixels[idx + 1], b: pixels[idx + 2], a: pixels[idx + 3],
+            };
+            let out = source_over(dst, src, blend);
+            pixels[idx] = out.r;
+            pixels[idx + 1] = out.g;
+            pixels[idx + 2] = out.b;
+            pixels[idx + 3] = out.a;
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+/// Signed-distance anti-aliased circle using a 1-pixel coverage ramp (Q16 coords).
+#[total]
+pub fn rgba_draw_circle_aa(
+    pixels: &mut [u8], w: u32, h: u32,
+    cx_q16: i64, cy_q16: i64, radius_q16: i64,
+    clip_x0: i32, clip_y0: i32, clip_x1: i32, clip_y1: i32,
+    color: Px, blend: u8, opacity_q16: i64,
+) {
+    if radius_q16 <= 0 {
+        return;
+    }
+    let total = (w as u64) * (h as u64);
+    if total > 4611686018427387903 || pixels.len() < (total as usize) * 4 {
+        return;
+    }
+    let pad = 2 * 65536;
+    let xs = max_i64(max_i64((cx_q16 - radius_q16 - pad) / 65536, clip_x0 as i64), 0);
+    let ys = max_i64(max_i64((cy_q16 - radius_q16 - pad) / 65536, clip_y0 as i64), 0);
+    let xe = min_i64(min_i64((cx_q16 + radius_q16 + pad) / 65536 + 1, clip_x1 as i64), w as i64);
+    let ye = min_i64(min_i64((cy_q16 + radius_q16 + pad) / 65536 + 1, clip_y1 as i64), h as i64);
+    let mut y = ys;
+    while y < ye {
+        let mut x = xs;
+        while x < xe {
+            let dx = x * 65536 + 32768 - cx_q16;
+            let dy = y * 65536 + 32768 - cy_q16;
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            circle_aa_px(pixels, idx, dx, dy, radius_q16, color, blend, opacity_q16);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[total]
+fn circle_aa_px(
+    pixels: &mut [u8], idx: usize, dx: i64, dy: i64, radius_q16: i64,
+    color: Px, blend: u8, opacity_q16: i64,
+) {
+    let d2 = dx * dx + dy * dy;
+    if d2 < 0 || idx + 3 >= pixels.len() {
+        return;
+    }
+    let dist_q16 = isqrt_u64(d2 as u64) as i64;
+    let cov = clamp_q16(radius_q16 - dist_q16 + 32768);
+    if cov <= 0 {
+        return;
+    }
+    let eff = (clamp_q16(opacity_q16) * cov) / 65536;
+    let src = px_scale_alpha(px_clamp_premul(color), eff);
+    if src.a == 0 {
+        return;
+    }
+    let dst = Px {
+        r: pixels[idx], g: pixels[idx + 1], b: pixels[idx + 2], a: pixels[idx + 3],
+    };
+    let out = source_over(dst, src, blend);
+    pixels[idx] = out.r;
+    pixels[idx + 1] = out.g;
+    pixels[idx + 2] = out.b;
+    pixels[idx + 3] = out.a;
+}
+
+/// Converts a straight RGBA32 byte buffer to premultiplied in place.
+#[total]
+pub fn rgba_premultiply_in_place(pixels: &mut [u8], npixels: usize) {
+    let n = if pixels.len() / 4 < npixels { pixels.len() / 4 } else { npixels };
+    let mut i: usize = 0;
+    while i < n {
+        let idx = i * 4;
+        let p = px_from_straight(pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]);
+        pixels[idx] = p.r;
+        pixels[idx + 1] = p.g;
+        pixels[idx + 2] = p.b;
+        pixels[idx + 3] = p.a;
+        i += 1;
+    }
+}
+
+#[total]
+fn blit_blend_px(dst: &mut [u8], idx: usize, sp: Px, tint_q16: i64, blend: u8) {
+    if idx + 3 >= dst.len() {
+        return;
+    }
+    let src = px_scale_alpha(px_clamp_premul(sp), tint_q16);
+    if src.a == 0 {
+        return;
+    }
+    let dp = Px {
+        r: dst[idx], g: dst[idx + 1], b: dst[idx + 2], a: dst[idx + 3],
+    };
+    let out = source_over(dp, src, blend);
+    dst[idx] = out.r;
+    dst[idx + 1] = out.g;
+    dst[idx + 2] = out.b;
+    dst[idx + 3] = out.a;
+}
+
+/// Nearest-neighbor scaled RGBA32 blit of a premultiplied source buffer.
+#[total]
+pub fn rgba_blit_nearest(
+    dst: &mut [u8], dw: u32, dh: u32,
+    src: &[u8], sw: u32, sh: u32,
+    rx: i32, ry: i32, rw: i32, rh: i32,
+    cx0: i32, cy0: i32, cx1: i32, cy1: i32,
+    tint_q16: i64, blend: u8,
+) -> bool {
+    if sw == 0 || sh == 0 || rw <= 0 || rh <= 0 {
+        return false;
+    }
+    let dtot = (dw as u64) * (dh as u64);
+    let stot = (sw as u64) * (sh as u64);
+    if dtot > 4611686018427387903 || stot > 4611686018427387903 {
+        return false;
+    }
+    if dst.len() < (dtot as usize) * 4 || src.len() < (stot as usize) * 4 {
+        return false;
+    }
+    let (bx0, by0, bx1, by1) = clamp_rect_bounds(rx, ry, rw, rh, cx0, cy0, cx1, cy1, dw, dh);
+    let mut y = by0;
+    while y < by1 {
+        let mut sy = ((y - ry as i64) * (sh as i64)) / (rh as i64);
+        if sy < 0 { sy = 0; }
+        if sy >= sh as i64 { sy = sh as i64 - 1; }
+        let mut x = bx0;
+        while x < bx1 {
+            let mut sx = ((x - rx as i64) * (sw as i64)) / (rw as i64);
+            if sx < 0 { sx = 0; }
+            if sx >= sw as i64 { sx = sw as i64 - 1; }
+            let si = ((sy as usize) * (sw as usize) + (sx as usize)) * 4;
+            let sp = Px { r: src[si], g: src[si + 1], b: src[si + 2], a: src[si + 3] };
+            let di = ((y as usize) * (dw as usize) + (x as usize)) * 4;
+            blit_blend_px(dst, di, sp, tint_q16, blend);
+            x += 1;
+        }
+        y += 1;
+    }
+    true
+}
+
+#[total]
+fn blit_coord_q16(local2: i64, src_len: i64, dest_len: i64) -> i64 {
+    if src_len <= 0 || dest_len <= 0 {
+        return 0;
+    }
+    let num = local2 * src_len * 65536;
+    let den = 2 * dest_len;
+    let mut q = num / den - 32768;
+    let max_q = (src_len - 1) * 65536;
+    if q < 0 { q = 0; }
+    if q > max_q { q = max_q; }
+    q
+}
+
+#[total]
+fn bilinear_chan(
+    src: &[u8], sw: u32, x0: i64, y0: i64, x1: i64, y1: i64,
+    fx: i64, fy: i64, ch: usize,
+) -> i64 {
+    let w_us = sw as usize;
+    let i00 = ((y0 as usize) * w_us + (x0 as usize)) * 4 + ch;
+    let i10 = ((y0 as usize) * w_us + (x1 as usize)) * 4 + ch;
+    let i01 = ((y1 as usize) * w_us + (x0 as usize)) * 4 + ch;
+    let i11 = ((y1 as usize) * w_us + (x1 as usize)) * 4 + ch;
+    let lim = src.len();
+    if i00 >= lim || i10 >= lim || i01 >= lim || i11 >= lim {
+        return 0;
+    }
+    let ix = 65536 - fx;
+    let iy = 65536 - fy;
+    let v00 = src[i00] as i64;
+    let v10 = src[i10] as i64;
+    let v01 = src[i01] as i64;
+    let v11 = src[i11] as i64;
+    let sum = v00 * ix * iy + v10 * fx * iy + v01 * ix * fy + v11 * fx * fy;
+    (sum + 2147483648) / 4294967296
+}
+
+#[total]
+fn bilinear_px(
+    src: &[u8], sw: u32, x0: i64, y0: i64, x1: i64, y1: i64, fx: i64, fy: i64,
+) -> Px {
+    Px {
+        r: bilinear_chan(src, sw, x0, y0, x1, y1, fx, fy, 0) as u8,
+        g: bilinear_chan(src, sw, x0, y0, x1, y1, fx, fy, 1) as u8,
+        b: bilinear_chan(src, sw, x0, y0, x1, y1, fx, fy, 2) as u8,
+        a: bilinear_chan(src, sw, x0, y0, x1, y1, fx, fy, 3) as u8,
+    }
+}
+
+/// Bilinear scaled RGBA32 blit of a premultiplied source buffer (clamp-to-edge).
+#[total]
+pub fn rgba_blit_bilinear(
+    dst: &mut [u8], dw: u32, dh: u32,
+    src: &[u8], sw: u32, sh: u32,
+    rx: i32, ry: i32, rw: i32, rh: i32,
+    cx0: i32, cy0: i32, cx1: i32, cy1: i32,
+    tint_q16: i64, blend: u8,
+) -> bool {
+    if sw == 0 || sh == 0 || rw <= 0 || rh <= 0 {
+        return false;
+    }
+    let dtot = (dw as u64) * (dh as u64);
+    let stot = (sw as u64) * (sh as u64);
+    if dtot > 4611686018427387903 || stot > 4611686018427387903 {
+        return false;
+    }
+    if dst.len() < (dtot as usize) * 4 || src.len() < (stot as usize) * 4 {
+        return false;
+    }
+    let (bx0, by0, bx1, by1) = clamp_rect_bounds(rx, ry, rw, rh, cx0, cy0, cx1, cy1, dw, dh);
+    let mut y = by0;
+    while y < by1 {
+        let syq = blit_coord_q16(2 * (y - ry as i64) + 1, sh as i64, rh as i64);
+        let y0 = syq / 65536;
+        let fy = syq % 65536;
+        let y1 = if y0 + 1 < sh as i64 { y0 + 1 } else { y0 };
+        let mut x = bx0;
+        while x < bx1 {
+            let sxq = blit_coord_q16(2 * (x - rx as i64) + 1, sw as i64, rw as i64);
+            let x0 = sxq / 65536;
+            let fx = sxq % 65536;
+            let x1 = if x0 + 1 < sw as i64 { x0 + 1 } else { x0 };
+            let sp = bilinear_px(src, sw, x0, y0, x1, y1, fx, fy);
+            let di = ((y as usize) * (dw as usize) + (x as usize)) * 4;
+            blit_blend_px(dst, di, sp, tint_q16, blend);
+            x += 1;
+        }
+        y += 1;
+    }
+    true
+}
+
+/// Unified RGBA32 blit: chooses nearest or bilinear scaling.
+#[total]
+pub fn rgba_blit_rgba(
+    dst: &mut [u8], dw: u32, dh: u32,
+    src: &[u8], sw: u32, sh: u32,
+    rx: i32, ry: i32, rw: i32, rh: i32,
+    cx0: i32, cy0: i32, cx1: i32, cy1: i32,
+    tint_q16: i64, blend: u8, bilinear: bool,
+) -> bool {
+    if bilinear {
+        return rgba_blit_bilinear(
+            dst, dw, dh, src, sw, sh, rx, ry, rw, rh, cx0, cy0, cx1, cy1, tint_q16, blend,
+        );
+    }
+    rgba_blit_nearest(
+        dst, dw, dh, src, sw, sh, rx, ry, rw, rh, cx0, cy0, cx1, cy1, tint_q16, blend,
+    )
+}
+
+/// Pure helper: intersects (x0,y0,x1,y1) with top of clip stack; returns new depth.
+#[total]
+pub fn push_clip(clips: &mut [i32], depth: u32, x0: i32, y0: i32, x1: i32, y1: i32) -> u32 {
+    if depth == 0 {
+        return depth;
+    }
+    let idx = (depth as usize) * 4;
+    if idx + 3 >= clips.len() {
+        return depth;
+    }
+    let cidx = ((depth - 1) as usize) * 4;
+    let nx0 = max_i64(max_i64(clips[cidx] as i64, x0 as i64), 0);
+    let ny0 = max_i64(max_i64(clips[cidx + 1] as i64, y0 as i64), 0);
+    let nx1 = min_i64(clips[cidx + 2] as i64, x1 as i64);
+    let ny1 = min_i64(clips[cidx + 3] as i64, y1 as i64);
+    clips[idx] = nx0 as i32;
+    clips[idx + 1] = ny0 as i32;
+    clips[idx + 2] = if nx1 < nx0 { nx0 as i32 } else { nx1 as i32 };
+    clips[idx + 3] = if ny1 < ny0 { ny0 as i32 } else { ny1 as i32 };
+    depth + 1
+}
+
+#[total]
+pub fn pop_clip(depth: u32) -> u32 {
+    if depth > 1 {
+        depth - 1
+    } else {
+        depth
+    }
+}
+
+#[total]
+pub fn current_clip(clips: &[i32], depth: u32) -> (i32, i32, i32, i32) {
+    if depth == 0 {
+        return (0, 0, 0, 0);
+    }
+    let idx = ((depth - 1) as usize) * 4;
+    if idx + 3 >= clips.len() {
+        return (0, 0, 0, 0);
+    }
+    (clips[idx], clips[idx + 1], clips[idx + 2], clips[idx + 3])
+}
+
+/// Caller-owned clip stack over an `&mut [i32]` (4 ints per rect).
+#[derive(Drop)]
+pub struct ClipStack<'a> {
+    pub clips: &'a mut [i32],
+    pub depth: u32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl<'a> ClipStack<'a> {
+    #[total]
+    pub fn new(clips: &'a mut [i32], w: i32, h: i32) -> ClipStack<'a> {
+        let mut depth: u32 = 0;
+        if clips.len() >= 4 {
+            clips[0] = 0;
+            clips[1] = 0;
+            clips[2] = w;
+            clips[3] = h;
+            depth = 1;
+        }
+        ClipStack { clips, depth, w, h }
+    }
+
+    #[total]
+    pub fn current(&self) -> (i32, i32, i32, i32) {
+        if self.depth == 0 {
+            return (0, 0, 0, 0);
+        }
+        let idx = ((self.depth - 1) as usize) * 4;
+        if idx + 3 >= self.clips.len() {
+            return (0, 0, 0, 0);
+        }
+        (self.clips[idx], self.clips[idx + 1], self.clips[idx + 2], self.clips[idx + 3])
+    }
+
+    #[total]
+    pub fn push(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+        if self.depth == 0 {
+            return false;
+        }
+        let idx = (self.depth as usize) * 4;
+        if idx + 3 >= self.clips.len() {
+            return false;
+        }
+        let cidx = ((self.depth - 1) as usize) * 4;
+        let nx0 = max_i64(max_i64(self.clips[cidx] as i64, x0 as i64), 0);
+        let ny0 = max_i64(max_i64(self.clips[cidx + 1] as i64, y0 as i64), 0);
+        let nx1 = min_i64(self.clips[cidx + 2] as i64, x1 as i64);
+        let ny1 = min_i64(self.clips[cidx + 3] as i64, y1 as i64);
+        self.clips[idx] = nx0 as i32;
+        self.clips[idx + 1] = ny0 as i32;
+        self.clips[idx + 2] = if nx1 < nx0 { nx0 as i32 } else { nx1 as i32 };
+        self.clips[idx + 3] = if ny1 < ny0 { ny0 as i32 } else { ny1 as i32 };
+        self.depth += 1;
+        true
+    }
+
+    #[total]
+    pub fn pop(&mut self) -> bool {
+        if self.depth > 1 {
+            self.depth -= 1;
+            true
+        } else {
+            false
+        }
+    }
+}

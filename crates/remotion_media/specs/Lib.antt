@@ -1,0 +1,18 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub qoi_rgba_offset : ℕ → ℕ → ℕ → ℕ
+qoi_rgba_offset w x y = (y * w + x) * 4
+
+abbrev pub combine_alpha : ℕ → ℕ → ℕ
+combine_alpha a m = (a * m) / 255
+
+abbrev pub wav_frame_samples : ℕ → ℕ → ℕ
+wav_frame_samples sr fps = cond (eqb fps 0) 0 (sr / fps)
+
+abbrev pub video_frame_idx : ℕ → ℕ → Bool → Option ℕ
+video_frame_idx raw total loop_video =
+    cond (eqb total 0) None (Some (cond loop_video (raw % total) (min raw (total - 1))))

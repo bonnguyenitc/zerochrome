@@ -1,0 +1,17 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub clamp255 : ℕ → ℕ
+clamp255 n = min n 255
+
+abbrev pub mblur_avg : ℕ → ℕ → ℕ
+mblur_avg sum samples = sum / samples
+
+abbrev pub vignette_apply : ℕ → ℕ → ℕ
+vignette_apply c factor = (c * factor) / 255
+
+abbrev pub noise_mix : ℕ → ℕ → ℕ → ℕ
+noise_mix a b t = a + (b - a) * t / 65536

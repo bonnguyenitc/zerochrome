@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Deterministic mock of the remotion-rattle ELF for P0 script tests.
+
+Supports:
+  RENDER raw <start> <end>\n<scene>   -> raw RGB24 frames (width*height*3 bytes each)
+  RENDER audio\n<scene>               -> 44.1 kHz stereo 16-bit WAV
+
+Optional flags (both --flag value and --flag=value):
+  --asset-root DIR   confine IMG/IMG_MASK/SPRITE/VIDEO/AUDIO_FILE paths to DIR
+  --max-pixels N     pixel guardrail
+
+Output bytes depend on start, end, full scene text, and referenced asset contents.
+
+Env fault injection for tests:
+  MOCK_FAIL=1        exit 3 with NDJSON error on stderr
+  MOCK_TRUNCATE=1    drop the last output byte (triggers byte mismatch checks)
+"""
+
+import hashlib
+import json
+import os
+import struct
+import sys
+
+ASSET_DIRECTIVES = {b"IMG", b"IMG_MASK", b"SPRITE", b"VIDEO", b"AUDIO_FILE"}
+
+
+def emit_error(code_num, err_code, message, line=1, col=1):
+    payload = {
+        "level": "error",
+        "code": err_code,
+        "line": line,
+        "col": col,
+        "message": message,
+    }
+    sys.stderr.write(json.dumps(payload) + "\n")
+    sys.stderr.flush()
+    sys.exit(code_num)
+
+
+def parse_argv(argv):
+    asset_root = None
+    max_pixels = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--asset-root":
+            if i + 1 >= len(argv):
+                emit_error(3, "ERR_FLAG", "--asset-root requires a value")
+            asset_root = argv[i + 1]
+            i += 2
+        elif a.startswith("--asset-root="):
+            asset_root = a.split("=", 1)[1]
+            i += 1
+        elif a == "--max-pixels":
+            if i + 1 >= len(argv):
+                emit_error(3, "ERR_FLAG", "--max-pixels requires a value")
+            try:
+                max_pixels = int(argv[i + 1])
+            except ValueError:
+                emit_error(3, "ERR_FLAG", "invalid --max-pixels value")
+            i += 2
+        elif a.startswith("--max-pixels="):
+            try:
+                max_pixels = int(a.split("=", 1)[1])
+            except ValueError:
+                emit_error(3, "ERR_FLAG", "invalid --max-pixels value")
+            i += 1
+        else:
+            i += 1
+    return asset_root, max_pixels
+
+
+def extract_scene_assets(scene_bytes):
+    assets = []
+    for lineno, raw_line in enumerate(scene_bytes.split(b"\n"), start=1):
+        line = raw_line.rstrip(b"\r")
+        stripped = line.lstrip(b" \t")
+        if not stripped or stripped.startswith(b"#"):
+            continue
+        parts = stripped.split(None, 1)
+        if not parts or parts[0] not in ASSET_DIRECTIVES:
+            continue
+        rest = parts[1] if len(parts) > 1 else b""
+        q0 = rest.find(b'"')
+        if q0 < 0:
+            continue
+        q1 = rest.find(b'"', q0 + 1)
+        if q1 < 0:
+            continue
+        path = rest[q0 + 1:q1].decode("utf-8", "surrogateescape")
+        col = line.find(b'"') + 1
+        assets.append((lineno, col, parts[0].decode("ascii"), path))
+    return assets
+
+
+def inside_root(candidate, root_real):
+    try:
+        return os.path.commonpath([candidate, root_real]) == root_real
+    except ValueError:
+        return False
+
+
+def validate_and_hash_assets(scene_bytes, asset_root):
+    root = os.path.abspath(asset_root) if asset_root else os.getcwd()
+    root_real = os.path.realpath(root)
+    records = []
+    for lineno, col, directive, path in extract_scene_assets(scene_bytes):
+        if "\x00" in path:
+            emit_error(4, "ERR_PATH_ESCAPE", "asset path contains NUL byte", lineno, col)
+        if ".." in path.replace("\\", "/").split("/"):
+            emit_error(
+                4,
+                "ERR_PATH_ESCAPE",
+                f"{directive} asset path escapes asset root via '..': {path}",
+                lineno,
+                col,
+            )
+        joined = path if os.path.isabs(path) else os.path.join(root, path)
+        resolved = os.path.realpath(joined)
+        if not inside_root(resolved, root_real):
+            emit_error(
+                4,
+                "ERR_PATH_ESCAPE",
+                f"{directive} asset path escapes asset root {root_real}: {path}",
+                lineno,
+                col,
+            )
+        if not os.path.isfile(resolved) or not os.access(resolved, os.R_OK):
+            emit_error(
+                2,
+                "ERR_ASSET_OPEN",
+                f"{directive} asset missing or unreadable: {path}",
+                lineno,
+                col,
+            )
+        with open(resolved, "rb") as f:
+            data = f.read()
+        records.append((directive, path, hashlib.sha256(data).hexdigest()))
+    records.sort()
+    return records
+
+
+def parse_config(scene_bytes):
+    w, h, fps, dur = 640, 360, 30, 120
+    for raw_line in scene_bytes.split(b"\n"):
+        line = raw_line.rstrip(b"\r")
+        stripped = line.lstrip(b" \t")
+        if not stripped or stripped.startswith(b"#"):
+            continue
+        parts = stripped.split()
+        if len(parts) >= 5 and parts[0] == b"CONFIG":
+            try:
+                w = int(parts[1])
+                h = int(parts[2])
+                fps = int(parts[3])
+                dur = int(parts[4])
+            except ValueError:
+                continue
+            break
+    return w, h, fps, dur
+
+
+def make_seed(mode, start, end, scene_bytes, asset_records):
+    h = hashlib.sha256()
+    h.update(b"mock-remotion-v1|")
+    h.update(mode.encode("ascii"))
+    h.update(b"|")
+    h.update(f"{start}|{end}|".encode("ascii"))
+    h.update(scene_bytes)
+    h.update(b"|assets|")
+    for directive, path, digest in asset_records:
+        h.update(directive.encode("ascii"))
+        h.update(b":")
+        h.update(path.encode("utf-8", "surrogateescape"))
+        h.update(b"=")
+        h.update(digest.encode("ascii"))
+        h.update(b";")
+    return h.digest()
+
+
+def emit_output(data, truncate):
+    if truncate:
+        data = data[:-1] if data else data
+    out = sys.stdout.buffer
+    out.write(data)
+    out.flush()
+
+
+def make_wav(seed, duration_frames, fps):
+    sample_frames = duration_frames * (44100 // fps)
+    if sample_frames < 1:
+        sample_frames = 1
+    pcm_bytes = sample_frames * 4
+    pcm = (seed * ((pcm_bytes + len(seed) - 1) // len(seed)))[:pcm_bytes]
+    data_len = len(pcm)
+    header = (
+        b"RIFF"
+        + struct.pack("<I", 36 + data_len)
+        + b"WAVE"
+        + b"fmt "
+        + struct.pack("<IHHIIHH", 16, 1, 2, 44100, 44100 * 4, 4, 16)
+        + b"data"
+        + struct.pack("<I", data_len)
+    )
+    return header + pcm
+
+
+def main():
+    if os.environ.get("MOCK_FAIL") == "1":
+        emit_error(3, "ERR_MOCK_FAIL", "injected mock failure")
+
+    asset_root, max_pixels = parse_argv(sys.argv[1:])
+    if max_pixels is not None and max_pixels < 1:
+        emit_error(3, "ERR_FLAG", "invalid --max-pixels value")
+
+    payload = sys.stdin.buffer.read()
+    truncate = os.environ.get("MOCK_TRUNCATE") == "1"
+
+    # Showcase JSON mode (used by render-video.sh)
+    if payload.lstrip().startswith(b"{"):
+        try:
+            obj = json.loads(payload.decode("utf-8"))
+        except Exception:
+            emit_error(3, "ERR_PARSE", "invalid JSON request", 1, 1)
+        if not isinstance(obj, dict):
+            emit_error(3, "ERR_PARSE", "JSON request must be an object", 1, 1)
+        mode = obj.get("mode", "raw")
+        try:
+            w = int(obj.get("width", 640))
+            h = int(obj.get("height", 360))
+            fps = int(obj.get("fps", 30))
+            dur = int(obj.get("duration", 150))
+            fstart = int(obj.get("frame_start", 0))
+            fend = int(obj.get("frame_end", dur))
+        except (TypeError, ValueError):
+            emit_error(3, "ERR_PARSE", "invalid numeric request field", 1, 1)
+        if w < 1 or h < 1 or fps < 1 or dur < 1:
+            emit_error(3, "ERR_PARSE", "dimensions/fps/duration must be positive", 1, 1)
+        if max_pixels is not None and w * h > max_pixels:
+            emit_error(3, "ERR_MAX_PIXELS", f"frame {w}x{h} exceeds --max-pixels {max_pixels}")
+        seed = hashlib.sha256(b"mock-showcase-v1|" + payload).digest()
+        if mode == "raw":
+            if fend < fstart:
+                fend = fstart
+            frame_bytes = w * h * 3
+            total = (fend - fstart) * frame_bytes
+            data = (seed * ((total + len(seed) - 1) // len(seed)))[:total]
+            emit_output(data, truncate)
+            return
+        if mode == "audio":
+            audio_dur = dur if dur > 0 else max(1, fend - fstart)
+            emit_output(make_wav(seed, audio_dur, fps), truncate)
+            return
+        emit_error(3, "ERR_PARSE", f"unsupported showcase mode: {mode}", 1, 1)
+
+    if b"\n" in payload:
+        first, rest = payload.split(b"\n", 1)
+    else:
+        first, rest = payload, b""
+    tokens = first.strip().split()
+
+    if len(tokens) >= 1 and tokens[0] == b"RENDER" and len(tokens) >= 2 and tokens[1] == b"audio":
+        mode = "audio"
+        start, end = 0, 0
+        scene_bytes = rest
+    elif (
+        len(tokens) >= 4
+        and tokens[0] == b"RENDER"
+        and tokens[1] == b"raw"
+    ):
+        mode = "raw"
+        try:
+            start = int(tokens[2])
+            end = int(tokens[3])
+        except ValueError:
+            emit_error(3, "ERR_PARSE", "invalid RENDER raw frame range")
+        scene_bytes = rest
+    else:
+        emit_error(3, "ERR_PARSE", "unsupported mock request", 1, 1)
+
+    asset_records = validate_and_hash_assets(scene_bytes, asset_root)
+    w, h, fps, dur = parse_config(scene_bytes)
+    if w < 1 or h < 1 or fps < 1 or dur < 1:
+        emit_error(3, "ERR_PARSE", "CONFIG values must be positive integers")
+    if max_pixels is not None and w * h > max_pixels:
+        emit_error(3, "ERR_MAX_PIXELS", f"frame {w}x{h} exceeds --max-pixels {max_pixels}")
+
+    seed = make_seed(mode, start, end, scene_bytes, asset_records)
+
+    if mode == "raw":
+        if end < start:
+            end = start
+        frame_bytes = w * h * 3
+        total = (end - start) * frame_bytes
+        # Deterministic repeating 32-byte digest pattern, cheap even for 4K.
+        pattern = seed
+        data = (pattern * ((total + len(pattern) - 1) // len(pattern)))[:total]
+        emit_output(data, truncate)
+    else:
+        emit_output(make_wav(seed, dur, fps), truncate)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,479 @@
+//! Premultiplied RGBA32 separable Gaussian blur, drop shadow, and CSS color matrices.
+
+use crate::premul2::{px_clamp_premul, px_from_straight, px_to_straight, source_over, Px};
+use crate::util2::{clamp_q16, clamp_u8_i64};
+use remotion_animate::trig::{cos_q16, sin_q16};
+
+/// Fixed-point `exp(-t)` in Q16 for `t` in Q16 (range-reduced Taylor, <0.02% error).
+#[total]
+fn exp_neg_q16(t_q16: u64) -> u64 {
+    if t_q16 == 0 {
+        return 65536;
+    }
+    let ln2_q16: u64 = 45426;
+    let m = t_q16 / ln2_q16;
+    if m > 20 {
+        return 0;
+    }
+    let r = t_q16 - m * ln2_q16;
+    let mut term: u64 = 65536;
+    let mut sum: u64 = 65536;
+    let mut k: u64 = 1;
+    while k <= 12 {
+        term = ((term * r) / 65536) / k;
+        if term == 0 {
+            k = 13;
+        } else {
+            if k % 2 == 1 {
+                if sum > term { sum = sum - term; } else { sum = 0; }
+            } else {
+                sum = sum + term;
+            }
+            k += 1;
+        }
+    }
+    sum >> (m as u32)
+}
+
+/// Gaussian weight for offset `i` with sigma = radius / 2 (support radius = 2 sigma).
+#[total]
+fn gauss_raw_weight(i: usize, r: usize) -> u64 {
+    if r == 0 {
+        return 65536;
+    }
+    let ii = (i as u64) * (i as u64);
+    let rr = (r as u64) * (r as u64);
+    let t = (ii * 131072) / rr;
+    exp_neg_q16(t)
+}
+
+/// Builds normalized Q16 Gaussian weights `sum = 65536` into `kernel_buf[0..2r+1]`.
+#[total]
+pub fn gauss_kernel_build(radius: u32, kernel_buf: &mut [u32]) -> bool {
+    let r = radius as usize;
+    if r > 1000000 {
+        return false;
+    }
+    let need = 2 * r + 1;
+    if kernel_buf.len() < need {
+        return false;
+    }
+    if r == 0 {
+        kernel_buf[0] = 65536;
+        return true;
+    }
+    let mut total: u64 = 65536;
+    let mut i: usize = 1;
+    while i <= r {
+        total += 2 * gauss_raw_weight(i, r);
+        i += 1;
+    }
+    if total == 0 {
+        return false;
+    }
+    let mut sum_entries: u64 = 0;
+    let mut i: usize = 0;
+    while i <= r {
+        let w = gauss_raw_weight(i, r);
+        let v = (w * 65536 + total / 2) / total;
+        kernel_buf[r + i] = v as u32;
+        kernel_buf[r - i] = v as u32;
+        if i == 0 { sum_entries += v; } else { sum_entries += 2 * v; }
+        i += 1;
+    }
+    let diff: i64 = 65536 - (sum_entries as i64);
+    let nc = (kernel_buf[r] as i64) + diff;
+    if nc <= 0 || nc > 4294967295 {
+        return false;
+    }
+    kernel_buf[r] = nc as u32;
+    true
+}
+
+/// One normalized horizontal Gaussian pass over premultiplied RGBA32 (zero-padded edges).
+#[total]
+fn gauss_h_pass(
+    src: &mut [u8], dst: &mut [u8], w: u32, h: u32, radius: u32, kernel: &mut [u32],
+) {
+    let r64 = radius as i64;
+    let w64 = w as i64;
+    let mut y: i64 = 0;
+    while y < h as i64 {
+        let mut x: i64 = 0;
+        while x < w64 {
+            let mut sr: u64 = 0;
+            let mut sg: u64 = 0;
+            let mut sb: u64 = 0;
+            let mut sa: u64 = 0;
+            let mut k: i64 = -r64;
+            while k <= r64 {
+                let sx = x + k;
+                if sx >= 0 && sx < w64 {
+                    let wt = kernel[(k + r64) as usize] as u64;
+                    let si = ((y as usize) * (w as usize) + (sx as usize)) * 4;
+                    if si + 3 < src.len() {
+                        sr += (src[si] as u64) * wt;
+                        sg += (src[si + 1] as u64) * wt;
+                        sb += (src[si + 2] as u64) * wt;
+                        sa += (src[si + 3] as u64) * wt;
+                    }
+                }
+                k += 1;
+            }
+            let di = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            if di + 3 < dst.len() {
+                dst[di] = ((sr + 32768) / 65536) as u8;
+                dst[di + 1] = ((sg + 32768) / 65536) as u8;
+                dst[di + 2] = ((sb + 32768) / 65536) as u8;
+                dst[di + 3] = ((sa + 32768) / 65536) as u8;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+/// One normalized vertical Gaussian pass over premultiplied RGBA32 (zero-padded edges).
+#[total]
+fn gauss_v_pass(
+    src: &mut [u8], dst: &mut [u8], w: u32, h: u32, radius: u32, kernel: &mut [u32],
+) {
+    let r64 = radius as i64;
+    let h64 = h as i64;
+    let mut y: i64 = 0;
+    while y < h64 {
+        let mut x: i64 = 0;
+        while x < w as i64 {
+            let mut sr: u64 = 0;
+            let mut sg: u64 = 0;
+            let mut sb: u64 = 0;
+            let mut sa: u64 = 0;
+            let mut k: i64 = -r64;
+            while k <= r64 {
+                let sy = y + k;
+                if sy >= 0 && sy < h64 {
+                    let wt = kernel[(k + r64) as usize] as u64;
+                    let si = ((sy as usize) * (w as usize) + (x as usize)) * 4;
+                    if si + 3 < src.len() {
+                        sr += (src[si] as u64) * wt;
+                        sg += (src[si + 1] as u64) * wt;
+                        sb += (src[si + 2] as u64) * wt;
+                        sa += (src[si + 3] as u64) * wt;
+                    }
+                }
+                k += 1;
+            }
+            let di = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            if di + 3 < dst.len() {
+                dst[di] = ((sr + 32768) / 65536) as u8;
+                dst[di + 1] = ((sg + 32768) / 65536) as u8;
+                dst[di + 2] = ((sb + 32768) / 65536) as u8;
+                dst[di + 3] = ((sa + 32768) / 65536) as u8;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+/// Separable normalized Gaussian blur on premultiplied RGBA32 (no dimension cap).
+/// Requires `scratch.len() >= w*h*4` and `kernel_buf.len() >= 2*radius+1`.
+#[total]
+pub fn gauss_blur_rgba32(
+    pixels: &mut [u8], w: u32, h: u32, radius: u32,
+    kernel_buf: &mut [u32], scratch: &mut [u8],
+) -> bool {
+    let total = (w as u64) * (h as u64);
+    if total > 4611686018427387903 {
+        return false;
+    }
+    let bytes = (total * 4) as usize;
+    if pixels.len() < bytes || scratch.len() < bytes {
+        return false;
+    }
+    if w == 0 || h == 0 || radius == 0 {
+        return true;
+    }
+    if !gauss_kernel_build(radius, kernel_buf) {
+        return false;
+    }
+    gauss_h_pass(pixels, scratch, w, h, radius, kernel_buf);
+    gauss_v_pass(scratch, pixels, w, h, radius, kernel_buf);
+    true
+}
+
+#[total]
+fn shadow_stamp(
+    out: &mut [u8], src: &[u8], w: u32, h: u32, dx: i32, dy: i32,
+    red: u8, green: u8, blue: u8, opacity_q16: i64,
+) {
+    let total = (w as u64) * (h as u64);
+    if total > 4611686018427387903 {
+        return;
+    }
+    let bytes = (total as usize) * 4;
+    if out.len() < bytes || src.len() < bytes {
+        return;
+    }
+    let op = clamp_q16(opacity_q16);
+    let mut y: i64 = 0;
+    while y < h as i64 {
+        let mut x: i64 = 0;
+        while x < w as i64 {
+            let si = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            let a = src[si + 3] as i64;
+            if a > 0 {
+                let eff = (a * op + 32768) / 65536;
+                if eff > 0 {
+                    let tx = x + dx as i64;
+                    let ty = y + dy as i64;
+                    if tx >= 0 && tx < w as i64 && ty >= 0 && ty < h as i64 {
+                        let sp = px_from_straight(red, green, blue, clamp_u8_i64(eff));
+                        let di = ((ty as usize) * (w as usize) + (tx as usize)) * 4;
+                        out[di] = sp.r;
+                        out[di + 1] = sp.g;
+                        out[di + 2] = sp.b;
+                        out[di + 3] = sp.a;
+                    }
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[total]
+fn composite_src_over_rgba(out: &mut [u8], src: &[u8], npx: usize) {
+    let bytes = npx * 4;
+    if out.len() < bytes || src.len() < bytes {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < npx {
+        let idx = i * 4;
+        let sp = px_clamp_premul(Px {
+            r: src[idx], g: src[idx + 1], b: src[idx + 2], a: src[idx + 3],
+        });
+        let dp = Px {
+            r: out[idx], g: out[idx + 1], b: out[idx + 2], a: out[idx + 3],
+        };
+        let o = source_over(dp, sp, 0);
+        out[idx] = o.r;
+        out[idx + 1] = o.g;
+        out[idx + 2] = o.b;
+        out[idx + 3] = o.a;
+        i += 1;
+    }
+}
+
+/// Renders `src_rgba` over a blurred, offset shadow into `out` (all premultiplied RGBA32).
+#[total]
+pub fn drop_shadow_rgba32(
+    out: &mut [u8], src_rgba: &[u8], w: u32, h: u32, dx: i32, dy: i32, radius: u32,
+    color_r: u8, color_g: u8, color_b: u8, opacity_q16: i64,
+    kernel_buf: &mut [u32], scratch: &mut [u8],
+) -> bool {
+    let total = (w as u64) * (h as u64);
+    if total > 4611686018427387903 {
+        return false;
+    }
+    let bytes = (total as usize) * 4;
+    if out.len() < bytes || src_rgba.len() < bytes || scratch.len() < bytes {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < bytes {
+        out[i] = 0;
+        i += 1;
+    }
+    shadow_stamp(out, src_rgba, w, h, dx, dy, color_r, color_g, color_b, opacity_q16);
+    if radius > 0 {
+        if !gauss_blur_rgba32(out, w, h, radius, kernel_buf, scratch) {
+            return false;
+        }
+    }
+    composite_src_over_rgba(out, src_rgba, total as usize);
+    true
+}
+
+#[total]
+fn matrix_row_eval(
+    m: &[i64], row: usize, rq: i64, gq: i64, bq: i64, aq: i64,
+) -> i64 {
+    let base = row * 5;
+    if base + 4 >= m.len() {
+        return 0;
+    }
+    let v = (m[base] * rq) / 65536 + (m[base + 1] * gq) / 65536
+        + (m[base + 2] * bq) / 65536 + (m[base + 3] * aq) / 65536 + m[base + 4];
+    clamp_q16(v)
+}
+
+#[total]
+fn matrix_apply_px(pixels: &mut [u8], idx: usize, m: &[i64]) {
+    if idx + 3 >= pixels.len() {
+        return;
+    }
+    let p = Px { r: pixels[idx], g: pixels[idx + 1], b: pixels[idx + 2], a: pixels[idx + 3] };
+    let st = px_to_straight(p);
+    let rq = ((st[0] as i64) * 65536 + 127) / 255;
+    let gq = ((st[1] as i64) * 65536 + 127) / 255;
+    let bq = ((st[2] as i64) * 65536 + 127) / 255;
+    let aq = ((st[3] as i64) * 65536 + 127) / 255;
+    let orq = matrix_row_eval(m, 0, rq, gq, bq, aq);
+    let ogq = matrix_row_eval(m, 1, rq, gq, bq, aq);
+    let obq = matrix_row_eval(m, 2, rq, gq, bq, aq);
+    let oaq = matrix_row_eval(m, 3, rq, gq, bq, aq);
+    let oa = clamp_u8_i64((oaq * 255 + 32768) / 65536) as i64;
+    let pr = ((orq * oaq) / 65536 * 255 + 32768) / 65536;
+    let pg = ((ogq * oaq) / 65536 * 255 + 32768) / 65536;
+    let pb = ((obq * oaq) / 65536 * 255 + 32768) / 65536;
+    let cr = if pr > oa { oa } else { pr };
+    let cg = if pg > oa { oa } else { pg };
+    let cb = if pb > oa { oa } else { pb };
+    pixels[idx] = clamp_u8_i64(cr);
+    pixels[idx + 1] = clamp_u8_i64(cg);
+    pixels[idx + 2] = clamp_u8_i64(cb);
+    pixels[idx + 3] = oa as u8;
+}
+
+/// Applies a 4x5 row-major Q16 color matrix (20 entries) to premultiplied RGBA32.
+#[total]
+pub fn color_matrix_3x4(pixels: &mut [u8], w: u32, h: u32, m: &[i64]) -> bool {
+    if m.len() < 20 {
+        return false;
+    }
+    let total = (w as u64) * (h as u64);
+    if total > 4611686018427387903 {
+        return false;
+    }
+    let npx = total as usize;
+    if pixels.len() < npx * 4 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < npx {
+        matrix_apply_px(pixels, i * 4, m);
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn set_identity(m: &mut [i64]) -> bool {
+    if m.len() < 20 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 20 {
+        m[i] = 0;
+        i += 1;
+    }
+    m[0] = 65536;
+    m[6] = 65536;
+    m[12] = 65536;
+    m[18] = 65536;
+    true
+}
+
+#[total]
+pub fn filter_identity_matrix(m: &mut [i64]) -> bool {
+    set_identity(m)
+}
+
+#[total]
+pub fn filter_brightness_matrix(m: &mut [i64], factor_q16: i64) -> bool {
+    if !set_identity(m) {
+        return false;
+    }
+    let f = if factor_q16 < 0 { 0 } else { factor_q16 };
+    m[0] = f;
+    m[6] = f;
+    m[12] = f;
+    true
+}
+
+#[total]
+pub fn filter_contrast_matrix(m: &mut [i64], factor_q16: i64) -> bool {
+    if !set_identity(m) {
+        return false;
+    }
+    let f = factor_q16;
+    let off = (65536 - f) / 2;
+    m[0] = f;
+    m[6] = f;
+    m[12] = f;
+    m[4] = off;
+    m[9] = off;
+    m[14] = off;
+    true
+}
+
+#[total]
+pub fn filter_saturate_matrix(m: &mut [i64], s_q16: i64) -> bool {
+    if !set_identity(m) {
+        return false;
+    }
+    let s = s_q16;
+    let a: i64 = 13959;
+    let b: i64 = 46858;
+    let c: i64 = 4719;
+    m[0] = a + ((65536 - a) * s) / 65536;
+    m[1] = b - (b * s) / 65536;
+    m[2] = c - (c * s) / 65536;
+    m[5] = a - (a * s) / 65536;
+    m[6] = b + ((65536 - b) * s) / 65536;
+    m[7] = c - (c * s) / 65536;
+    m[10] = a - (a * s) / 65536;
+    m[11] = b - (b * s) / 65536;
+    m[12] = c + ((65536 - c) * s) / 65536;
+    true
+}
+
+#[total]
+pub fn filter_sepia_matrix(m: &mut [i64]) -> bool {
+    if !set_identity(m) {
+        return false;
+    }
+    m[0] = 25756;
+    m[1] = 50397;
+    m[2] = 12386;
+    m[5] = 22872;
+    m[6] = 44958;
+    m[7] = 11010;
+    m[10] = 17826;
+    m[11] = 34996;
+    m[12] = 8585;
+    true
+}
+
+#[total]
+fn hue_entry(base: i64, ccoef: i64, scoef: i64, cs: i64, sn: i64) -> i64 {
+    base + (ccoef * cs) / 65536 + (scoef * sn) / 65536
+}
+
+/// CSS `hue-rotate()` matrix; `angle_turns_q16` is a full turn per 65536.
+#[total]
+pub fn filter_hue_rotate_matrix(m: &mut [i64], angle_turns_q16: i64) -> bool {
+    if !set_identity(m) {
+        return false;
+    }
+    let cs = cos_q16(angle_turns_q16);
+    let sn = sin_q16(angle_turns_q16);
+    let a: i64 = 13959;
+    let b: i64 = 46858;
+    let c: i64 = 4719;
+    let inv_a: i64 = 51577;
+    let inv_c: i64 = 60817;
+    m[0] = hue_entry(a, inv_a, -a, cs, sn);
+    m[1] = hue_entry(b, -b, -b, cs, sn);
+    m[2] = hue_entry(c, -c, inv_c, cs, sn);
+    m[5] = hue_entry(a, -a, 9372, cs, sn);
+    m[6] = hue_entry(b, 18678, 9175, cs, sn);
+    m[7] = hue_entry(c, -c, -18547, cs, sn);
+    m[10] = hue_entry(a, -a, -inv_a, cs, sn);
+    m[11] = hue_entry(b, -b, b, cs, sn);
+    m[12] = hue_entry(c, inv_c, c, cs, sn);
+    true
+}

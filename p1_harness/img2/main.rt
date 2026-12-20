@@ -1,0 +1,532 @@
+//! P1 img2 harness: stdin/stdout binary modes for pure-Rattle JPEG decode
+//! (`jpeg`), LRU AssetCache (`cache`), resampler (`resample`), and IDCT (`idct`).
+
+#![targets("x86_64-linux")]
+
+use remotion_img2::asset_cache::{cache_get, cache_init, cache_put, cache_stats};
+use remotion_img2::idct::idct_block_dequant;
+use remotion_img2::markers::{JpegInfo, decode_jpeg, jpeg_info_h, jpeg_info_v, parse_jpeg_info};
+use remotion_img2::resample::resample_rgba;
+use std::arena::{AllocBuf, PageArena, byte_slice, byte_view, view_mut};
+use std::env::argv_copy;
+
+const EINTR_CODE: i32 = 4;
+
+fn bytes_eq(buf: &[u8], n: usize, pat: &[u8]) -> bool {
+    if n != pat.len() || buf.len() < n {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        if buf[i] != pat[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn put_u32_le(buf: &mut [u8], off: usize, v: u32) {
+    if off + 3 < buf.len() {
+        buf[off] = (v & 255) as u8;
+        buf[off + 1] = ((v >> 8) & 255) as u8;
+        buf[off + 2] = ((v >> 16) & 255) as u8;
+        buf[off + 3] = ((v >> 24) & 255) as u8;
+    }
+}
+
+fn put_u64_le(buf: &mut [u8], off: usize, v: u64) {
+    if off + 7 < buf.len() {
+        put_u32_le(buf, off, (v & 4294967295) as u32);
+        put_u32_le(buf, off + 4, (v >> 32) as u32);
+    }
+}
+
+fn read_u32_le(src: &[u8], off: usize) -> u32 {
+    if off + 3 >= src.len() {
+        return 0;
+    }
+    (src[off] as u32)
+        | ((src[off + 1] as u32) << 8)
+        | ((src[off + 2] as u32) << 16)
+        | ((src[off + 3] as u32) << 24)
+}
+
+fn read_u64_le(src: &[u8], off: usize) -> u64 {
+    let lo = read_u32_le(src, off) as u64;
+    let hi = read_u32_le(src, off + 4) as u64;
+    lo | (hi << 32)
+}
+
+fn write_all(fd: u32, data: &[u8]) -> bool {
+    let mut rest = data;
+    while rest.len() > 0 {
+        match std::io::write(fd, rest) {
+            Ok(n) => {
+                if n == 0 || n > rest.len() {
+                    return false;
+                }
+                rest = rest.split_at(n).1;
+            }
+            Err(e) => {
+                if e.code != EINTR_CODE {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn grow_buf(arena: &mut PageArena, old: AllocBuf, total: usize, cap: usize) -> Option<AllocBuf> {
+    if cap > 67108864 {
+        return None;
+    }
+    let nb = arena.alloc_bytes(cap * 2);
+    if nb.ptr_addr == 0 {
+        return None;
+    }
+    let old_s = unsafe { byte_view(old) };
+    let new_s = unsafe { byte_slice(nb) };
+    let mut i: usize = 0;
+    while i < total && i < new_s.len() && i < old_s.len() {
+        new_s[i] = old_s[i];
+        i += 1;
+    }
+    Some(nb)
+}
+
+fn read_stdin(arena: &mut PageArena) -> Option<AllocBuf> {
+    let mut cap: usize = 65536;
+    let mut buf = arena.alloc_bytes(cap);
+    if buf.ptr_addr == 0 {
+        return None;
+    }
+    let mut total: usize = 0;
+    loop {
+        if total == cap {
+            buf = match grow_buf(arena, buf, total, cap) {
+                Some(nb) => nb,
+                None => return None,
+            };
+            cap = cap * 2;
+        }
+        let full = unsafe { byte_slice(buf) };
+        match std::io::read(0, full.split_at_mut(total).1) {
+            Ok(0) => return Some(AllocBuf { ptr_addr: buf.ptr_addr, len: total }),
+            Ok(n) => {
+                if n > cap - total {
+                    return None;
+                }
+                total += n;
+            }
+            Err(e) => {
+                if e.code != EINTR_CODE {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn write_jpeg_header(magic: &[u8; 4], w: u32, h: u32, comps: u32, err: u32) -> bool {
+    let mut hdr = [0u8; 20];
+    hdr[0] = magic[0];
+    hdr[1] = magic[1];
+    hdr[2] = magic[2];
+    hdr[3] = magic[3];
+    put_u32_le(&mut hdr, 4, w);
+    put_u32_le(&mut hdr, 8, h);
+    put_u32_le(&mut hdr, 12, comps);
+    put_u32_le(&mut hdr, 16, err);
+    write_all(1, &hdr)
+}
+
+fn jpeg_fail(code: u32) -> u8 {
+    let _ = write_jpeg_header(b"JPGF", 0, 0, 0, code);
+    0
+}
+
+fn jpeg_scratch_sizes(info: JpegInfo) -> Option<(u64, u64, u64)> {
+    if !info.valid {
+        return None;
+    }
+    let w = info.width as u64;
+    let h = info.height as u64;
+    let comps = info.components as usize;
+    let hmax = info.hmax as u64;
+    let vmax = info.vmax as u64;
+    if w == 0 || h == 0 || w > 65535 || h > 65535 || comps < 1 || comps > 4 || hmax == 0 || vmax == 0 {
+        return None;
+    }
+    let mcus_x = (w + 8 * hmax - 1) / (8 * hmax);
+    let mcus_y = (h + 8 * vmax - 1) / (8 * vmax);
+    let mut blocks: u64 = 0;
+    let mut plane_bytes: u64 = 0;
+    let mut ci: usize = 0;
+    while ci < comps {
+        let hs = jpeg_info_h(info, ci) as u64;
+        let vs = jpeg_info_v(info, ci) as u64;
+        if hs == 0 || vs == 0 {
+            return None;
+        }
+        let cw = (w * hs + hmax - 1) / hmax;
+        let ch = (h * vs + vmax - 1) / vmax;
+        plane_bytes += cw * ch;
+        blocks += (mcus_x * hs) * (mcus_y * vs);
+        ci += 1;
+    }
+    let out_bytes = w * h * 4;
+    if out_bytes > 268435456 || plane_bytes > 268435456 || blocks > 2000000 {
+        return None;
+    }
+    Some((blocks, plane_bytes, out_bytes))
+}
+
+fn run_jpeg(arena: &mut PageArena, src: &[u8]) -> u8 {
+    let info = parse_jpeg_info(src);
+    let sizes = match jpeg_scratch_sizes(info) {
+        Some(s) => s,
+        None => return jpeg_fail(1),
+    };
+    let blocks = sizes.0 as usize;
+    let plane_bytes = sizes.1 as usize;
+    let out_bytes = sizes.2 as usize;
+    let meta_p = arena.alloc_typed::<i32>(256);
+    let qt_p = arena.alloc_typed::<i32>(260);
+    let huff_p = arena.alloc_typed::<i32>(2192);
+    let coeff_p = arena.alloc_typed::<i32>(blocks * 64);
+    let planes_b = arena.alloc_bytes(plane_bytes);
+    let out_b = arena.alloc_bytes(out_bytes);
+    if meta_p.is_null() || qt_p.is_null() || huff_p.is_null() || coeff_p.is_null() || planes_b.ptr_addr == 0 || out_b.ptr_addr == 0 {
+        return jpeg_fail(2);
+    }
+    let meta = unsafe { view_mut::<i32>(meta_p, 256) };
+    let qt = unsafe { view_mut::<i32>(qt_p, 260) };
+    let huff = unsafe { view_mut::<i32>(huff_p, 2192) };
+    let coeffs = unsafe { view_mut::<i32>(coeff_p, blocks * 64) };
+    let planes = unsafe { byte_slice(planes_b) };
+    let out = unsafe { byte_slice(out_b) };
+    let res = decode_jpeg(src, out, meta, qt, huff, coeffs, planes);
+    if !res.ok {
+        return jpeg_fail(res.err);
+    }
+    if !write_jpeg_header(b"JPG0", res.width, res.height, res.components, 0) {
+        return 3;
+    }
+    let need = (res.width as usize) * (res.height as usize) * 4;
+    if need > out.len() {
+        return 4;
+    }
+    let ov = unsafe { byte_view(out_b) };
+    if write_all(1, ov.split_at(need).0) { 0 } else { 5 }
+}
+
+#[derive(Copy, Clone)]
+struct CacheStep {
+    pos: usize,
+    res: i64,
+    ok: bool,
+}
+
+fn cache_exec_one(src: &[u8], pos: usize, keys: &mut [u64], bytes: &mut [u64], ticks: &mut [u64], used: &mut [u8], offs: &mut [u64], pool: &mut [u8], stats: &mut [u64], tick: u64) -> CacheStep {
+    let bad = CacheStep { pos, res: -1, ok: false };
+    if pos + 20 > src.len() {
+        return bad;
+    }
+    let op = read_u32_le(src, pos);
+    let key = read_u64_le(src, pos + 4);
+    let len = read_u64_le(src, pos + 12);
+    let mut np = pos + 20;
+    if op == 0 {
+        if len > (src.len() - np) as u64 {
+            return bad;
+        }
+        let data = src.split_at(np).1.split_at(len as usize).0;
+        let res = cache_put(keys, bytes, ticks, used, offs, pool, stats, key, data, tick);
+        np += len as usize;
+        CacheStep { pos: np, res, ok: true }
+    } else {
+        let res = cache_get(keys, ticks, used, stats, key, tick);
+        CacheStep { pos: np, res, ok: true }
+    }
+}
+
+fn cache_run_ops(src: &[u8], keys: &mut [u64], bytes: &mut [u64], ticks: &mut [u64], used: &mut [u8], offs: &mut [u64], pool: &mut [u8], stats: &mut [u64], n_ops: usize, out: &mut [u8]) -> i64 {
+    let mut outpos: usize = 8;
+    let mut pos: usize = 16;
+    let mut tick: u64 = 0;
+    let mut i: usize = 0;
+    while i < n_ops {
+        tick += 1;
+        let st = cache_exec_one(src, pos, keys, bytes, ticks, used, offs, pool, stats, tick);
+        if !st.ok {
+            return -1;
+        }
+        pos = st.pos;
+        if outpos + 16 > out.len() {
+            return -1;
+        }
+        put_u64_le(out, outpos, st.res as u64);
+        put_u64_le(out, outpos + 8, stats[3]);
+        outpos += 16;
+        i += 1;
+    }
+    if outpos + 56 + 8 > out.len() {
+        return -1;
+    }
+    let cs = cache_stats(bytes, used, stats);
+    put_u64_le(out, outpos, cs.hits);
+    put_u64_le(out, outpos + 8, cs.misses);
+    put_u64_le(out, outpos + 16, cs.evictions);
+    put_u64_le(out, outpos + 24, cs.bytes_used);
+    put_u64_le(out, outpos + 32, cs.puts);
+    put_u64_le(out, outpos + 40, cs.gets);
+    put_u64_le(out, outpos + 48, if cs.ok { 1 } else { 0 });
+    outpos += 56;
+    put_u64_le(out, outpos, keys.len() as u64);
+    outpos += 8;
+    cache_dump_slots(keys, bytes, ticks, used, offs, pool, out, outpos)
+}
+
+fn cache_dump_slots(keys: &[u64], bytes: &[u64], ticks: &[u64], used: &[u8], offs: &[u64], pool: &[u8], out: &mut [u8], start: usize) -> i64 {
+    let n = keys.len();
+    let mut op = start;
+    let mut i: usize = 0;
+    while i < n {
+        if op + 40 > out.len() {
+            return -1;
+        }
+        let is_used: u64 = if used[i] != 0 { 1 } else { 0 };
+        put_u64_le(out, op, is_used);
+        put_u64_le(out, op + 8, keys[i]);
+        put_u64_le(out, op + 16, bytes[i]);
+        put_u64_le(out, op + 24, offs[i]);
+        put_u64_le(out, op + 32, ticks[i]);
+        op += 40;
+        if is_used != 0 {
+            let off = offs[i] as usize;
+            let blen = bytes[i] as usize;
+            if off + blen > pool.len() || op + blen > out.len() {
+                return -1;
+            }
+            let mut j: usize = 0;
+            while j < blen {
+                out[op + j] = pool[off + j];
+                j += 1;
+            }
+            op += blen;
+        }
+        i += 1;
+    }
+    op as i64
+}
+
+fn cache_out_cap(n_slots: usize, pool_cap: usize, n_ops: usize) -> i64 {
+    if n_slots == 0 || n_slots > 4096 || pool_cap > 16777216 || n_ops > 200000 {
+        return -1;
+    }
+    let cap: u64 = 8 + (n_ops as u64) * 16 + 56 + 8 + (n_slots as u64) * 40 + (pool_cap as u64) + 256;
+    if cap > 67108864 {
+        return -1;
+    }
+    cap as i64
+}
+
+fn run_cache(arena: &mut PageArena, src: &[u8]) -> u8 {
+    if src.len() < 16 {
+        return 2;
+    }
+    let n_slots = read_u32_le(src, 0) as usize;
+    let pool_cap = read_u32_le(src, 4) as usize;
+    let n_ops = read_u32_le(src, 8) as usize;
+    let cap = cache_out_cap(n_slots, pool_cap, n_ops);
+    if cap < 0 {
+        return 2;
+    }
+    let keys_p = arena.alloc_typed::<u64>(n_slots);
+    let bytes_p = arena.alloc_typed::<u64>(n_slots);
+    let ticks_p = arena.alloc_typed::<u64>(n_slots);
+    let offs_p = arena.alloc_typed::<u64>(n_slots);
+    let stats_p = arena.alloc_typed::<u64>(8);
+    let used_b = arena.alloc_bytes(n_slots);
+    let pool_b = arena.alloc_bytes(pool_cap);
+    let out_b = arena.alloc_bytes(cap as usize);
+    if keys_p.is_null() || bytes_p.is_null() || ticks_p.is_null() || offs_p.is_null() || stats_p.is_null() || used_b.ptr_addr == 0 || pool_b.ptr_addr == 0 || out_b.ptr_addr == 0 {
+        return 3;
+    }
+    let keys = unsafe { view_mut::<u64>(keys_p, n_slots) };
+    let bytes = unsafe { view_mut::<u64>(bytes_p, n_slots) };
+    let ticks = unsafe { view_mut::<u64>(ticks_p, n_slots) };
+    let offs = unsafe { view_mut::<u64>(offs_p, n_slots) };
+    let stats = unsafe { view_mut::<u64>(stats_p, 8) };
+    let used = unsafe { byte_slice(used_b) };
+    let pool = unsafe { byte_slice(pool_b) };
+    let out = unsafe { byte_slice(out_b) };
+    if !cache_init(keys, bytes, ticks, used, offs, stats) {
+        return 4;
+    }
+    out[0] = b'C'; out[1] = b'A'; out[2] = b'C'; out[3] = b'H';
+    out[4] = b'0'; out[5] = b'0'; out[6] = b'0'; out[7] = b'1';
+    let end = cache_run_ops(src, keys, bytes, ticks, used, offs, pool, stats, n_ops, out);
+    cache_emit(out_b, end)
+}
+
+fn cache_emit(out_b: AllocBuf, end: i64) -> u8 {
+    if end < 0 {
+        return 5;
+    }
+    let ov = unsafe { byte_view(out_b) };
+    let need = end as usize;
+    if need > ov.len() {
+        return 6;
+    }
+    if write_all(1, ov.split_at(need).0) { 0 } else { 7 }
+}
+
+fn resample_fail(code: u32) -> u8 {
+    let mut hdr = [0u8; 20];
+    hdr[0] = b'R'; hdr[1] = b'S'; hdr[2] = b'M'; hdr[3] = b'P';
+    hdr[4] = b'F'; hdr[5] = b'A'; hdr[6] = b'I'; hdr[7] = b'L';
+    put_u32_le(&mut hdr, 8, code);
+    let _ = write_all(1, &hdr);
+    0
+}
+
+fn run_resample(arena: &mut PageArena, src: &[u8]) -> u8 {
+    if src.len() < 20 {
+        return resample_fail(1);
+    }
+    let in_w = read_u32_le(src, 0);
+    let in_h = read_u32_le(src, 4);
+    let out_w = read_u32_le(src, 8);
+    let out_h = read_u32_le(src, 12);
+    let kernel = read_u32_le(src, 16);
+    if in_w == 0 || in_h == 0 || out_w == 0 || out_h == 0 || kernel > 2 || in_w > 8192 || in_h > 8192 || out_w > 8192 || out_h > 8192 {
+        return resample_fail(2);
+    }
+    let in_bytes = (in_w as u64) * (in_h as u64) * 4;
+    let out_bytes = (out_w as u64) * (out_h as u64) * 4;
+    let tmp_count = (out_w as u64) * (in_h as u64) * 4;
+    if in_bytes > 134217728 || out_bytes > 134217728 || tmp_count > 67108864 {
+        return resample_fail(3);
+    }
+    if (src.len() as u64) < 20 + in_bytes {
+        return resample_fail(4);
+    }
+    let out_b = arena.alloc_bytes(out_bytes as usize);
+    let tmp_p = arena.alloc_typed::<u32>(tmp_count as usize);
+    if out_b.ptr_addr == 0 || tmp_p.is_null() {
+        return resample_fail(5);
+    }
+    let out = unsafe { byte_slice(out_b) };
+    let tmp = unsafe { view_mut::<u32>(tmp_p, tmp_count as usize) };
+    let in_s = src.split_at(20).1.split_at(in_bytes as usize).0;
+    if !resample_rgba(in_s, in_w, in_h, out, out_w, out_h, kernel as u8, tmp) {
+        return resample_fail(6);
+    }
+    let mut hdr = [0u8; 20];
+    hdr[0] = b'R'; hdr[1] = b'S'; hdr[2] = b'M'; hdr[3] = b'P';
+    hdr[4] = b'0'; hdr[5] = b'0'; hdr[6] = b'0'; hdr[7] = b'1';
+    put_u32_le(&mut hdr, 8, 0);
+    put_u32_le(&mut hdr, 12, out_w);
+    put_u32_le(&mut hdr, 16, out_h);
+    if !write_all(1, &hdr) {
+        return 3;
+    }
+    let ov = unsafe { byte_view(out_b) };
+    if write_all(1, ov.split_at(out_bytes as usize).0) { 0 } else { 4 }
+}
+
+fn idct_fail(code: u32) -> u8 {
+    let mut hdr = [0u8; 12];
+    hdr[0] = b'I'; hdr[1] = b'D'; hdr[2] = b'C'; hdr[3] = b'T';
+    hdr[4] = b'F'; hdr[5] = b'A'; hdr[6] = b'I'; hdr[7] = b'L';
+    put_u32_le(&mut hdr, 8, code);
+    let _ = write_all(1, &hdr);
+    0
+}
+
+fn idct_fill_coeffs(src: &[u8], coeffs: &mut [i32], count: usize) {
+    let mut j: usize = 0;
+    while j < count {
+        coeffs[j] = read_u32_le(src, 4 + j * 4) as i32;
+        j += 1;
+    }
+}
+
+fn idct_write_ok(out_b: AllocBuf, bytes: usize) -> u8 {
+    let mut hdr = [0u8; 8];
+    hdr[0] = b'I'; hdr[1] = b'D'; hdr[2] = b'C'; hdr[3] = b'T';
+    hdr[4] = b'0'; hdr[5] = b'0'; hdr[6] = b'0'; hdr[7] = b'1';
+    if !write_all(1, &hdr) {
+        return 3;
+    }
+    let ov = unsafe { byte_view(out_b) };
+    if write_all(1, ov.split_at(bytes).0) { 0 } else { 4 }
+}
+
+fn run_idct(arena: &mut PageArena, src: &[u8]) -> u8 {
+    if src.len() < 4 {
+        return idct_fail(1);
+    }
+    let nblocks = read_u32_le(src, 0) as usize;
+    if nblocks == 0 || nblocks > 32768 || src.len() < 4 + nblocks * 64 * 4 {
+        return idct_fail(2);
+    }
+    let qt_p = arena.alloc_typed::<i32>(64);
+    let coeff_p = arena.alloc_typed::<i32>(nblocks * 64);
+    let out_b = arena.alloc_bytes(nblocks * 64);
+    if qt_p.is_null() || coeff_p.is_null() || out_b.ptr_addr == 0 {
+        return idct_fail(4);
+    }
+    let qt = unsafe { view_mut::<i32>(qt_p, 64) };
+    let coeffs = unsafe { view_mut::<i32>(coeff_p, nblocks * 64) };
+    let out = unsafe { byte_slice(out_b) };
+    let mut i: usize = 0;
+    while i < 64 {
+        qt[i] = 1;
+        i += 1;
+    }
+    idct_fill_coeffs(src, coeffs, nblocks * 64);
+    let mut b: usize = 0;
+    while b < nblocks {
+        if !idct_block_dequant(coeffs, b * 64, qt, 0, out, 8, 8, b * 64, 0, 0) {
+            return idct_fail(5);
+        }
+        b += 1;
+    }
+    idct_write_ok(out_b, nblocks * 64)
+}
+
+fn main() -> u8 {
+    let mut arg = [0u8; 32];
+    let n = argv_copy(1, &mut arg);
+    let is_jpeg = bytes_eq(&arg, n, b"jpeg");
+    let is_cache = bytes_eq(&arg, n, b"cache");
+    let is_resample = bytes_eq(&arg, n, b"resample");
+    let is_idct = bytes_eq(&arg, n, b"idct");
+    if !is_jpeg && !is_cache && !is_resample && !is_idct {
+        return 2;
+    }
+    let mut arena = PageArena::new();
+    let src_buf = match read_stdin(&mut arena) {
+        Some(b) => b,
+        None => {
+            arena.free();
+            return 3;
+        }
+    };
+    let src = unsafe { byte_view(src_buf) };
+    let rc = if is_jpeg {
+        run_jpeg(&mut arena, src)
+    } else if is_cache {
+        run_cache(&mut arena, src)
+    } else if is_resample {
+        run_resample(&mut arena, src)
+    } else {
+        run_idct(&mut arena, src)
+    };
+    arena.free();
+    rc
+}

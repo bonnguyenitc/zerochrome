@@ -1,0 +1,13 @@
+[package]
+name = "remotion-rattle-py"
+version = "0.1.0"
+edition = "2021"
+description = "PyO3 native Python extension for the remotion-rattle C-ABI bridge"
+license = "MIT"
+
+[lib]
+name = "remotion_rattle_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.22", features = ["extension-module", "abi3-py39"] }

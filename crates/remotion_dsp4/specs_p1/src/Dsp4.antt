@@ -1,0 +1,196 @@
+-- Crate-level formal specifications for remotion_dsp4 (P1 DSP4).
+-- Pure mathematical models of drift-free sample accounting, saturation,
+-- FFT scaling, WSOLA window/overlap, and caption page activity.
+
+from Prim.Native.Nat use
+    zero, suc, one, two, max, min, suc-le-suc, zero-le, ℕ,
+    ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Nat use
+    mul-div-le, div-mul-le_self, le-div_iff_mul-le, min-le_right,
+    mul-le-mul_right, le_trans, div-zero, zero-div, zero-mul, div-add-mod, div-lt_iff_lt-mul, two-mul, mul-div-le,
+    add-mul-div_right, mul-add, mul_assoc, mul_comm, mod-lt,
+    div-le_of_le-mul, sub-add_cancel, add-sub_cancel, sub_self, add-zero, add-suc,
+    zero-add, add_assoc
+from std.Path use refl, ◌≡◌, ◌∙◌, sym, ap
+
+-- Exact rational sample boundary: floor(frame * sr * den / num).
+abbrev pub boundary : ℕ → ℕ → ℕ → ℕ → ℕ
+boundary sr num den frame = (frame * (sr * den)) / num
+
+-- Samples belonging to one frame: boundary(f+1) - boundary(f).
+abbrev pub frame_count : ℕ → ℕ → ℕ → ℕ → ℕ
+frame_count sr num den frame = boundary sr num den (frame + 1) - boundary sr num den frame
+
+-- Sum of per-frame counts over n frames starting at `start`.
+abbrev pub sum_counts : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+sum_counts sr num den start zero = zero
+sum_counts sr num den start (suc n) = sum_counts sr num den start n + frame_count sr num den (start + n)
+
+-- Helper: division by a fixed divisor is monotone.
+abbrev pub div_le_of_le : (k a b : ℕ) → a ≤ b → a / k ≤ b / k
+div_le_of_le zero a b h = rw (div-zero a, div-zero b) zero-le
+div_le_of_le (suc k) a b h =
+    let hk : zero < suc k = omega in
+    (le-div_iff_mul-le hk).1 (le_trans (div-mul-le_self a (suc k)) h)
+
+-- 1. Boundary at frame 0 is exactly 0.
+abbrev pub boundary_zero : (sr num den : ℕ) → boundary sr num den 0 ≡ zero
+boundary_zero sr num den = rw (zero-mul (sr * den), zero-div num) refl
+
+-- 2. Boundary is monotone in the frame index.
+abbrev pub boundary_monotone : (sr num den f g : ℕ) → f ≤ g → boundary sr num den f ≤ boundary sr num den g
+boundary_monotone sr num den f g h =
+    div_le_of_le num (f * (sr * den)) (g * (sr * den)) (mul-le-mul_right (sr * den) h)
+
+-- 3. Floor boundary never exceeds the exact rational position.
+abbrev pub boundary_mul_le : (sr num den f : ℕ) → boundary sr num den f * num ≤ f * (sr * den)
+boundary_mul_le sr num den f = div-mul-le_self (f * (sr * den)) num
+
+-- Helper: adding one is the successor.
+abbrev pub add_one : (n : ℕ) → n + one ≡ suc n
+add_one n = rw (add-suc n zero, add-zero n) refl
+
+-- 4. Telescoping sum identity: summing per-frame counts equals end minus start boundary.
+abbrev pub sum_counts_eq_diff :
+    (sr num den start n : ℕ) → boundary sr num den start ≤ boundary sr num den (start + n)
+    → sum_counts sr num den start n ≡ boundary sr num den (start + n) - boundary sr num den start
+sum_counts_eq_diff sr num den start zero h =
+    rw (add-zero start) (sym (sub_self (boundary sr num den start)))
+sum_counts_eq_diff sr num den start (suc n) h =
+    let hprev = boundary_monotone sr num den start (start + n) (omega) in
+    let hn = sum_counts_eq_diff sr num den start n hprev in
+    let hstep = boundary_monotone sr num den (start + n) (suc (start + n)) (omega) in
+    rw (add-suc start n, add_one (start + n)) (omega (hn, hprev, hstep))
+
+-- 5. Zero cumulative drift from frame 0: the sum telescopes to boundary(n).
+abbrev pub zero_drift_from_start :
+    (sr num den n : ℕ) → sum_counts sr num den zero n ≡ boundary sr num den n
+zero_drift_from_start sr num den n =
+    let hb = boundary_monotone sr num den zero (zero + n) (omega) in
+    let h1 = sum_counts_eq_diff sr num den zero n hb in
+    let h2 = rw (zero-add n) at h1 in
+    let h3 = rw (boundary_zero sr num den) at h2 in
+    omega h3
+
+-- 6. Splitting a frame range: counts add without drift.
+abbrev pub sum_counts_partition :
+    (sr num den start a b : ℕ) → boundary sr num den start ≤ boundary sr num den (start + (a + b))
+    → sum_counts sr num den start (a + b) ≡ sum_counts sr num den start a + sum_counts sr num den (start + a) b
+sum_counts_partition sr num den start a b h =
+    let h1 = sum_counts_eq_diff sr num den start (a + b) h in
+    let h2 = sum_counts_eq_diff sr num den start a
+        (boundary_monotone sr num den start (start + a) (omega)) in
+    let h3 = sum_counts_eq_diff sr num den (start + a) b
+        (boundary_monotone sr num den (start + a) ((start + a) + b) (omega)) in
+    let h4 = boundary_monotone sr num den start (start + a) (omega) in
+    let h5 = boundary_monotone sr num den (start + a) (start + (a + b)) (omega) in
+    let h3r = rw (add_assoc start a b) at h3 in
+    rw h1 (rw h2 (rw h3r (omega (h4, h5))))
+
+-- Helper: adding a remainder smaller than the divisor raises the quotient by at most one.
+abbrev pub div_step_le_one :
+    (A r num : ℕ) → zero < num → r < num → (A + r) / num ≤ A / num + one
+div_step_le_one A r num hn hr =
+    let hA : num * (A / num) + A % num ≡ A = div-add-mod A num in
+    let hmc : (A / num) * num ≡ num * (A / num) = mul_comm (A / num) num in
+    let hEq : (A % num + r) + (A / num) * num ≡ A + r = omega (hA, hmc) in
+    let h1 : (A + r) / num ≡ ((A % num + r) + (A / num) * num) / num =
+        ap (λ (x : ℕ). x / num) (sym hEq) in
+    let h2 : ((A % num + r) + (A / num) * num) / num ≡ (A % num + r) / num + A / num =
+        add-mul-div_right (A % num + r) (A / num) hn in
+    let h2num : two * num ≡ num + num = two-mul num in
+    let hlt : A % num + r < two * num = rw h2num (omega (mod-lt A hn, hr)) in
+    let hqlt : (A % num + r) / num < two = (div-lt_iff_lt-mul hn).1 hlt in
+    let hqle : (A % num + r) / num ≤ one = omega hqlt in
+    rw h1 (rw h2 (omega hqle))
+
+-- 7. Each frame count is at most floor(step) + 1.
+abbrev pub frame_count_upper :
+    (sr num den f : ℕ) → zero < num → frame_count sr num den f ≤ (sr * den) / num + one
+frame_count_upper sr num den f hn =
+    let hstep : num * ((sr * den) / num) + (sr * den) % num ≡ sr * den = div-add-mod (sr * den) num in
+    let hmc : ((sr * den) / num) * num ≡ num * ((sr * den) / num) = mul_comm ((sr * den) / num) num in
+    let hN : (f + one) * (sr * den) ≡ (f * (sr * den) + ((sr * den) / num) * num) + (sr * den) % num =
+        omega (hstep, hmc) in
+    let hr : (sr * den) % num < num = mod-lt (sr * den) hn in
+    let hle0 = div_step_le_one (f * (sr * den) + ((sr * den) / num) * num) ((sr * den) % num) num hn hr in
+    let hle1 = rw (sym hN) at hle0 in
+    let hle2 = rw (add-mul-div_right (f * (sr * den)) ((sr * den) / num) hn) at hle1 in
+    omega hle2
+
+-- 8. Each frame count is at least floor(step).
+abbrev pub frame_count_lower :
+    (sr num den f : ℕ) → zero < num → (sr * den) / num ≤ frame_count sr num den f
+frame_count_lower sr num den f hn =
+    let hstep : num * ((sr * den) / num) + (sr * den) % num ≡ sr * den = div-add-mod (sr * den) num in
+    let hmc : ((sr * den) / num) * num ≡ num * ((sr * den) / num) = mul_comm ((sr * den) / num) num in
+    let hN : (f + one) * (sr * den) ≡ f * (sr * den) + ((sr * den) / num) * num + (sr * den) % num =
+        omega (hstep, hmc) in
+    let hle : f * (sr * den) + ((sr * den) / num) * num ≤ (f + one) * (sr * den) = omega hN in
+    let hdiv = div_le_of_le num (f * (sr * den) + ((sr * den) / num) * num) ((f + one) * (sr * den)) hle in
+    let hdiv2 = rw (add-mul-div_right (f * (sr * den)) ((sr * den) / num) hn) at hdiv in
+    omega hdiv2
+
+-- 9. Clamp bounds: a clamped value stays inside [lo, hi].
+abbrev pub clamp : ℕ → ℕ → ℕ → ℕ
+clamp x lo hi = max lo (min x hi)
+
+abbrev pub clamp_bounds :
+    (x lo hi : ℕ) → lo ≤ hi → (lo ≤ clamp x lo hi) × (clamp x lo hi ≤ hi)
+clamp_bounds x lo hi h = (omega, omega)
+
+-- 10. Clamp identity: values already inside [lo, hi] are unchanged.
+abbrev pub clamp_identity :
+    (x lo hi : ℕ) → lo ≤ x → x ≤ hi → clamp x lo hi ≡ x
+clamp_identity x lo hi hl hh = omega
+
+-- 11. Saturating Q8.24 -> i16 conversion stays within i16 bounds.
+abbrev pub sat_i16_pos : ℕ → ℕ
+sat_i16_pos q = min (q / 256) 32767
+
+abbrev pub sat_i16_pos_bound : (q : ℕ) → sat_i16_pos q ≤ 32767
+sat_i16_pos_bound q = omega
+
+abbrev pub sat_i16_pos_identity :
+    (q : ℕ) → q / 256 ≤ 32767 → sat_i16_pos q ≡ q / 256
+sat_i16_pos_identity q h = omega
+
+-- 12. FFT 1/N prescaling: sum of N prescaled unit samples stays within one full unit.
+abbrev pub fft_scaled_sum_bound :
+    (n : ℕ) → zero < n → n * (65536 / n) ≤ 65536
+fft_scaled_sum_bound n hn = mul-div-le 65536 n
+
+-- 13. FFT bin half-count is strictly below the transform size.
+abbrev pub fft_half_lt : (n : ℕ) → two ≤ n → n / 2 < n
+fft_half_lt n hn = omega
+
+-- 14. WSOLA hop progress: a positive synthesis hop strictly advances output position.
+abbrev pub wsola_hop_progress : (o hop : ℕ) → one ≤ hop → o < o + hop
+wsola_hop_progress o hop h = omega
+
+-- 15. WSOLA output length never exceeds the caller-provided output capacity.
+abbrev pub wsola_out_len : ℕ → ℕ → ℕ → ℕ
+wsola_out_len in_len stretch out_cap = min ((in_len * stretch) / 65536) out_cap
+
+abbrev pub wsola_out_len_le_cap : (in_len stretch out_cap : ℕ) → wsola_out_len in_len stretch out_cap ≤ out_cap
+wsola_out_len_le_cap in_len stretch out_cap = min-le_right ((in_len * stretch) / 65536) out_cap
+
+-- 16. Caption token activity is contained in its interval.
+abbrev pub caption_active : ℕ → ℕ → ℕ → Type 0
+caption_active start end t = (start ≤ t) × (t < end)
+
+abbrev pub caption_active_within :
+    (start end t : ℕ) → caption_active start end t → start ≤ t × t < end
+caption_active_within start end t h = (h.0, h.1)
+
+-- 17. Ordered TikTok pages cannot both be active at the same instant.
+pub record Page : Type 0 where
+  pstart : ℕ
+  pend : ℕ
+
+abbrev pub page_active : Page → ℕ → Type 0
+page_active p t = (p.pstart ≤ t) × (t < p.pend)
+
+abbrev pub ordered_pages_exclusive :
+    (p q : Page) → p.pend ≤ q.pstart → (t : ℕ) → page_active p t → page_active q t → ⊥
+ordered_pages_exclusive p q hsep t hp hq = omega

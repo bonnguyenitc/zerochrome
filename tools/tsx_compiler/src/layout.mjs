@@ -1,0 +1,1724 @@
+// Tier A layout + op emission.
+//
+// Host tree (from runtime.mjs) -> Yoga Flexbox layout -> flat Scene IR op list.
+// The layout pass runs for every frame (React components are pure functions of
+// the frame), then the op list is serialized to Rattle `.rscene` directives.
+
+import Yoga from 'yoga-layout';
+import { resolveStyle, getInheritedText, DEFAULT_INHERITED_TEXT, parseLength } from './style.mjs';
+import { parseColor, parseLinearGradient, sampleGradientStops, mixColor } from './color.mjs';
+import { parseGridTracks, parseGridPlacement, resolveTrackSizes, placeGridItems } from './grid.mjs';
+import { parseSvgPath, parseSvgTransform, scanlineFillSubpaths } from './svg_path.mjs';
+import {
+  measureVtextWidth,
+  wrapText,
+  measureTextBlock,
+  defaultLineHeight,
+} from './textmetrics.mjs';
+
+const Y = Yoga;
+
+function clampByte(v) {
+  const n = Math.round(Number.isFinite(v) ? v : 0);
+  return n < 0 ? 0 : 255 < n ? 255 : n;
+}
+function clamp(v, lo, hi) {
+  return v < lo ? lo : hi < v ? hi : v;
+}
+function applyTextTransform(text, tt) {
+  if (tt === 'uppercase') return text.toUpperCase();
+  if (tt === 'lowercase') return text.toLowerCase();
+  if (tt === 'capitalize') return text.replace(/\b\w/g, (c) => c.toUpperCase());
+  return text;
+}
+function resolveLineHeight(lh, fontSize) {
+  if (lh == null) return defaultLineHeight(fontSize);
+  if (lh <= 4) return Math.max(1, Math.round(fontSize * lh));
+  return Math.max(1, Math.round(lh));
+}
+
+// ---------------------------------------------------------------------------
+// 2D affine helpers (y-down screen coordinates, CSS semantics)
+// ---------------------------------------------------------------------------
+const IDENTITY = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+function matMul(m, n) {
+  // returns m ∘ n (apply n first, then m)
+  return {
+    a: m.a * n.a + m.c * n.b,
+    b: m.b * n.a + m.d * n.b,
+    c: m.a * n.c + m.c * n.d,
+    d: m.b * n.c + m.d * n.d,
+    e: m.a * n.e + m.c * n.f + m.e,
+    f: m.b * n.e + m.d * n.f + m.f,
+  };
+}
+function matApply(m, x, y) {
+  return [m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f];
+}
+function transformMatrix(ops, x, y, w, h) {
+  let m = IDENTITY;
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  for (const op of ops) {
+    if (op.fn === 'translate') {
+      const tx = op.x.unit === '%' ? (op.x.value / 100) * w : op.x.value;
+      const ty = op.y.unit === '%' ? (op.y.value / 100) * h : op.y.value;
+      m = matMul(m, { a: 1, b: 0, c: 0, d: 1, e: tx, f: ty });
+    } else if (op.fn === 'scale') {
+      const t1 = { a: 1, b: 0, c: 0, d: 1, e: cx, f: cy };
+      const s = { a: op.x, b: 0, c: 0, d: op.y, e: 0, f: 0 };
+      const t2 = { a: 1, b: 0, c: 0, d: 1, e: -cx, f: -cy };
+      m = matMul(m, matMul(matMul(t1, s), t2));
+    } else if (op.fn === 'rotate') {
+      const rad = (op.deg * Math.PI) / 180;
+      const cs = Math.cos(rad);
+      const sn = Math.sin(rad);
+      const t1 = { a: 1, b: 0, c: 0, d: 1, e: cx, f: cy };
+      const r = { a: cs, b: sn, c: -sn, d: cs, e: 0, f: 0 };
+      const t2 = { a: 1, b: 0, c: 0, d: 1, e: -cx, f: -cy };
+      m = matMul(m, matMul(matMul(t1, r), t2));
+    }
+  }
+  return m;
+}
+
+function computeGeometry(node, M) {
+  const { x, y, w, h } = node;
+  const [x0, y0] = matApply(M, x, y);
+  const [x1, y1] = matApply(M, x + w, y);
+  const [x2, y2] = matApply(M, x + w, y + h);
+  const [x3, y3] = matApply(M, x, y + h);
+  const rot = (Math.atan2(M.b, M.a) * 180) / Math.PI;
+  const sx = Math.hypot(M.a, M.b);
+  const det = M.a * M.d - M.b * M.c;
+  const sy = sx > 1e-9 ? Math.abs(det) / sx : 1;
+  const [cx, cy] = matApply(M, x + w / 2, y + h / 2);
+  const minX = Math.min(x0, x1, x2, x3);
+  const minY = Math.min(y0, y1, y2, y3);
+  const maxX = Math.max(x0, x1, x2, x3);
+  const maxY = Math.max(y0, y1, y2, y3);
+  const axisAligned = Math.abs(M.b) < 1e-6 && Math.abs(M.c) < 1e-6;
+  return {
+    rot,
+    sx,
+    sy,
+    cx,
+    cy,
+    axisAligned,
+    bbox: { x: minX, y: minY, w: maxX - minX, h: maxY - minY },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Style helpers
+// ---------------------------------------------------------------------------
+function resolvedPadding(style) {
+  return {
+    top: style.paddingTop,
+    right: style.paddingRight,
+    bottom: style.paddingBottom,
+    left: style.paddingLeft,
+  };
+}
+
+function borderRadiusPx(style, w, h) {
+  const br = style.borderRadius;
+  if (!br) return 0;
+  if (br.percent !== undefined) return (Math.min(w, h) * br.percent) / 100;
+  return br.px || 0;
+}
+
+function mapFlexDirection(fd) {
+  switch (fd) {
+    case 'row-reverse':
+      return Y.FLEX_DIRECTION_ROW_REVERSE;
+    case 'column-reverse':
+      return Y.FLEX_DIRECTION_COLUMN_REVERSE;
+    case 'row':
+      return Y.FLEX_DIRECTION_ROW;
+    case 'column':
+    default:
+      return Y.FLEX_DIRECTION_COLUMN;
+  }
+}
+function mapJustify(j) {
+  switch (j) {
+    case 'center':
+      return Y.JUSTIFY_CENTER;
+    case 'flex-end':
+      return Y.JUSTIFY_FLEX_END;
+    case 'space-between':
+      return Y.JUSTIFY_SPACE_BETWEEN;
+    case 'space-around':
+      return Y.JUSTIFY_SPACE_AROUND;
+    case 'space-evenly':
+      return Y.JUSTIFY_SPACE_EVENLY;
+    case 'flex-start':
+    default:
+      return Y.JUSTIFY_FLEX_START;
+  }
+}
+function mapAlign(a) {
+  switch (a) {
+    case 'center':
+      return Y.ALIGN_CENTER;
+    case 'flex-end':
+      return Y.ALIGN_FLEX_END;
+    case 'stretch':
+      return Y.ALIGN_STRETCH;
+    case 'baseline':
+      return Y.ALIGN_BASELINE;
+    case 'flex-start':
+    default:
+      return Y.ALIGN_FLEX_START;
+  }
+}
+function mapAlignSelf(a) {
+  switch (a) {
+    case 'auto':
+      return Y.ALIGN_AUTO;
+    case 'center':
+      return Y.ALIGN_CENTER;
+    case 'flex-end':
+      return Y.ALIGN_FLEX_END;
+    case 'stretch':
+      return Y.ALIGN_STRETCH;
+    case 'baseline':
+      return Y.ALIGN_BASELINE;
+    case 'flex-start':
+    default:
+      return Y.ALIGN_FLEX_START;
+  }
+}
+function setDimension(y, setter, percentSetter, value) {
+  if (value === undefined || value === null || value === 'auto') return;
+  if (typeof value === 'number') {
+    if (Number.isFinite(value)) setter.call(y, value);
+  } else if (typeof value === 'string' && value.endsWith('%')) {
+    const p = parseFloat(value);
+    if (Number.isFinite(p)) percentSetter.call(y, p);
+  }
+}
+
+function applyYogaStyle(y, style) {
+  // Flex direction: plain HTML elements are block-like (column stack) unless
+  // CSS `display:flex` is requested, in which case row is the CSS default.
+  const isFlex = style.display === 'flex';
+  const fd = style.flexDirection || (isFlex ? 'row' : 'column');
+  y.setFlexDirection(mapFlexDirection(fd));
+  if (style.flexWrap) y.setFlexWrap(style.flexWrap === 'wrap' ? Y.WRAP_WRAP : Y.WRAP_NO_WRAP);
+  if (style.justifyContent) y.setJustifyContent(mapJustify(style.justifyContent));
+  if (style.alignItems) y.setAlignItems(mapAlign(style.alignItems));
+  if (style.alignSelf) y.setAlignSelf(mapAlignSelf(style.alignSelf));
+
+  setDimension(y, y.setWidth, y.setWidthPercent, style.width);
+  setDimension(y, y.setHeight, y.setHeightPercent, style.height);
+  setDimension(y, y.setMinWidth, y.setMinWidthPercent, style.minWidth);
+  setDimension(y, y.setMaxWidth, y.setMaxWidthPercent, style.maxWidth);
+  setDimension(y, y.setMinHeight, y.setMinHeightPercent, style.minHeight);
+  setDimension(y, y.setMaxHeight, y.setMaxHeightPercent, style.maxHeight);
+
+  const pad = resolvedPadding(style);
+  for (const [edge, key] of [[Y.EDGE_TOP, 'top'], [Y.EDGE_RIGHT, 'right'], [Y.EDGE_BOTTOM, 'bottom'], [Y.EDGE_LEFT, 'left']]) {
+    const v = pad[key];
+    if (v === undefined) continue;
+    if (typeof v === 'number') y.setPadding(edge, v);
+    else if (typeof v === 'string' && v.endsWith('%')) y.setPaddingPercent(edge, parseFloat(v));
+  }
+  for (const [edge, key] of [[Y.EDGE_TOP, 'marginTop'], [Y.EDGE_RIGHT, 'marginRight'], [Y.EDGE_BOTTOM, 'marginBottom'], [Y.EDGE_LEFT, 'marginLeft']]) {
+    const v = style[key];
+    if (v === undefined) continue;
+    if (v === 'auto') y.setMarginAuto(edge);
+    else if (typeof v === 'number') y.setMargin(edge, v);
+    else if (typeof v === 'string' && v.endsWith('%')) y.setMarginPercent(edge, parseFloat(v));
+  }
+  for (const [edge, key] of [[Y.EDGE_TOP, 'borderTopWidth'], [Y.EDGE_RIGHT, 'borderRightWidth'], [Y.EDGE_BOTTOM, 'borderBottomWidth'], [Y.EDGE_LEFT, 'borderLeftWidth']]) {
+    const v = style[key];
+    if (typeof v === 'number' && v > 0) y.setBorder(edge, v);
+  }
+
+  if (style.position === 'absolute') {
+    y.setPositionType(Y.POSITION_TYPE_ABSOLUTE);
+    for (const [edge, key] of [[Y.EDGE_TOP, 'top'], [Y.EDGE_RIGHT, 'right'], [Y.EDGE_BOTTOM, 'bottom'], [Y.EDGE_LEFT, 'left']]) {
+      const v = style[key];
+      if (v === undefined || v === 'auto') continue;
+      if (typeof v === 'number') y.setPosition(edge, v);
+      else if (typeof v === 'string' && v.endsWith('%')) y.setPositionPercent(edge, parseFloat(v));
+    }
+  }
+
+  if (style.flexGrow !== undefined) y.setFlexGrow(style.flexGrow);
+  if (style.flexShrink !== undefined) y.setFlexShrink(style.flexShrink);
+  if (style.flexBasis !== undefined) {
+    if (style.flexBasis === 'auto') y.setFlexBasisAuto();
+    else if (typeof style.flexBasis === 'number') y.setFlexBasis(style.flexBasis);
+    else if (typeof style.flexBasis === 'string' && style.flexBasis.endsWith('%')) y.setFlexBasisPercent(parseFloat(style.flexBasis));
+  }
+  if (style.gap !== undefined) {
+    if (typeof style.gap === 'number') y.setGap(Y.GUTTER_ALL, style.gap);
+    else if (typeof style.gap === 'string' && style.gap.endsWith('%')) y.setGapPercent(Y.GUTTER_ALL, parseFloat(style.gap));
+  }
+  if (style.rowGap !== undefined) {
+    if (typeof style.rowGap === 'number') y.setGap(Y.GUTTER_ROW, style.rowGap);
+    else if (typeof style.rowGap === 'string' && style.rowGap.endsWith('%')) y.setGapPercent(Y.GUTTER_ROW, parseFloat(style.rowGap));
+  }
+  if (style.columnGap !== undefined) {
+    if (typeof style.columnGap === 'number') y.setGap(Y.GUTTER_COLUMN, style.columnGap);
+    else if (typeof style.columnGap === 'string' && style.columnGap.endsWith('%')) y.setGapPercent(Y.GUTTER_COLUMN, parseFloat(style.columnGap));
+  }
+  if (style.aspectRatio !== undefined) y.setAspectRatio(style.aspectRatio);
+  if (style.overflow === 'hidden') y.setOverflow(Y.OVERFLOW_HIDDEN);
+}
+
+// ---------------------------------------------------------------------------
+// Build layout tree
+// ---------------------------------------------------------------------------
+function makeTextLeaf(text, textStyle, style) {
+  const size = Math.max(1, Math.round(textStyle.fontSize));
+  return {
+    kind: 'text',
+    text: applyTextTransform(String(text), textStyle.textTransform),
+    textStyle,
+    style: style || {},
+    children: [],
+    yoga: null,
+  };
+}
+
+function buildLayoutNode(hostEl, inheritedText, ctx) {
+  const { assets, warn, canvasWidth, canvasHeight } = ctx;
+  const tag = hostEl.tag;
+  const props = hostEl.props || {};
+
+  if (tag === '#text') {
+    const t = String(hostEl.text ?? '');
+    if (t.trim() === '') return null;
+    return makeTextLeaf(t, inheritedText, {});
+  }
+  if (tag === '#audio') {
+    ctx.audioProps.push(props);
+    return null;
+  }
+  if (tag === '#wipe-cover') {
+    // TransitionSeries wipe helper: emits a cover rect at its position in paint order.
+    return {
+      kind: 'wipecover',
+      props,
+      style: { position: 'absolute', top: 0, left: 0, width: 0, height: 0 },
+      children: [],
+      yoga: null,
+    };
+  }
+  const style = resolveStyle(props, warn);
+  if (style.display === 'none') return null;
+  const textStyle = getInheritedText(inheritedText, style);
+
+  if (tag === '#star' || tag === '#noise' || tag === '#mesh3d' || tag === '#glow') {
+    return { kind: 'native', nativeKind: tag.slice(1), props, style, children: [], yoga: null };
+  }
+
+  if (tag === 'img') {
+    const src = props.src ?? props.path ?? '';
+    const image = assets.resolveImage(src);
+    let w = style.width;
+    let h = style.height;
+    if (image) {
+      if (w === undefined && h === undefined) {
+        w = image.width;
+        h = image.height;
+      } else if (w !== undefined && typeof w === 'number' && h === undefined) {
+        h = Math.round((w * image.height) / image.width);
+      } else if (h !== undefined && typeof h === 'number' && w === undefined) {
+        w = Math.round((h * image.width) / image.height);
+      }
+    }
+    const st = { ...style };
+    if (st.width === undefined && w !== undefined) st.width = w;
+    if (st.height === undefined && h !== undefined) st.height = h;
+    return { kind: 'img', props, style: st, image, children: [], yoga: null };
+  }
+
+  if (tag === 'video') {
+    const src = props.src ?? '';
+    const video = assets.resolveVideo(src);
+    const st = { ...style };
+    if (st.width === undefined) st.width = props.width ?? canvasWidth;
+    if (st.height === undefined) st.height = props.height ?? canvasHeight;
+    return { kind: 'video', props, style: st, video, children: [], yoga: null };
+  }
+
+  if (tag === 'svg') {
+    const vb = parseViewBox(props.viewBox);
+    const st = { ...style };
+    if (st.width === undefined && props.width !== undefined) st.width = parseLength(props.width);
+    if (st.height === undefined && props.height !== undefined) st.height = parseLength(props.height);
+    if (vb && st.width === undefined) st.width = vb.w;
+    if (vb && st.height === undefined) st.height = vb.h;
+    return { kind: 'svg', props, style: st, textStyle, viewBox: vb, svgChildren: hostEl.children || [], children: [], yoga: null };
+  }
+
+  // Container / text element
+  const rawChildren = hostEl.children || [];
+  const textBits = [];
+  const elemChildren = [];
+  for (const ch of rawChildren) {
+    if (ch.tag === '#text') {
+      if (String(ch.text ?? '').trim() !== '') textBits.push(String(ch.text));
+    } else if (ch.tag !== '#audio') {
+      elemChildren.push(ch);
+    } else {
+      ctx.audioProps.push(ch.props || {});
+    }
+  }
+
+  if (elemChildren.length === 0 && textBits.length > 0) {
+    const rawText = textBits.join('');
+    if (rawText.trim() === '') {
+      return { kind: 'element', tag, props, style, children: [], yoga: null };
+    }
+    return makeTextLeaf(rawText, textStyle, style);
+  }
+
+  const node = { kind: 'element', tag, props, style, children: [], yoga: null };
+  for (const ch of elemChildren) {
+    const built = buildLayoutNode(ch, textStyle, ctx);
+    if (built) node.children.push(built);
+  }
+  return node;
+}
+
+function parseViewBox(vb) {
+  if (!vb) return null;
+  const parts = String(vb).trim().split(/[\s,]+/).map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null;
+  return { x: parts[0], y: parts[1], w: parts[2], h: parts[3] };
+}
+
+function resolveGapPx(gapVal, avail) {
+  if (gapVal === undefined || gapVal === null) return 0;
+  if (typeof gapVal === 'number') return Number.isFinite(gapVal) ? Math.max(0, gapVal) : 0;
+  if (typeof gapVal === 'string' && gapVal.endsWith('%')) {
+    const p = parseFloat(gapVal);
+    return Number.isFinite(p) && Number.isFinite(avail) ? Math.max(0, (p / 100) * avail) : 0;
+  }
+  return 0;
+}
+
+function computeGridPlan(node, contentW, contentH) {
+  const style = node.style || {};
+  const colGap = resolveGapPx(style.columnGap !== undefined ? style.columnGap : style.gap, contentW);
+  const rowGap = resolveGapPx(style.rowGap !== undefined ? style.rowGap : style.gap, contentH);
+
+  let colTracks = parseGridTracks(style.gridTemplateColumns);
+  if (colTracks.length === 0) colTracks = [{ unit: 'fr', value: 1 }];
+  const cols = resolveTrackSizes(colTracks, contentW, colGap);
+
+  const flowChildren = [];
+  const absChildren = [];
+  for (const ch of node.children) {
+    if (ch.style && ch.style.position === 'absolute') absChildren.push(ch);
+    else flowChildren.push(ch);
+  }
+
+  const items = flowChildren.map((ch) => {
+    const cs = ch.style || {};
+    return {
+      node: ch,
+      colSpec: parseGridPlacement(cs.gridColumn, cs.gridColumnStart, cs.gridColumnEnd),
+      rowSpec: parseGridPlacement(cs.gridRow, cs.gridRowStart, cs.gridRowEnd),
+    };
+  });
+  const { placements, numRows } = placeGridItems(items, colTracks.length);
+
+  // Measure each flow child's natural height within its column span width.
+  const naturalRowH = new Array(numRows).fill(0);
+  const childSpanW = new Array(placements.length);
+  for (let i = 0; i < placements.length; i++) {
+    const pl = placements[i];
+    let cellW = 0;
+    for (let c = pl.col; c < pl.col + pl.colSpan; c++) {
+      cellW += cols.sizes[c] || 0;
+    }
+    cellW += colGap * Math.max(0, pl.colSpan - 1);
+    childSpanW[i] = cellW;
+
+    const cellY = Y.Node.create();
+    cellY.setWidth(cellW);
+    cellY.setFlexDirection(Y.FLEX_DIRECTION_COLUMN);
+    cellY.setAlignItems(Y.ALIGN_STRETCH);
+    const cy = createYogaTree(pl.node);
+    cellY.insertChild(cy, 0);
+    cellY.calculateLayout(cellW, undefined, Y.DIRECTION_LTR);
+    const mh =
+      cy.getComputedHeight() +
+      cy.getComputedMargin(Y.EDGE_TOP) +
+      cy.getComputedMargin(Y.EDGE_BOTTOM);
+    cellY.freeRecursive();
+    pl.node.yoga = null;
+
+    if (pl.rowSpan === 1) {
+      if (mh > naturalRowH[pl.row]) naturalRowH[pl.row] = mh;
+    } else {
+      const share = Math.max(0, (mh - rowGap * (pl.rowSpan - 1)) / pl.rowSpan);
+      for (let r = pl.row; r < pl.row + pl.rowSpan; r++) {
+        if (share > naturalRowH[r]) naturalRowH[r] = share;
+      }
+    }
+  }
+
+  // Compute row heights: explicit gridTemplateRows or auto + stretch to definite contentH.
+  const rowTracksRaw = parseGridTracks(style.gridTemplateRows);
+  let rowSizes;
+  if (rowTracksRaw.length > 0) {
+    const expanded = [];
+    for (let r = 0; r < Math.max(numRows, rowTracksRaw.length); r++) {
+      if (r < rowTracksRaw.length) expanded.push({ ...rowTracksRaw[r] });
+      else expanded.push({ unit: 'px', value: naturalRowH[r] || 0 });
+    }
+    const resolved = resolveTrackSizes(expanded, contentH, rowGap);
+    rowSizes = resolved.sizes.slice(0, numRows);
+    for (let r = 0; r < numRows; r++) {
+      if (rowTracksRaw[r] && rowTracksRaw[r].unit === 'auto') {
+        rowSizes[r] = Math.max(rowSizes[r], naturalRowH[r]);
+      }
+    }
+  } else {
+    rowSizes = naturalRowH.slice();
+    const totalGapY = rowGap * Math.max(0, numRows - 1);
+    const naturalTotalH = rowSizes.reduce((a, b) => a + b, 0) + totalGapY;
+    if (Number.isFinite(contentH) && contentH > naturalTotalH && numRows > 0) {
+      // Stretch auto rows to fill definite container height (standard CSS Grid align-content: stretch).
+      const extraPerRow = (contentH - naturalTotalH) / numRows;
+      for (let r = 0; r < numRows; r++) rowSizes[r] += extraPerRow;
+    }
+  }
+
+  const rowOffsets = new Array(numRows);
+  let ry = 0;
+  for (let r = 0; r < numRows; r++) {
+    rowOffsets[r] = ry;
+    ry += rowSizes[r] + (r < numRows - 1 ? rowGap : 0);
+  }
+
+  return {
+    cols,
+    colGap,
+    rowGap,
+    rowSizes,
+    rowOffsets,
+    totalH: ry,
+    totalW: cols.total,
+    placements,
+    childSpanW,
+    absChildren,
+  };
+}
+
+function createYogaTree(node) {
+  const y = Y.Node.create();
+  node.yoga = y;
+  const st = node.style || {};
+  applyYogaStyle(y, st);
+
+  if (node.kind === 'text') {
+    const ts = node.textStyle;
+    const size = Math.max(1, Math.round(ts.fontSize));
+    const lh = resolveLineHeight(ts.lineHeight, size);
+    const text = node.text;
+    y.setMeasureFunc((width, widthMode, height, heightMode) => {
+      const maxW = widthMode === Y.MEASURE_MODE_UNDEFINED ? Infinity : Math.max(0, width);
+      const m = measureTextBlock(text, size, maxW, lh);
+      let outW;
+      if (widthMode === Y.MEASURE_MODE_EXACTLY) outW = width;
+      else if (widthMode === Y.MEASURE_MODE_AT_MOST) outW = Math.min(m.width, Math.max(0, width));
+      else outW = m.width;
+      let outH;
+      if (heightMode === Y.MEASURE_MODE_EXACTLY) outH = height;
+      else if (heightMode === Y.MEASURE_MODE_AT_MOST) outH = Math.min(m.height, Math.max(0, height));
+      else outH = m.height;
+      return { width: outW, height: outH };
+    });
+    return y;
+  }
+
+  if (st.display === 'grid') {
+    // Grid containers measure their own children in 2D tracks rather than via Yoga Flexbox.
+    y.setMeasureFunc((width, widthMode, height, heightMode) => {
+      const availW = widthMode === Y.MEASURE_MODE_UNDEFINED ? 0 : Math.max(0, width);
+      const availH = heightMode === Y.MEASURE_MODE_EXACTLY ? Math.max(0, height) : NaN;
+      const plan = computeGridPlan(node, availW, availH);
+      let outW;
+      if (widthMode === Y.MEASURE_MODE_EXACTLY) outW = width;
+      else if (widthMode === Y.MEASURE_MODE_AT_MOST) outW = Math.min(Math.max(plan.totalW, availW), width);
+      else outW = plan.totalW;
+      let outH;
+      if (heightMode === Y.MEASURE_MODE_EXACTLY) outH = height;
+      else if (heightMode === Y.MEASURE_MODE_AT_MOST) outH = Math.min(plan.totalH, Math.max(0, height));
+      else outH = plan.totalH;
+      return { width: outW, height: outH };
+    });
+    return y;
+  }
+
+  for (let i = 0; i < node.children.length; i++) {
+    const cy = createYogaTree(node.children[i]);
+    y.insertChild(cy, i);
+  }
+  return y;
+}
+
+// ---------------------------------------------------------------------------
+// Main entry
+// ---------------------------------------------------------------------------
+export function layoutHostTree(hostNodes, opts) {
+  const width = opts.width;
+  const height = opts.height;
+  const frame = opts.frame ?? 0;
+  const assets = opts.assets;
+  const warnings = [];
+  const warn = (m) => {
+    if (!warnings.includes(m)) {
+      warnings.push(m);
+      if (opts.onWarning) opts.onWarning(m);
+    }
+  };
+
+  const ctx = { assets, warn, canvasWidth: width, canvasHeight: height, audioProps: [] };
+
+  const rootYoga = Y.Node.create();
+  rootYoga.setWidth(width);
+  rootYoga.setHeight(height);
+  rootYoga.setFlexDirection(Y.FLEX_DIRECTION_COLUMN);
+  rootYoga.setAlignItems(Y.ALIGN_STRETCH);
+
+  const topNodes = [];
+  for (const el of hostNodes) {
+    const node = buildLayoutNode(el, DEFAULT_INHERITED_TEXT, ctx);
+    if (!node) continue;
+    topNodes.push(node);
+    const cy = createYogaTree(node);
+    rootYoga.insertChild(cy, topNodes.length - 1);
+  }
+
+  // Determine canvas background from the first top-level node that paints one.
+  let bg = { top: [0, 0, 0], bottom: [0, 0, 0] };
+  let bgNode = null;
+  let bgNodeSkip = false;
+  for (const n of topNodes) {
+    const s = n.style || {};
+    if (s.backgroundGradient) {
+      const g = s.backgroundGradient;
+      const isSimpleVertLinear =
+        g.type === 'linear' &&
+        g.vertical !== false &&
+        (!g.stops || g.stops.length <= 2) &&
+        (!g.stops || (g.stops[0].pos <= 0.01 && g.stops[g.stops.length - 1].pos >= 0.99));
+      const top = g.top || g.avg || [0, 0, 0, 255];
+      const bottom = g.bottom || g.avg || [0, 0, 0, 255];
+      bg = { top: [top[0], top[1], top[2]], bottom: [bottom[0], bottom[1], bottom[2]] };
+      bgNode = n;
+      bgNodeSkip = isSimpleVertLinear;
+      break;
+    }
+    if (s.backgroundColor && s.backgroundColor[3] > 0) {
+      const c = s.backgroundColor;
+      bg = { top: [c[0], c[1], c[2]], bottom: [c[0], c[1], c[2]] };
+      bgNode = n;
+      bgNodeSkip = true;
+      break;
+    }
+  }
+  if (bgNode && bgNodeSkip) bgNode.skipBg = true;
+
+  rootYoga.calculateLayout(width, height, Y.DIRECTION_LTR);
+
+  const layoutGridChildren = (node) => {
+    const y = node.yoga;
+    const padL = (y ? y.getComputedPadding(Y.EDGE_LEFT) + y.getComputedBorder(Y.EDGE_LEFT) : 0) || 0;
+    const padR = (y ? y.getComputedPadding(Y.EDGE_RIGHT) + y.getComputedBorder(Y.EDGE_RIGHT) : 0) || 0;
+    const padT = (y ? y.getComputedPadding(Y.EDGE_TOP) + y.getComputedBorder(Y.EDGE_TOP) : 0) || 0;
+    const padB = (y ? y.getComputedPadding(Y.EDGE_BOTTOM) + y.getComputedBorder(Y.EDGE_BOTTOM) : 0) || 0;
+    const contentW = Math.max(0, node.w - padL - padR);
+    const contentH = Math.max(0, node.h - padT - padB);
+    const plan = computeGridPlan(node, contentW, contentH);
+    const alignItems = (node.style && node.style.alignItems) || 'stretch';
+    const justifyItems = (node.style && node.style.justifyItems) || 'stretch';
+
+    for (let i = 0; i < plan.placements.length; i++) {
+      const pl = plan.placements[i];
+      const cellX = plan.cols.offsets[pl.col] || 0;
+      const cellW = plan.childSpanW[i];
+      const cellYPos = plan.rowOffsets[pl.row] || 0;
+      let cellH = 0;
+      for (let r = pl.row; r < pl.row + pl.rowSpan; r++) {
+        cellH += plan.rowSizes[r] || 0;
+      }
+      cellH += plan.rowGap * Math.max(0, pl.rowSpan - 1);
+
+      const cellY = Y.Node.create();
+      cellY.setWidth(cellW);
+      cellY.setHeight(cellH);
+      cellY.setFlexDirection(Y.FLEX_DIRECTION_COLUMN);
+      const jMap = { start: Y.ALIGN_FLEX_START, center: Y.ALIGN_CENTER, end: Y.ALIGN_FLEX_END, stretch: Y.ALIGN_STRETCH };
+      cellY.setAlignItems(jMap[justifyItems] ?? Y.ALIGN_STRETCH);
+      const vMap = { 'flex-start': Y.JUSTIFY_FLEX_START, center: Y.JUSTIFY_CENTER, 'flex-end': Y.JUSTIFY_FLEX_END };
+      if (vMap[alignItems] !== undefined) cellY.setJustifyContent(vMap[alignItems]);
+
+      const cy = createYogaTree(pl.node);
+      const childStyle = pl.node.style || {};
+      const childAlign = childStyle.alignSelf && childStyle.alignSelf !== 'auto' ? childStyle.alignSelf : alignItems;
+      if (childAlign === 'stretch' && childStyle.height === undefined) {
+        cy.setFlexGrow(1);
+      }
+      cellY.insertChild(cy, 0);
+      cellY.calculateLayout(cellW, cellH, Y.DIRECTION_LTR);
+      assignLayout(pl.node, node.x + padL + cellX, node.y + padT + cellYPos);
+      cellY.freeRecursive();
+      pl.node.yoga = null;
+    }
+
+    if (plan.absChildren.length > 0) {
+      const absBox = Y.Node.create();
+      absBox.setWidth(node.w);
+      absBox.setHeight(node.h);
+      for (let i = 0; i < plan.absChildren.length; i++) {
+        absBox.insertChild(createYogaTree(plan.absChildren[i]), i);
+      }
+      absBox.calculateLayout(node.w, node.h, Y.DIRECTION_LTR);
+      for (const ch of plan.absChildren) {
+        assignLayout(ch, node.x, node.y);
+      }
+      absBox.freeRecursive();
+    }
+  };
+
+  const assignLayout = (node, px, py) => {
+    const y = node.yoga;
+    node.x = px + y.getComputedLeft();
+    node.y = py + y.getComputedTop();
+    node.w = y.getComputedWidth();
+    node.h = y.getComputedHeight();
+    if (node.kind === 'text') {
+      node.padL = (y.getComputedPadding(Y.EDGE_LEFT) + y.getComputedBorder(Y.EDGE_LEFT)) || 0;
+      node.padR = (y.getComputedPadding(Y.EDGE_RIGHT) + y.getComputedBorder(Y.EDGE_RIGHT)) || 0;
+      node.padT = (y.getComputedPadding(Y.EDGE_TOP) + y.getComputedBorder(Y.EDGE_TOP)) || 0;
+      node.padB = (y.getComputedPadding(Y.EDGE_BOTTOM) + y.getComputedBorder(Y.EDGE_BOTTOM)) || 0;
+    }
+    if (node.style && node.style.display === 'grid') {
+      layoutGridChildren(node);
+    } else {
+      for (const c of node.children) assignLayout(c, node.x, node.y);
+    }
+  };
+  for (const n of topNodes) assignLayout(n, 0, 0);
+  rootYoga.freeRecursive();
+
+  const ops = [];
+  ops.push({ type: 'bg', top: bg.top, bottom: bg.bottom });
+
+  const bgAtY = (y) => {
+    const t = clamp(height > 1 ? y / height : 0, 0, 1);
+    return [
+      Math.round(bg.top[0] + (bg.bottom[0] - bg.top[0]) * t),
+      Math.round(bg.top[1] + (bg.bottom[1] - bg.top[1]) * t),
+      Math.round(bg.top[2] + (bg.bottom[2] - bg.top[2]) * t),
+    ];
+  };
+
+  const emitNode = (node, parentM, inheritedAlpha, bgCtx) => {
+    const style = node.style || {};
+    const alphaMul = clamp(inheritedAlpha * (style.opacity ?? 1), 0, 1);
+
+    let localM = IDENTITY;
+    if (style.transform && style.transform.length) {
+      localM = transformMatrix(style.transform, node.x, node.y, node.w, node.h);
+    }
+    if (style.position === 'relative') {
+      const left = typeof style.left === 'number' ? style.left : 0;
+      const top = typeof style.top === 'number' ? style.top : 0;
+      if (left || top) localM = matMul(localM, { a: 1, b: 0, c: 0, d: 1, e: left, f: top });
+    }
+    const M = matMul(parentM, localM);
+    const geom = computeGeometry(node, M);
+
+    if (node.kind === 'wipecover') {
+      emitWipeCover(node.props || {});
+      return;
+    }
+
+    emitBoxDecor(node, geom, alphaMul, bgCtx);
+
+    // Track the effective opaque background behind this subtree (used only to
+    // approximate text opacity, since Rattle's VTEXT directive is opaque).
+    let childBg = bgCtx;
+    if (node.w > 0 && node.h > 0) {
+      const s = node.style || {};
+      const ownBg = s.backgroundColor && s.backgroundColor[3] >= 250 ? [s.backgroundColor[0], s.backgroundColor[1], s.backgroundColor[2]] : null;
+      if (ownBg) childBg = ownBg;
+      else if (s.backgroundGradient && s.backgroundGradient.avg) childBg = [s.backgroundGradient.avg[0], s.backgroundGradient.avg[1], s.backgroundGradient.avg[2]];
+    }
+
+    if (node.kind === 'text') emitText(node, geom, alphaMul, childBg);
+    else if (node.kind === 'img') emitImage(node, geom, alphaMul);
+    else if (node.kind === 'video') emitVideo(node, geom, alphaMul);
+    else if (node.kind === 'svg') emitSvg(node, geom, alphaMul);
+    else if (node.kind === 'native') emitNative(node, geom, alphaMul);
+
+    const kids = node.children
+      .map((c, i) => ({ c, i }))
+      .sort((a, b) => {
+        const za = a.c.style && a.c.style.zIndex !== undefined ? a.c.style.zIndex : 0;
+        const zb = b.c.style && b.c.style.zIndex !== undefined ? b.c.style.zIndex : 0;
+        return za - zb || a.i - b.i;
+      });
+    for (const { c } of kids) emitNode(c, M, alphaMul, childBg);
+  };
+
+  const emitBoxDecor = (node, geom, alphaMul, bgCtx) => {
+    if (node.w <= 0 || node.h <= 0) return;
+    const style = node.style || {};
+    const covered = node.skipBg && geom.axisAligned && geom.bbox.x <= 1.5 && geom.bbox.y <= 1.5 && geom.bbox.w >= width - 3 && geom.bbox.h >= height - 3;
+    const bbox = geom.bbox;
+    const rotated = Math.abs(geom.rot) > 0.05 && !geom.axisAligned;
+    const br = style.borderRadius;
+    const wScaled = node.w * geom.sx;
+    const hScaled = node.h * geom.sy;
+    const rBase = borderRadiusPx(style, node.w, node.h) * Math.min(geom.sx, geom.sy);
+    const isCircle = !!br && (br.percent >= 49.5 || rBase >= Math.min(wScaled, hScaled) / 2 - 0.75) && Math.abs(node.w - node.h) <= 1.5;
+    const axisBox = geom.axisAligned
+      ? { x: bbox.x, y: bbox.y, w: bbox.w, h: bbox.h }
+      : { x: geom.cx - wScaled / 2, y: geom.cy - hScaled / 2, w: wScaled, h: hScaled };
+
+    const pushShape = (box, color, circle, radius) => {
+      if (box.w < 0.5 || box.h < 0.5 || !color || color[3] <= 0) return;
+      if (circle) {
+        const r = Math.min(box.w, box.h) / 2;
+        if (r >= 0.5) {
+          ops.push({ type: 'circle', cx: Math.round(box.x + box.w / 2), cy: Math.round(box.y + box.h / 2), r: Math.round(r), color });
+        }
+      } else {
+        ops.push({
+          type: 'rect',
+          x: Math.round(box.x),
+          y: Math.round(box.y),
+          w: Math.max(1, Math.round(box.w)),
+          h: Math.max(1, Math.round(box.h)),
+          radius: Math.round(clamp(radius, 0, Math.min(box.w, box.h) / 2)),
+          color,
+        });
+      }
+    };
+
+    const cornerInset = (pos, len, r) => {
+      if (r <= 0.5) return 0;
+      if (pos < r) {
+        const dy = r - pos;
+        return r - Math.sqrt(Math.max(0, r * r - dy * dy));
+      }
+      if (pos > len - r) {
+        const dy = pos - (len - r);
+        return r - Math.sqrt(Math.max(0, r * r - dy * dy));
+      }
+      return 0;
+    };
+
+    const emitGradientFill = (box, grad, radius, circle) => {
+      if (box.w < 0.5 || box.h < 0.5 || !grad || !grad.stops || grad.stops.length === 0) return;
+      const effR = circle ? Math.min(box.w, box.h) / 2 : clamp(radius, 0, Math.min(box.w, box.h) / 2);
+
+      if (grad.type === 'radial') {
+        const cx = box.x + box.w * (grad.cxPct ?? 0.5);
+        const cy = box.y + box.h * (grad.cyPct ?? 0.5);
+        const maxDist = Math.max(
+          Math.hypot(cx - box.x, cy - box.y),
+          Math.hypot(cx - (box.x + box.w), cy - box.y),
+          Math.hypot(cx - box.x, cy - (box.y + box.h)),
+          Math.hypot(cx - (box.x + box.w), cy - (box.y + box.h)),
+        );
+        const firstStop = grad.stops[0];
+        const lastStop = grad.stops[grad.stops.length - 1];
+        // Native Rattle GLOW fast path for radial spotlights fading to transparent.
+        if (lastStop.color[3] === 0 && firstStop.color[3] > 0) {
+          const glowR = Math.max(2, Math.round(maxDist * (lastStop.pos > 0 ? lastStop.pos : 1)));
+          const a = clampByte(firstStop.color[3] * alphaMul);
+          if (a > 0) {
+            ops.push({
+              type: 'glow',
+              cx: Math.round(cx),
+              cy: Math.round(cy),
+              radius: glowR,
+              color: [firstStop.color[0], firstStop.color[1], firstStop.color[2], a],
+            });
+          }
+          return;
+        }
+        // Multi-stop radial gradient: base outer color + concentric interpolated circles.
+        const outerA = clampByte(lastStop.color[3] * alphaMul);
+        if (outerA > 0) {
+          pushShape(box, [lastStop.color[0], lastStop.color[1], lastStop.color[2], outerA], circle, effR);
+        }
+        const rings = 18;
+        const capR = circle ? Math.min(box.w, box.h) / 2 : Math.min(maxDist, Math.max(box.w, box.h) * 0.72);
+        for (let i = rings - 1; i >= 0; i--) {
+          const t = i / rings;
+          const col = sampleGradientStops(grad.stops, t);
+          const a = clampByte(col[3] * alphaMul);
+          if (a <= 0) continue;
+          const rr = Math.max(1, Math.round(capR * ((i + 1) / rings)));
+          ops.push({ type: 'circle', cx: Math.round(cx), cy: Math.round(cy), r: rr, color: [col[0], col[1], col[2], a] });
+        }
+        return;
+      }
+
+      // Linear gradient (vertical, horizontal, or arbitrary diagonal angle)
+      const x0 = Math.round(box.x);
+      const y0 = Math.round(box.y);
+      const bw = Math.max(1, Math.round(box.w));
+      const bh = Math.max(1, Math.round(box.h));
+
+      if (grad.vertical) {
+        const yEdges = [];
+        const cap = Math.min(Math.floor(effR), Math.floor(bh / 2));
+        if (cap > 2) {
+          const capSteps = clamp(Math.ceil(cap / 2), 3, 8);
+          for (let i = 0; i < capSteps; i++) yEdges.push(y0 + Math.round((cap * i) / capSteps));
+          const midH = bh - cap * 2;
+          const midSteps = clamp(Math.ceil(midH / 16), 8, 24);
+          for (let i = 0; i < midSteps; i++) yEdges.push(y0 + cap + Math.round((midH * i) / midSteps));
+          for (let i = 0; i <= capSteps; i++) yEdges.push(y0 + bh - cap + Math.round((cap * i) / capSteps));
+        } else {
+          const steps = clamp(Math.ceil(bh / 14), 10, 28);
+          for (let i = 0; i <= steps; i++) yEdges.push(y0 + Math.round((bh * i) / steps));
+        }
+        for (let i = 0; i < yEdges.length - 1; i++) {
+          const sy0 = yEdges[i];
+          const sy1 = yEdges[i + 1];
+          const sh = sy1 - sy0;
+          if (sh <= 0) continue;
+          const midRel = ((sy0 + sy1) * 0.5 - y0) / bh;
+          const t = grad.dy >= 0 ? midRel : 1 - midRel;
+          const col = sampleGradientStops(grad.stops, t);
+          const a = clampByte(col[3] * alphaMul);
+          if (a <= 0) continue;
+          const inset = effR > 0.5 ? Math.round(cornerInset((sy0 + sy1) * 0.5 - y0, bh, effR)) : 0;
+          const sx = x0 + inset;
+          const sw = bw - inset * 2;
+          if (sw > 0) {
+            ops.push({ type: 'rect', x: sx, y: sy0, w: sw, h: sh, radius: 0, color: [col[0], col[1], col[2], a] });
+          }
+        }
+        return;
+      }
+
+      if (grad.horizontal) {
+        const xEdges = [];
+        const cap = Math.min(Math.floor(effR), Math.floor(bw / 2));
+        if (cap > 2) {
+          const capSteps = clamp(Math.ceil(cap / 2), 3, 8);
+          for (let i = 0; i < capSteps; i++) xEdges.push(x0 + Math.round((cap * i) / capSteps));
+          const midW = bw - cap * 2;
+          const midSteps = clamp(Math.ceil(midW / 20), 8, 22);
+          for (let i = 0; i < midSteps; i++) xEdges.push(x0 + cap + Math.round((midW * i) / midSteps));
+          for (let i = 0; i <= capSteps; i++) xEdges.push(x0 + bw - cap + Math.round((cap * i) / capSteps));
+        } else {
+          const steps = clamp(Math.ceil(bw / 16), 10, 26);
+          for (let i = 0; i <= steps; i++) xEdges.push(x0 + Math.round((bw * i) / steps));
+        }
+        for (let i = 0; i < xEdges.length - 1; i++) {
+          const sx0 = xEdges[i];
+          const sx1 = xEdges[i + 1];
+          const sw = sx1 - sx0;
+          if (sw <= 0) continue;
+          const midRel = ((sx0 + sx1) * 0.5 - x0) / bw;
+          const t = grad.dx >= 0 ? midRel : 1 - midRel;
+          const col = sampleGradientStops(grad.stops, t);
+          const a = clampByte(col[3] * alphaMul);
+          if (a <= 0) continue;
+          const inset = effR > 0.5 ? Math.round(cornerInset((sx0 + sx1) * 0.5 - x0, bw, effR)) : 0;
+          const sy = y0 + inset;
+          const sh = bh - inset * 2;
+          if (sh > 0) {
+            ops.push({ type: 'rect', x: sx0, y: sy, w: sw, h: sh, radius: 0, color: [col[0], col[1], col[2], a] });
+          }
+        }
+        return;
+      }
+
+      // Diagonal linear gradient: non-overlapping integer-aligned tile grid clipped to rounded corners.
+      const nx = clamp(Math.ceil(bw / 64), 8, 16);
+      const ny = clamp(Math.ceil(bh / 54), 6, 12);
+      const halfSpan = Math.abs(grad.dx) * 0.5 + Math.abs(grad.dy) * 0.5 || 0.5;
+      for (let iy = 0; iy < ny; iy++) {
+        const ty0 = y0 + Math.round((bh * iy) / ny);
+        const ty1 = y0 + Math.round((bh * (iy + 1)) / ny);
+        const th = ty1 - ty0;
+        if (th <= 0) continue;
+        const inset = effR > 0.5 ? Math.round(cornerInset((ty0 + ty1) * 0.5 - y0, bh, effR)) : 0;
+        const rowLeft = x0 + inset;
+        const rowRight = x0 + bw - inset;
+        if (rowRight <= rowLeft) continue;
+        const vy = (iy + 0.5) / ny - 0.5;
+        for (let ix = 0; ix < nx; ix++) {
+          let tx0 = x0 + Math.round((bw * ix) / nx);
+          let tx1 = x0 + Math.round((bw * (ix + 1)) / nx);
+          if (tx0 < rowLeft) tx0 = rowLeft;
+          if (tx1 > rowRight) tx1 = rowRight;
+          const tw = tx1 - tx0;
+          if (tw <= 0) continue;
+          const vx = (ix + 0.5) / nx - 0.5;
+          const proj = (vx * grad.dx + vy * grad.dy) / (2 * halfSpan) + 0.5;
+          const col = sampleGradientStops(grad.stops, proj);
+          const a = clampByte(col[3] * alphaMul);
+          if (a <= 0) continue;
+          ops.push({ type: 'rect', x: tx0, y: ty0, w: tw, h: th, radius: 0, color: [col[0], col[1], col[2], a] });
+        }
+      }
+    };
+
+    const emitRoundedBorderOutline = (box, radius, bw, color, circle) => {
+      if (bw <= 0 || !color || color[3] <= 0) return;
+      if (circle) {
+        const outerR = Math.max(1, Math.round(Math.min(box.w, box.h) / 2));
+        const innerR = Math.max(0, Math.round(outerR - bw));
+        ops.push({
+          type: 'ring',
+          cx: Math.round(box.x + box.w / 2),
+          cy: Math.round(box.y + box.h / 2),
+          outerR,
+          innerR,
+          color,
+        });
+        return;
+      }
+      const x = Math.round(box.x);
+      const y = Math.round(box.y);
+      const w = Math.max(1, Math.round(box.w));
+      const h = Math.max(1, Math.round(box.h));
+      const b = Math.max(1, Math.round(bw));
+      const r = Math.round(clamp(radius, 0, Math.min(w, h) / 2));
+      if (r <= 1) {
+        ops.push({ type: 'rect', x, y, w, h: b, radius: 0, color });
+        if (h > b) ops.push({ type: 'rect', x, y: y + h - b, w, h: b, radius: 0, color });
+        if (h > b * 2) {
+          ops.push({ type: 'rect', x, y: y + b, w: b, h: h - b * 2, radius: 0, color });
+          if (w > b) ops.push({ type: 'rect', x: x + w - b, y: y + b, w: b, h: h - b * 2, radius: 0, color });
+        }
+        return;
+      }
+      // 4 crisp straight edges between corner arcs
+      if (w > r * 2) {
+        ops.push({ type: 'rect', x: x + r, y, w: w - r * 2, h: b, radius: 0, color });
+        ops.push({ type: 'rect', x: x + r, y: y + h - b, w: w - r * 2, h: b, radius: 0, color });
+      }
+      if (h > r * 2) {
+        ops.push({ type: 'rect', x, y: y + r, w: b, h: h - r * 2, radius: 0, color });
+        ops.push({ type: 'rect', x: x + w - b, y: y + r, w: b, h: h - r * 2, radius: 0, color });
+      }
+      // 4 anti-aliased quarter-circle corner arcs
+      const arcR = Math.max(1, r - b * 0.5);
+      const dotR = Math.max(1, Math.round(b * 0.5));
+      const steps = clamp(Math.ceil(arcR * 0.55), 4, 10);
+      const corners = [
+        { cx: x + r, cy: y + r, a0: Math.PI, a1: 1.5 * Math.PI },
+        { cx: x + w - r, cy: y + r, a0: 1.5 * Math.PI, a1: 2 * Math.PI },
+        { cx: x + w - r, cy: y + h - r, a0: 0, a1: 0.5 * Math.PI },
+        { cx: x + r, cy: y + h - r, a0: 0.5 * Math.PI, a1: Math.PI },
+      ];
+      for (const c of corners) {
+        for (let i = 0; i <= steps; i++) {
+          const ang = c.a0 + ((c.a1 - c.a0) * i) / steps;
+          ops.push({
+            type: 'circle',
+            cx: Math.round(c.cx + Math.cos(ang) * arcR),
+            cy: Math.round(c.cy + Math.sin(ang) * arcR),
+            r: dotR,
+            color,
+          });
+        }
+      }
+    };
+
+    // 1. Soft layered box-shadow (drawn behind blur & fill)
+    if (style.boxShadow && alphaMul > 0) {
+      const layers = style.boxShadow.layers || [style.boxShadow];
+      for (const sh of layers) {
+        if (sh.inset) continue;
+        const col = sh.color || [0, 0, 0, 64];
+        const baseA = clamp((col[3] / 255) * alphaMul, 0, 1);
+        if (baseA <= 0.004) continue;
+        if (sh.blur <= 1) {
+          const spread = sh.spread || 0;
+          const sbox = {
+            x: axisBox.x + sh.dx - spread,
+            y: axisBox.y + sh.dy - spread,
+            w: axisBox.w + spread * 2,
+            h: axisBox.h + spread * 2,
+          };
+          pushShape(sbox, [col[0], col[1], col[2], clampByte(baseA * 255)], isCircle, Math.max(0, rBase + spread));
+        } else {
+          const rings = sh.blur >= 24 ? 3 : 2;
+          const weights = [];
+          let sumW = 0;
+          for (let k = 1; k <= rings; k++) {
+            const wgt = rings - k + 1;
+            weights.push(wgt);
+            sumW += wgt;
+          }
+          // Outermost feather shell first -> innermost dense core last
+          for (let k = rings; k >= 1; k--) {
+            const t = k / rings;
+            const exp = (sh.spread || 0) + sh.blur * 0.62 * t;
+            const layerAlpha = 1 - Math.pow(1 - baseA * 0.92, weights[k - 1] / sumW);
+            const a = clampByte(layerAlpha * 255);
+            if (a <= 0) continue;
+            const sbox = {
+              x: axisBox.x + sh.dx - exp,
+              y: axisBox.y + sh.dy - exp,
+              w: axisBox.w + exp * 2,
+              h: axisBox.h + exp * 2,
+            };
+            pushShape(sbox, [col[0], col[1], col[2], a], isCircle, Math.max(0, rBase + sh.blur * 0.42 * t));
+          }
+        }
+      }
+    }
+
+    // 2. Native backdrop-filter blur (blurs the rendered framebuffer behind this glass card)
+    if (style.backdropFilter && style.backdropFilter.blur > 0 && alphaMul > 0) {
+      const bx0 = clamp(Math.round(axisBox.x), 0, width);
+      const by0 = clamp(Math.round(axisBox.y), 0, height);
+      const bx1 = clamp(Math.round(axisBox.x + axisBox.w), 0, width);
+      const by1 = clamp(Math.round(axisBox.y + axisBox.h), 0, height);
+      if (bx1 > bx0 && by1 > by0) {
+        ops.push({
+          type: 'blur',
+          x: bx0,
+          y: by0,
+          w: bx1 - bx0,
+          h: by1 - by0,
+          radius: Math.max(1, Math.round(style.backdropFilter.blur)),
+        });
+      }
+    }
+
+    // 3. Resolve background fill (solid color or gradient)
+    const hasGradient = !covered && !!style.backgroundGradient;
+    let fill = null;
+    if (!covered && !hasGradient && style.backgroundColor) {
+      fill = style.backgroundColor;
+    }
+    const fillAlpha = fill ? clampByte(fill[3] * alphaMul) : 0;
+    const fillColor = fillAlpha > 0 ? [fill[0], fill[1], fill[2], fillAlpha] : null;
+
+    const bc = style.borderColor;
+    const bwTop = style.borderTopWidth || 0;
+    const bwRight = style.borderRightWidth || 0;
+    const bwBottom = style.borderBottomWidth || 0;
+    const bwLeft = style.borderLeftWidth || 0;
+    const hasBorder = !!bc && alphaMul > 0 && (bwTop || bwRight || bwBottom || bwLeft);
+    const uniformBw = bwTop > 0 && bwTop === bwRight && bwRight === bwBottom && bwBottom === bwLeft ? bwTop : 0;
+    const borderAlpha = bc ? clampByte(bc[3] * alphaMul) : 0;
+
+    // Fast opaque uniform border path (preserves exact behavior for opaque cards)
+    if (
+      hasBorder &&
+      uniformBw > 0 &&
+      borderAlpha >= 250 &&
+      fillColor &&
+      fillColor[3] >= 250 &&
+      !hasGradient &&
+      !style.backdropFilter &&
+      !rotated
+    ) {
+      const borderColor = [bc[0], bc[1], bc[2], borderAlpha];
+      pushShape(axisBox, borderColor, isCircle, rBase);
+      const inner = {
+        x: axisBox.x + uniformBw,
+        y: axisBox.y + uniformBw,
+        w: axisBox.w - uniformBw * 2,
+        h: axisBox.h - uniformBw * 2,
+      };
+      if (inner.w > 0.5 && inner.h > 0.5) {
+        const innerCircle =
+          isCircle || (rBase - uniformBw >= Math.min(inner.w, inner.h) / 2 - 0.5 && Math.abs(inner.w - inner.h) <= 2);
+        pushShape(inner, fillColor, innerCircle, Math.max(0, rBase - uniformBw));
+      }
+      return;
+    }
+
+    // Draw gradient or solid fill
+    if (hasGradient) {
+      emitGradientFill(axisBox, style.backgroundGradient, rBase, isCircle);
+    } else if (fillColor) {
+      if (rotated) {
+        const minSide = Math.min(wScaled, hScaled);
+        const maxSide = Math.max(wScaled, hScaled);
+        if (minSide <= 40 || maxSide >= minSide * 3) {
+          emitRotatedDots(geom, wScaled, hScaled, node.w >= node.h, style, fillColor, alphaMul);
+        } else {
+          warn('rotate() on a non-image box is approximated as an axis-aligned rectangle');
+          pushShape(axisBox, fillColor, false, rBase);
+        }
+      } else {
+        pushShape(axisBox, fillColor, isCircle, rBase);
+      }
+    }
+
+    // Draw border outline (preserves translucent interior & blurred backdrop!)
+    if (hasBorder && borderAlpha > 0) {
+      const borderColor = [bc[0], bc[1], bc[2], borderAlpha];
+      if (uniformBw > 0 && !rotated) {
+        emitRoundedBorderOutline(axisBox, rBase, uniformBw, borderColor, isCircle);
+      } else {
+        const x = Math.round(axisBox.x);
+        const y = Math.round(axisBox.y);
+        const w = Math.max(1, Math.round(axisBox.w));
+        const h = Math.max(1, Math.round(axisBox.h));
+        if (bwTop > 0) ops.push({ type: 'rect', x, y, w, h: Math.max(1, Math.round(bwTop)), radius: 0, color: borderColor });
+        if (bwBottom > 0) ops.push({ type: 'rect', x, y: y + h - Math.max(1, Math.round(bwBottom)), w, h: Math.max(1, Math.round(bwBottom)), radius: 0, color: borderColor });
+        if (bwLeft > 0) ops.push({ type: 'rect', x, y, w: Math.max(1, Math.round(bwLeft)), h, radius: 0, color: borderColor });
+        if (bwRight > 0) ops.push({ type: 'rect', x: x + w - Math.max(1, Math.round(bwRight)), y, w: Math.max(1, Math.round(bwRight)), h, radius: 0, color: borderColor });
+      }
+    }
+  };
+
+  // TransitionSeries wipe: cover the unrevealed part of the frame with the
+  // outgoing scene's dominant full-canvas background colour.
+  const emitWipeCover = (props) => {
+    const p = clamp(Number(props.progress) || 0, 0, 1);
+    const dir = props.direction || 'from-left';
+    const W = props.width || width;
+    const H = props.height || height;
+    let coverColor = null;
+    for (const op of ops) {
+      if (op.type === 'rect' && op.radius === 0 && op.x <= 1 && op.y <= 1 && op.w >= W - 3 && op.h >= H - 3) {
+        coverColor = op.color;
+        break;
+      }
+    }
+    if (!coverColor) {
+      for (const op of ops) {
+        if (op.type === 'bg') {
+          coverColor = [op.top[0], op.top[1], op.top[2], 255];
+          break;
+        }
+      }
+    }
+    if (!coverColor) coverColor = [0, 0, 0, 255];
+    const color = [coverColor[0], coverColor[1], coverColor[2], 255];
+    const rw = Math.round(p * W);
+    const rh = Math.round(p * H);
+    let r = null;
+    if (dir === 'from-right') {
+      if (W - rw > 0) r = { x: 0, y: 0, w: W - rw, h: H };
+    } else if (dir === 'from-top') {
+      if (H - rh > 0) r = { x: 0, y: rh, w: W, h: H - rh };
+    } else if (dir === 'from-bottom') {
+      if (H - rh > 0) r = { x: 0, y: 0, w: W, h: H - rh };
+    } else {
+      if (W - rw > 0) r = { x: rw, y: 0, w: W - rw, h: H };
+    }
+    if (r) ops.push({ type: 'rect', x: r.x, y: r.y, w: r.w, h: r.h, radius: 0, color });
+  };
+
+  const emitRotatedDots = (geom, wScaled, hScaled, horizontal, style, color, alphaMul) => {
+    const rad = (geom.rot * Math.PI) / 180;
+    const dirX = horizontal ? Math.cos(rad) : -Math.sin(rad);
+    const dirY = horizontal ? Math.sin(rad) : Math.cos(rad);
+    const longLen = horizontal ? wScaled : hScaled;
+    const shortLen = horizontal ? hScaled : wScaled;
+    if (longLen <= 0 || shortLen <= 0) return;
+    const dotD = Math.max(1, Math.round(shortLen));
+    const dotR = dotD / 2;
+    const step = Math.max(1, dotD * 0.45);
+    const count = Math.max(2, Math.ceil(longLen / step) + 1);
+    const half = longLen / 2;
+    const a = clampByte(color[3] * 1);
+    const c = [color[0], color[1], color[2], a];
+    for (let i = 0; i < count; i++) {
+      const t = -half + (longLen * i) / (count - 1);
+      const px = geom.cx + dirX * t;
+      const py = geom.cy + dirY * t;
+      ops.push({ type: 'circle', cx: Math.round(px), cy: Math.round(py), r: Math.round(dotR), color: c });
+    }
+  };
+
+  const emitText = (node, geom, alphaMul, bgCtx) => {
+    const text = node.text;
+    if (!text || text.trim() === '' || alphaMul <= 0) return;
+    const ts = node.textStyle;
+    const baseSize = Math.max(1, Math.round(ts.fontSize));
+    const sizeScale = geom.sy || 1;
+    const sizePx = Math.max(1, Math.round(baseSize * sizeScale));
+    const baseLh = resolveLineHeight(ts.lineHeight, baseSize);
+    const scaledLh = baseLh * sizeScale;
+    const padL = node.padL || 0;
+    const padR = node.padR || 0;
+    const padT = node.padT || 0;
+    const padB = node.padB || 0;
+    const innerW = Math.max(1, node.w - padL - padR);
+    const lines = wrapText(text, baseSize, innerW);
+    const col = ts.color || [0, 0, 0, 255];
+    const a = clampByte(col[3] * alphaMul);
+    if (a <= 0) return;
+    if (Math.abs(geom.rot) > 0.05) warn('rotate() on text is not supported; text stays horizontal');
+    const outerBox = geom.axisAligned
+      ? geom.bbox
+      : { x: geom.cx - (node.w * geom.sx) / 2, y: geom.cy - (node.h * geom.sy) / 2, w: node.w * geom.sx, h: node.h * geom.sy };
+    const sx = geom.sx || 1;
+    const sy = geom.sy || 1;
+    const box = {
+      x: outerBox.x + padL * sx,
+      y: outerBox.y + padT * sy,
+      w: Math.max(1, outerBox.w - (padL + padR) * sx),
+      h: Math.max(1, outerBox.h - (padT + padB) * sy),
+    };
+    // VTEXT has no alpha channel in the DSL: approximate translucency by
+    // blending the glyph colour toward the effective background behind it.
+    let drawColor = [col[0], col[1], col[2]];
+    if (a < 255) {
+      const bgc = bgCtx || bgAtY(box.y);
+      const t = a / 255;
+      drawColor = [
+        Math.round(bgc[0] + (col[0] - bgc[0]) * t),
+        Math.round(bgc[1] + (col[1] - bgc[1]) * t),
+        Math.round(bgc[2] + (col[2] - bgc[2]) * t),
+      ];
+    }
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line) continue;
+      const lineW = measureVtextWidth(line, sizePx);
+      let cx;
+      if (ts.textAlign === 'center') cx = box.x + box.w / 2;
+      else if (ts.textAlign === 'right') cx = box.x + box.w - lineW / 2;
+      else cx = box.x + lineW / 2;
+      const yTop = box.y + i * scaledLh + (scaledLh - sizePx) / 2;
+      ops.push({
+        type: 'text',
+        text: line,
+        cx: Math.round(cx),
+        y: Math.round(yTop),
+        sizePx,
+        color: [drawColor[0], drawColor[1], drawColor[2], 255],
+      });
+    }
+  };
+
+  const emitImageLike = (path, node, geom, alphaMul, intrinsic) => {
+    if (!path || alphaMul <= 0) return;
+    const alpha = clampByte(255 * alphaMul);
+    if (alpha <= 0) return;
+    const style = node.style || {};
+    const rotated = Math.abs(geom.rot) > 0.05 && !geom.axisAligned;
+    if (rotated) {
+      const iw = (intrinsic && intrinsic.width) || Math.max(1, Math.round(node.w));
+      const scalePct = clamp(Math.round((node.w / iw) * geom.sx * 100), 1, 4000);
+      ops.push({
+        type: 'sprite',
+        path,
+        cx: Math.round(geom.cx),
+        cy: Math.round(geom.cy),
+        scalePct,
+        rotDeg: Math.round(geom.rot * 100) / 100,
+        alpha,
+      });
+      return;
+    }
+    const wScaled = node.w * geom.sx;
+    const hScaled = node.h * geom.sy;
+    const x = Math.round(geom.axisAligned ? geom.bbox.x : geom.cx - wScaled / 2);
+    const y = Math.round(geom.axisAligned ? geom.bbox.y : geom.cy - hScaled / 2);
+    const w = Math.max(1, Math.round(geom.axisAligned ? geom.bbox.w : wScaled));
+    const h = Math.max(1, Math.round(geom.axisAligned ? geom.bbox.h : hScaled));
+    const br = style.borderRadius;
+    if (br && (br.px > 0 || br.percent > 0)) {
+      const rBase = borderRadiusPx(style, node.w, node.h) * Math.min(geom.sx, geom.sy);
+      const circle = (br.percent >= 49.5 || rBase >= Math.min(w, h) / 2 - 0.75) && Math.abs(w - h) <= 2;
+      const mask = circle ? 1 : clamp(Math.round(rBase), 2, 4000);
+      ops.push({ type: 'imgmask', path, x, y, w, h, alpha, mask });
+    } else {
+      ops.push({ type: 'img', path, x, y, w, h, alpha });
+    }
+  };
+
+  const emitImage = (node, geom, alphaMul) => {
+    if (!node.image) return;
+    emitImageLike(node.image.path, node, geom, alphaMul, node.image);
+  };
+
+  const emitVideo = (node, geom, alphaMul) => {
+    if (!node.video) return;
+    const props = node.props || {};
+    const prefix = node.video.prefix;
+    const total = node.video.totalFrames || 1;
+    const localFrame = typeof props.__localFrame === 'number' ? props.__localFrame : 0;
+    const trim = Number.isFinite(props.startFrom) ? props.startFrom : 0;
+    const rate = Number.isFinite(props.playbackRate) && props.playbackRate > 0 ? props.playbackRate : 1;
+    let srcFrame = Math.floor(trim + localFrame * rate);
+    if (props.loop) srcFrame = ((srcFrame % total) + total) % total;
+    else srcFrame = clamp(srcFrame, 0, total - 1);
+    let path;
+    if (/\.ppm$/i.test(prefix)) path = prefix;
+    else path = `${prefix}${String(srcFrame).padStart(4, '0')}.ppm`;
+    emitImageLike(path, node, geom, alphaMul, null);
+  };
+
+  const SvgColor = (v, fallback, currentCol) => {
+    if (v == null || v === 'none' || v === 'transparent') return null;
+    if (String(v).trim().toLowerCase() === 'currentcolor') {
+      return currentCol || [255, 255, 255, 255];
+    }
+    const c = parseColor(v);
+    return c || fallback;
+  };
+
+  const emitSvg = (node, geom, alphaMul) => {
+    const props = node.props || {};
+    const vb = node.viewBox;
+    const box = geom.axisAligned
+      ? geom.bbox
+      : { x: geom.cx - (node.w * geom.sx) / 2, y: geom.cy - (node.h * geom.sy) / 2, w: node.w * geom.sx, h: node.h * geom.sy };
+    if (box.w <= 0 || box.h <= 0) return;
+    let s = 1;
+    let ox = box.x;
+    let oy = box.y;
+    if (vb && vb.w > 0 && vb.h > 0) {
+      s = Math.min(box.w / vb.w, box.h / vb.h);
+      ox = box.x + (box.w - vb.w * s) / 2 - vb.x * s;
+      oy = box.y + (box.h - vb.h * s) / 2 - vb.y * s;
+    }
+    const currentCol = (node.textStyle && node.textStyle.color) || [255, 255, 255, 255];
+    const baseM = { a: s, b: 0, c: 0, d: s, e: ox, f: oy };
+
+    const toColor = (v, opacity) => {
+      const c = SvgColor(v, null, currentCol);
+      if (!c) return null;
+      return [c[0], c[1], c[2], clampByte(c[3] * (opacity ?? 1) * alphaMul)];
+    };
+
+    const emitDotLine = (x1, y1, x2, y2, sw, color, skipFirst = false) => {
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const len = Math.hypot(dx, dy);
+      const r = Math.max(1, Math.round(sw / 2));
+      if (len < 0.5) {
+        if (!skipFirst) ops.push({ type: 'circle', cx: Math.round(x1), cy: Math.round(y1), r, color });
+        return;
+      }
+      // Fast path: axis-aligned horizontal/vertical lines emit 1 crisp RECT instead of hundreds of circles!
+      if (Math.abs(dy) <= 0.6) {
+        const lx = Math.round(Math.min(x1, x2));
+        const lw = Math.max(1, Math.round(Math.abs(dx)));
+        const lh = Math.max(1, Math.round(sw));
+        ops.push({ type: 'rect', x: lx, y: Math.round((y1 + y2) * 0.5 - lh * 0.5), w: lw, h: lh, radius: 0, color });
+        return;
+      }
+      if (Math.abs(dx) <= 0.6) {
+        const ly = Math.round(Math.min(y1, y2));
+        const lh = Math.max(1, Math.round(Math.abs(dy)));
+        const lw = Math.max(1, Math.round(sw));
+        ops.push({ type: 'rect', x: Math.round((x1 + x2) * 0.5 - lw * 0.5), y: ly, w: lw, h: lh, radius: 0, color });
+        return;
+      }
+      const step = Math.max(1.2, sw * 0.45);
+      const count = Math.max(2, Math.ceil(len / step) + 1);
+      const startIdx = skipFirst ? 1 : 0;
+      for (let i = startIdx; i < count; i++) {
+        const t = i / (count - 1);
+        ops.push({ type: 'circle', cx: Math.round(x1 + dx * t), cy: Math.round(y1 + dy * t), r, color });
+      }
+    };
+
+    const emitEllipseFill = (cx, cy, rx, ry, color) => {
+      if (rx <= 0.5 || ry <= 0.5 || !color || color[3] <= 0) return;
+      if (Math.abs(rx - ry) <= 1.2) {
+        ops.push({ type: 'circle', cx: Math.round(cx), cy: Math.round(cy), r: Math.max(1, Math.round((rx + ry) * 0.5)), color });
+        return;
+      }
+      const yMin = Math.floor(cy - ry);
+      const yMax = Math.ceil(cy + ry);
+      const rows = Math.max(1, yMax - yMin);
+      const step = rows > 200 ? rows / 200 : 1;
+      for (let yy = yMin; yy < yMax; yy += step) {
+        const dy = (yy + step * 0.5 - cy) / ry;
+        if (Math.abs(dy) >= 1) continue;
+        const halfW = rx * Math.sqrt(Math.max(0, 1 - dy * dy));
+        const x0 = Math.round(cx - halfW);
+        const x1 = Math.round(cx + halfW);
+        if (x1 > x0) {
+          ops.push({ type: 'rect', x: x0, y: Math.round(yy), w: x1 - x0, h: Math.max(1, Math.ceil(step)), radius: 0, color });
+        }
+      }
+    };
+
+    const rootState = {
+      fill: props.fill,
+      stroke: props.stroke,
+      strokeWidth: props.strokeWidth,
+      fillOpacity: props.fillOpacity !== undefined ? parseFloat(props.fillOpacity) : 1,
+      strokeOpacity: props.strokeOpacity !== undefined ? parseFloat(props.strokeOpacity) : 1,
+      fillRule: props.fillRule || 'nonzero',
+      opacity: props.opacity !== undefined ? parseFloat(props.opacity) : 1,
+      M: baseM,
+    };
+
+    const walk = (el, inherited) => {
+      const tag = el.tag;
+      const p = el.props || {};
+      const op = inherited.opacity * (p.opacity !== undefined ? parseFloat(p.opacity) : 1);
+      const fillVal = p.fill !== undefined ? p.fill : inherited.fill;
+      const strokeVal = p.stroke !== undefined ? p.stroke : inherited.stroke;
+      const strokeWidthVal = p.strokeWidth !== undefined ? p.strokeWidth : inherited.strokeWidth;
+      const fillOp = p.fillOpacity !== undefined ? parseFloat(p.fillOpacity) : inherited.fillOpacity;
+      const strokeOp = p.strokeOpacity !== undefined ? parseFloat(p.strokeOpacity) : inherited.strokeOpacity;
+      const fillRule = p.fillRule || inherited.fillRule || 'nonzero';
+      const localM = p.transform ? parseSvgTransform(p.transform) : IDENTITY;
+      const curM = p.transform ? matMul(inherited.M, localM) : inherited.M;
+      const curScale = Math.hypot(curM.a, curM.b) || s;
+
+      const nextState = {
+        fill: fillVal,
+        stroke: strokeVal,
+        strokeWidth: strokeWidthVal,
+        fillOpacity: fillOp,
+        strokeOpacity: strokeOp,
+        fillRule,
+        opacity: op,
+        M: curM,
+      };
+
+      if (tag === 'g' || tag === 'svg') {
+        for (const ch of el.children || []) walk(ch, nextState);
+        return;
+      }
+
+      if (tag === 'defs' || tag === 'linearGradient' || tag === 'radialGradient' || tag === 'clipPath' || tag === 'title') {
+        return;
+      }
+
+      if (tag === 'rect') {
+        const x0 = parseFloat(p.x) || 0;
+        const y0 = parseFloat(p.y) || 0;
+        const w0 = parseFloat(p.width) || 0;
+        const h0 = parseFloat(p.height) || 0;
+        if (w0 <= 0 || h0 <= 0) return;
+        const [rx, ry] = matApply(curM, x0, y0);
+        const [rx2, ry2] = matApply(curM, x0 + w0, y0 + h0);
+        const rw = Math.abs(rx2 - rx);
+        const rh = Math.abs(ry2 - ry);
+        const left = Math.min(rx, rx2);
+        const top = Math.min(ry, ry2);
+        const fill = toColor(fillVal, op * fillOp);
+        const radius = (parseFloat(p.rx ?? p.ry ?? 0) || 0) * curScale;
+        if (fill && fill[3] > 0) {
+          if (radius >= Math.min(rw, rh) / 2 - 0.5 && Math.abs(rw - rh) <= 1.5) {
+            ops.push({ type: 'circle', cx: Math.round(left + rw / 2), cy: Math.round(top + rh / 2), r: Math.round(Math.min(rw, rh) / 2), color: fill });
+          } else {
+            ops.push({ type: 'rect', x: Math.round(left), y: Math.round(top), w: Math.max(1, Math.round(rw)), h: Math.max(1, Math.round(rh)), radius: Math.round(radius), color: fill });
+          }
+        }
+        const stroke = toColor(strokeVal, op * strokeOp);
+        if (stroke && stroke[3] > 0) {
+          const sw = Math.max(1, Math.round((parseFloat(strokeWidthVal) || 1) * curScale));
+          ops.push({ type: 'rect', x: Math.round(left), y: Math.round(top), w: Math.max(1, Math.round(rw)), h: sw, radius: 0, color: stroke });
+          ops.push({ type: 'rect', x: Math.round(left), y: Math.round(top + rh - sw), w: Math.max(1, Math.round(rw)), h: sw, radius: 0, color: stroke });
+          ops.push({ type: 'rect', x: Math.round(left), y: Math.round(top), w: sw, h: Math.max(1, Math.round(rh)), radius: 0, color: stroke });
+          ops.push({ type: 'rect', x: Math.round(left + rw - sw), y: Math.round(top), w: sw, h: Math.max(1, Math.round(rh)), radius: 0, color: stroke });
+        }
+        return;
+      }
+
+      if (tag === 'circle' || tag === 'ellipse') {
+        const cx0 = parseFloat(p.cx) || 0;
+        const cy0 = parseFloat(p.cy) || 0;
+        const [cx, cy] = matApply(curM, cx0, cy0);
+        const sxLocal = Math.hypot(curM.a, curM.b);
+        const syLocal = Math.hypot(curM.c, curM.d);
+        const rx = (parseFloat(tag === 'circle' ? p.r : p.rx) || 0) * sxLocal;
+        const ry = (parseFloat(tag === 'circle' ? p.r : p.ry) || 0) * syLocal;
+        const fill = toColor(fillVal, op * fillOp);
+        if (fill && fill[3] > 0 && rx > 0 && ry > 0) {
+          emitEllipseFill(cx, cy, rx, ry, fill);
+        }
+        const stroke = toColor(strokeVal, op * strokeOp);
+        if (stroke && stroke[3] > 0 && rx > 0 && ry > 0) {
+          const sw = Math.max(1, (parseFloat(strokeWidthVal) || 1) * curScale);
+          if (Math.abs(rx - ry) <= 1.2) {
+            const outerR = Math.max(1, Math.round((rx + ry) * 0.5 + sw * 0.5));
+            const innerR = Math.max(0, Math.round((rx + ry) * 0.5 - sw * 0.5));
+            ops.push({ type: 'ring', cx: Math.round(cx), cy: Math.round(cy), outerR, innerR, color: stroke });
+          } else {
+            const steps = Math.max(20, Math.round((2 * Math.PI * Math.max(rx, ry)) / Math.max(1, sw * 0.5)));
+            const dotR = Math.max(1, Math.round(sw / 2));
+            for (let i = 0; i < steps; i++) {
+              const a = (i / steps) * 2 * Math.PI;
+              ops.push({ type: 'circle', cx: Math.round(cx + Math.cos(a) * rx), cy: Math.round(cy + Math.sin(a) * ry), r: dotR, color: stroke });
+            }
+          }
+        }
+        return;
+      }
+
+      if (tag === 'line') {
+        const [x1, y1] = matApply(curM, parseFloat(p.x1) || 0, parseFloat(p.y1) || 0);
+        const [x2, y2] = matApply(curM, parseFloat(p.x2) || 0, parseFloat(p.y2) || 0);
+        const stroke = toColor(strokeVal || '#000', op * strokeOp) || [0, 0, 0, clampByte(255 * op * alphaMul)];
+        const sw = Math.max(1, (parseFloat(strokeWidthVal) || 1) * curScale);
+        emitDotLine(x1, y1, x2, y2, sw, stroke);
+        return;
+      }
+
+      if (tag === 'polyline' || tag === 'polygon') {
+        const nums = String(p.points || '').trim().split(/[\s,]+/).map(Number);
+        const pts = [];
+        for (let i = 0; i + 1 < nums.length; i += 2) {
+          if (Number.isFinite(nums[i]) && Number.isFinite(nums[i + 1])) {
+            pts.push(matApply(curM, nums[i], nums[i + 1]));
+          }
+        }
+        const stroke = toColor(strokeVal, op * strokeOp);
+        const fill = toColor(fillVal, op * fillOp);
+        const sw = Math.max(1, (parseFloat(strokeWidthVal) || 1) * curScale);
+        if (fill && fill[3] > 0 && tag === 'polygon' && pts.length >= 3) {
+          const spans = scanlineFillSubpaths([{ points: pts, closed: true }], fillRule);
+          for (const sp of spans) {
+            ops.push({ type: 'rect', x: sp.x, y: sp.y, w: sp.w, h: sp.h, radius: 0, color: fill });
+          }
+        }
+        if (stroke && stroke[3] > 0 && pts.length >= 2) {
+          const segs = tag === 'polygon' ? pts.length : pts.length - 1;
+          for (let i = 0; i < segs; i++) {
+            const a = pts[i];
+            const b = pts[(i + 1) % pts.length];
+            emitDotLine(a[0], a[1], b[0], b[1], sw, stroke, i > 0);
+          }
+        }
+        return;
+      }
+
+      if (tag === 'path') {
+        const dStr = p.d;
+        if (!dStr) return;
+        const rawSubs = parseSvgPath(String(dStr), { scale: curScale });
+        if (rawSubs.length === 0) return;
+        const subpaths = rawSubs.map((sub) => ({
+          closed: sub.closed,
+          points: sub.points.map(([px, py]) => matApply(curM, px, py)),
+        }));
+        const fill = toColor(fillVal, op * fillOp);
+        if (fill && fill[3] > 0) {
+          const spans = scanlineFillSubpaths(subpaths, fillRule);
+          for (const sp of spans) {
+            ops.push({ type: 'rect', x: sp.x, y: sp.y, w: sp.w, h: sp.h, radius: 0, color: fill });
+          }
+        }
+        const stroke = toColor(strokeVal, op * strokeOp);
+        if (stroke && stroke[3] > 0) {
+          const sw = Math.max(1, (parseFloat(strokeWidthVal) || 1) * curScale);
+          for (const sub of subpaths) {
+            const pts = sub.points;
+            if (pts.length < 2) continue;
+            for (let i = 0; i < pts.length - 1; i++) {
+              emitDotLine(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], sw, stroke, i > 0);
+            }
+            if (sub.closed) {
+              const last = pts[pts.length - 1];
+              const first = pts[0];
+              if (Math.hypot(last[0] - first[0], last[1] - first[1]) > 0.5) {
+                emitDotLine(last[0], last[1], first[0], first[1], sw, stroke, true);
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      if (tag === 'text') {
+        warn('<text> inside <svg> is not supported by Tier A; use a positioned <div> or <span>');
+      }
+    };
+
+    for (const ch of node.svgChildren || []) walk(ch, rootState);
+  };
+
+  const emitNative = (node, geom, alphaMul) => {
+    const p = node.props || {};
+    const style = node.style || {};
+    const kind = node.nativeKind;
+    if (kind === 'star') {
+      const color = parseColor(p.color) || [124, 58, 237, 255];
+      const alpha = clampByte((p.alpha !== undefined ? parseFloat(p.alpha) : color[3] / 255) * alphaMul * 255);
+      const outerR = p.outerR ?? p.outerRadius ?? p.radius ?? Math.min(node.w, node.h) / 2;
+      const innerR = p.innerR ?? p.innerRadius ?? outerR * 0.5;
+      ops.push({
+        type: 'star',
+        cx: Math.round(geom.cx),
+        cy: Math.round(geom.cy),
+        outerR: Math.round(outerR),
+        innerR: Math.round(innerR),
+        pts: Math.max(3, Math.round(p.points ?? p.pts ?? 5)),
+        rot: 0,
+        color: [color[0], color[1], color[2], alpha],
+      });
+      return;
+    }
+    if (kind === 'glow') {
+      const color = parseColor(p.color) || [124, 58, 237, 255];
+      const alpha = clampByte((p.alpha !== undefined ? parseFloat(p.alpha) : color[3] / 255) * alphaMul * 255);
+      const radius = p.radius ?? Math.max(node.w, node.h) / 2;
+      ops.push({ type: 'glow', cx: Math.round(p.cx ?? geom.cx), cy: Math.round(p.cy ?? geom.cy), radius: Math.round(radius), color: [color[0], color[1], color[2], alpha] });
+      return;
+    }
+    if (kind === 'noise') {
+      const a = parseColor(p.colorA ?? p.color1 ?? '#7c3aed') || [124, 58, 237, 255];
+      const b = parseColor(p.colorB ?? p.color2 ?? '#22d3ee') || [34, 211, 238, 255];
+      const alpha = clampByte((p.alpha !== undefined ? parseFloat(p.alpha) : p.opacity !== undefined ? parseFloat(p.opacity) : 0.37) * alphaMul * 255);
+      ops.push({
+        type: 'noise',
+        seed: Math.round(clamp(Number(p.seed ?? 42), 0, 65535)),
+        scaleShift: Math.round(clamp(Number(p.scaleShift ?? p.scale ?? 4), 1, 8)),
+        c1: [a[0], a[1], a[2]],
+        c2: [b[0], b[1], b[2]],
+        alpha,
+      });
+      return;
+    }
+    if (kind === 'mesh3d') {
+      const kmap = { cube: 0, octahedron: 1, pyramid: 2, diamond: 3, gridfloor: 4, grid: 4 };
+      const kindId = typeof p.kind === 'string' ? kmap[p.kind.toLowerCase()] ?? 0 : 0;
+      const base = parseColor(p.color ?? p.baseColor ?? '#7c3aed') || [124, 58, 237, 255];
+      const wire = parseColor(p.wireColor ?? p.wire ?? '#22d3ee') || [34, 211, 238, 255];
+      ops.push({
+        type: 'mesh3d',
+        kindId,
+        cx: Math.round(p.cx ?? geom.cx),
+        cy: Math.round(p.cy ?? geom.cy),
+        scale: Math.round(clamp(Number(p.scale ?? 82), 12, 240)),
+        rx: Math.round(clamp(Number(p.rxSpeed ?? 3), -40, 40)),
+        ry: Math.round(clamp(Number(p.rySpeed ?? 5), -40, 40)),
+        base: [base[0], base[1], base[2]],
+        wire: [wire[0], wire[1], wire[2]],
+      });
+    }
+  };
+
+  for (const n of topNodes) emitNode(n, IDENTITY, 1, bgAtY(n.y));
+
+  // Audio tracks (timeline-level, independent of per-frame layout).
+  const audioOps = [];
+  for (const ap of ctx.audioProps) {
+    const src = ap.src ?? ap.path;
+    if (!src) continue;
+    const wav = assets.resolveAudio(src);
+    if (!wav) continue;
+    const vol = Math.round(clamp((ap.volume ?? 1) * 100, 0, 200));
+    const start = Math.max(0, Math.round(ap.startFrom ?? 0));
+    const trim = Math.max(0, Math.round(ap.trimBefore ?? 0));
+    audioOps.push({ type: 'audio_file', path: wav, start, dur: 0, trim, volume: vol, pan: 50 });
+  }
+
+  return { ops, audioOps, warnings, frame };
+}
+
+export { clampByte };

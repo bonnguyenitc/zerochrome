@@ -1,0 +1,11 @@
+{
+  "name": "@remotion-rattle/media-parser",
+  "version": "0.1.0",
+  "description": "Pure ESM MP4/MOV + WebM container parser and MP4 sample demuxer for WebCodecs",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "license": "MIT"
+}

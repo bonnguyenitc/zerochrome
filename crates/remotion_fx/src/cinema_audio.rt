@@ -1,0 +1,212 @@
+//! Pure native Rattle 44.1 kHz stereo procedural 124 BPM launch-film synthesizer.
+//! Generates punchy pitch-swept electronic kick, crisp syncopated hi-hats & clap,
+//! detuned lush stereo chord pads (F#m9 -> Dmaj7 -> Aadd9 -> E6 -> Amaj9),
+//! UI interaction clicks, and stereo rain + deep thunder during the storm sequence.
+//! Zero floats, zero external WAVs, 100% deterministic Q16.16 integer DSP.
+
+use remotion_animate::fixed::{SCALE, clamp_i64};
+use remotion_animate::trig::{TURN_Q16, sin_q16};
+use remotion_core::random::random_u32;
+use remotion_render::audio::mix_clamp_i16;
+
+#[total]
+pub fn soft_clip_i16(x: i64) -> i16 {
+    let lim = clamp_i64(x, -49152, 49152);
+    if lim > 24576 {
+        let ex = lim - 24576;
+        (24576 + (ex * 8191) / (24576 + ex)) as i16
+    } else if lim < -24576 {
+        let ex = -lim - 24576;
+        -(24576 + (ex * 8191) / (24576 + ex)) as i16
+    } else {
+        lim as i16
+    }
+}
+
+#[total]
+fn osc_tri_q16(phase: i64) -> i64 {
+    let p = ((phase % TURN_Q16) + TURN_Q16) % TURN_Q16;
+    if p < 16384 {
+        p * 4
+    } else if p < 49152 {
+        131072 - p * 4
+    } else {
+        p * 4 - 262144
+    }
+}
+
+#[total]
+fn chord_freqs(frame: u32) -> (i64, i64, i64, i64) {
+    if frame >= 495 {
+        return (220, 277, 330, 415);
+    }
+    let bar = (frame / 60) % 4;
+    if bar == 0 {
+        (185, 220, 277, 330)
+    } else if bar == 1 {
+        (147, 220, 277, 370)
+    } else if bar == 2 {
+        (165, 220, 277, 330)
+    } else {
+        (165, 208, 247, 330)
+    }
+}
+
+#[total]
+fn eval_pad_stereo(sample_idx: i64, sr: i64, frame: u32) -> (i64, i64) {
+    let (f0, f1, f2, f3) = chord_freqs(frame);
+    let p0 = ((sample_idx * f0) % sr) * TURN_Q16 / sr;
+    let p1 = ((sample_idx * f1) % sr) * TURN_Q16 / sr;
+    let p2 = ((sample_idx * f2) % sr) * TURN_Q16 / sr;
+    let p3 = ((sample_idx * f3) % sr) * TURN_Q16 / sr;
+    let det = ((sample_idx * 3) % (sr * 2)) * TURN_Q16 / (sr * 2);
+    let l = (sin_q16(p0) + osc_tri_q16(p1 + det) + sin_q16(p2 - det) + sin_q16(p3)) / 4;
+    let r = (sin_q16(p0 - det) + osc_tri_q16(p1) + sin_q16(p2 + det) + sin_q16(p3 + det)) / 4;
+    let gain: i64 = if frame < 90 {
+        1800 + ((frame as i64) * 32)
+    } else if frame >= 452 && frame < 495 {
+        2600
+    } else if frame >= 522 {
+        let rem = if frame < 540 { (540 - frame) as i64 } else { 0 };
+        (rem * 280)
+    } else {
+        4800
+    };
+    ((l * gain) / SCALE, (r * gain) / SCALE)
+}
+
+#[total]
+fn eval_drums_sample(sample_idx: i64, sr: i64, bpm: i64, frame: u32) -> (i64, i64) {
+    if frame < 90 || frame >= 452 {
+        return (0, 0);
+    }
+    let spb = (sr * 60) / (if bpm < 60 { 124 } else { bpm });
+    if spb <= 0 {
+        return (0, 0);
+    }
+    let beat_idx = sample_idx / spb;
+    let in_beat = sample_idx % spb;
+    let mut kick: i64 = 0;
+    if in_beat < 6600 {
+        let env = ((6600 - in_beat) * (6600 - in_beat)) / 6600;
+        let k_phase = (in_beat * (52 + (env * 105) / 6600) * TURN_Q16) / sr;
+        kick = (sin_q16(k_phase) * env * 13500) / (6600 * SCALE);
+    }
+    let mut clap: i64 = 0;
+    if (beat_idx & 1) == 1 && in_beat < 3800 {
+        let env = (3800 - in_beat) * (3800 - in_beat) / 3800;
+        let n = ((random_u32((sample_idx as u32).wrapping_mul(1103515245)) & 0xFFFF) as i64) - 32768;
+        clap = (n * env * 4400) / (3800 * 32768);
+    }
+    let in_sub = sample_idx % (spb / 2 + 1);
+    let mut hat: i64 = 0;
+    if in_sub < 1200 {
+        let env = 1200 - in_sub;
+        let n = ((random_u32((sample_idx as u32).wrapping_mul(2654435761)) & 0xFFFF) as i64) - 32768;
+        hat = (n * env * 2200) / (1200 * 32768);
+    }
+    (kick + clap + (hat * 11) / 10, kick + clap + (hat * 9) / 10)
+}
+
+#[total]
+fn eval_storm_fx(sample_idx: i64, sr: i64, frame: u32) -> (i64, i64) {
+    if frame < 452 || frame >= 495 {
+        return (0, 0);
+    }
+    let n_l = ((random_u32((sample_idx as u32).wrapping_mul(1664525).wrapping_add(1)) & 0xFFFF) as i64) - 32768;
+    let n_r = ((random_u32((sample_idx as u32).wrapping_mul(22695477).wrapping_add(7)) & 0xFFFF) as i64) - 32768;
+    let rain_gain: i64 = if frame >= 466 { 4200 } else { 2200 };
+    let mut out_l = (n_l * rain_gain) / 32768;
+    let mut out_r = (n_r * rain_gain) / 32768;
+    if frame >= 466 && frame < 492 {
+        let rem = (492 - frame) as i64;
+        let th_p = ((sample_idx * 46) % sr) * TURN_Q16 / sr;
+        let th_p2 = ((sample_idx * 63) % sr) * TURN_Q16 / sr;
+        let th = ((sin_q16(th_p) + sin_q16(th_p2)) * rem * 280) / SCALE;
+        out_l += th;
+        out_r += th;
+    }
+    (out_l, out_r)
+}
+
+#[total]
+fn eval_arp_and_fx(sample_idx: i64, sr: i64, bpm: i64, frame: u32) -> (i64, i64) {
+    let mut out_l: i64 = 0;
+    let mut out_r: i64 = 0;
+    if frame >= 74 && frame < 90 {
+        let prog = ((frame - 74) as i64) * 256 / 16;
+        let f = 140 + prog * 3;
+        let p = ((sample_idx * f) % sr) * TURN_Q16 / sr;
+        let rise = (sin_q16(p) * prog * 24) / SCALE;
+        out_l += rise;
+        out_r += rise;
+    }
+    if (frame >= 248 && frame < 295) || (frame >= 345 && frame < 452) {
+        let step_len = (sr * 15) / (if bpm < 60 { 124 } else { bpm });
+        if step_len > 0 {
+            let st = (sample_idx / step_len) % 8;
+            let in_st = sample_idx % step_len;
+            let notes: [i64; 8] = [440, 554, 659, 880, 740, 659, 554, 494];
+            let f = notes[st as usize];
+            let decay = if in_st < 5200 { 5200 - in_st } else { 0 };
+            let p = ((sample_idx * f) % sr) * TURN_Q16 / sr;
+            let sig = (sin_q16(p) * decay * 3600) / (5200 * SCALE);
+            if (st & 1) == 0 {
+                out_l += sig;
+                out_r += (sig * 6) / 10;
+            } else {
+                out_l += (sig * 6) / 10;
+                out_r += sig;
+            }
+        }
+    }
+    let (sl, sr_v) = eval_storm_fx(sample_idx, sr, frame);
+    (out_l + sl, out_r + sr_v)
+}
+
+#[total]
+pub fn render_cinema_score_frame(
+    frame: u32,
+    fps: u32,
+    sample_rate: u32,
+    bpm: u32,
+    vol_pct: u32,
+    out_stereo: &mut [i16],
+) {
+    if fps == 0 || sample_rate == 0 || vol_pct == 0 {
+        return;
+    }
+    let spf = (sample_rate / fps) as usize;
+    let max_f = out_stereo.len() / 2;
+    let count = if spf < max_f { spf } else { max_f };
+    let sr_i = sample_rate as i64;
+    let bpm_i = bpm as i64;
+    let vol = clamp_i64(vol_pct as i64, 0, 150);
+    let base_s = (frame as i64) * (spf as i64);
+    let mut lp_l: i64 = 0;
+    let mut lp_r: i64 = 0;
+    let mut s: usize = 0;
+    while s < count {
+        let idx = s * 2;
+        if idx + 1 < out_stereo.len() {
+            let si = base_s + (s as i64);
+            let (pl, pr) = eval_pad_stereo(si, sr_i, frame);
+            let (dl, dr) = eval_drums_sample(si, sr_i, bpm_i, frame);
+            let (al, ar) = eval_arp_and_fx(si, sr_i, bpm_i, frame);
+            let raw_l = pl + dl + al;
+            let raw_r = pr + dr + ar;
+            if s == 0 {
+                lp_l = raw_l;
+                lp_r = raw_r;
+            } else {
+                lp_l = lp_l + ((raw_l - lp_l) >> 1);
+                lp_r = lp_r + ((raw_r - lp_r) >> 1);
+            }
+            let sl = soft_clip_i16((lp_l * vol) / 100);
+            let sr_out = soft_clip_i16((lp_r * vol) / 100);
+            out_stereo[idx] = mix_clamp_i16(out_stereo[idx], sl);
+            out_stereo[idx + 1] = mix_clamp_i16(out_stereo[idx + 1], sr_out);
+        }
+        s += 1;
+    }
+}

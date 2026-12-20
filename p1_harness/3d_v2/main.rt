@@ -1,0 +1,442 @@
+#![targets("x86_64-linux")]
+
+//! P3-3D-V2 binary-packet harness for remotion_3d_v2.
+//!
+//! Reads a compact little-endian scene packet on stdin (magic `P3V2`, see the
+//! Python bridge `tools/three_pbr/three_canvas.py` for the exact field layout),
+//! runs the pure Rattle shadow pass and main Z-buffered PBR pass in an arena,
+//! and writes a 16-byte header (`P3VO`, w, h, channels=3, reserved) followed by
+//! `w * h * 3` RGB24 bytes on stdout.
+
+use remotion_3d_v2::{
+    ClipVert, Mat4, RenderCfg, ShadeCfg, downsample2x_rgba, render_scene, render_shadow_map,
+};
+use std::arena::{AllocBuf, PageArena, byte_slice, view, view_mut};
+
+const HDR_BYTES: usize = 504;
+
+#[derive(Copy, Clone)]
+struct Hdr {
+    w: u32,
+    h: u32,
+    nv: u32,
+    nt: u32,
+    nm: u32,
+    nl: u32,
+    flags: u32,
+    model: u32,
+    sm_w: u32,
+    sm_h: u32,
+    tex_bytes: u32,
+    clear_rgba: u32,
+    shadow_bias: i64,
+    shadow_idx: u32,
+    view_proj: Mat4,
+    model_m: Mat4,
+    shadow_vp: Mat4,
+    cam_x: i64,
+    cam_y: i64,
+    cam_z: i64,
+    amb_r: i64,
+    amb_g: i64,
+    amb_b: i64,
+    shininess: i64,
+}
+
+#[derive(Copy, Clone)]
+struct Offsets {
+    pos: usize,
+    nrm: usize,
+    uv: usize,
+    mpar: usize,
+    muv: usize,
+    memi: usize,
+    lpd: usize,
+    lcol: usize,
+    idx: usize,
+    tmat: usize,
+    mtm: usize,
+    mrgb: usize,
+    tex: usize,
+    total: usize,
+}
+
+#[derive(Copy, Clone)]
+struct Targets {
+    rgba: AllocBuf,
+    out_rgba: AllocBuf,
+    zbuf: AllocBuf,
+    shadow: AllocBuf,
+    clipv: AllocBuf,
+    rgb: AllocBuf,
+}
+
+fn rd_u32(b: &[u8], off: usize) -> u32 {
+    if off + 3 >= b.len() {
+        return 0;
+    }
+    (b[off] as u32)
+        | ((b[off + 1] as u32) << 8)
+        | ((b[off + 2] as u32) << 16)
+        | ((b[off + 3] as u32) << 24)
+}
+
+fn rd_i64(b: &[u8], off: usize) -> i64 {
+    (rd_u32(b, off) as i64) | ((rd_u32(b, off + 4) as i64) << 32)
+}
+
+fn rd_mat(b: &[u8], off: usize) -> Mat4 {
+    let mut m: [i64; 16] = [0i64; 16];
+    let mut i: usize = 0;
+    while i < 16 && off + i * 8 + 7 < b.len() {
+        m[i] = rd_i64(b, off + i * 8);
+        i += 1;
+    }
+    Mat4 { m }
+}
+
+fn read_exact(fd: u32, buf: &mut [u8]) -> bool {
+    let mut filled: usize = 0;
+    while filled < buf.len() {
+        match std::io::read(fd, buf.split_at_mut(filled).1) {
+            Ok(0) => return false,
+            Ok(n) => {
+                if n > buf.len() - filled {
+                    return false;
+                }
+                filled += n;
+            }
+            Err(e) => {
+                if e.code != 4 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn write_all(fd: u32, data: &[u8]) -> bool {
+    let mut rest = data;
+    while rest.len() > 0 {
+        match std::io::write(fd, rest) {
+            Ok(n) => {
+                if n == 0 || n > rest.len() {
+                    return false;
+                }
+                rest = rest.split_at(n).1;
+            }
+            Err(e) => {
+                if e.code != 4 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn alloc_and_read(arena: &mut PageArena, len: usize) -> Option<AllocBuf> {
+    let b = arena.alloc_bytes(len);
+    if b.ptr_addr == 0 {
+        return None;
+    }
+    let s = unsafe { byte_slice(b) };
+    if !read_exact(0, s) {
+        return None;
+    }
+    Some(b)
+}
+
+fn parse_header(b: &[u8]) -> Option<Hdr> {
+    if b.len() < HDR_BYTES {
+        return None;
+    }
+    if b[0] != 80 || b[1] != 51 || b[2] != 86 || b[3] != 50 {
+        return None;
+    }
+    let w = rd_u32(b, 4);
+    let h = rd_u32(b, 8);
+    let nv = rd_u32(b, 12);
+    let nt = rd_u32(b, 16);
+    let nm = rd_u32(b, 20);
+    let nl = rd_u32(b, 24);
+    let sm_w = rd_u32(b, 36);
+    let sm_h = rd_u32(b, 40);
+    let tex_bytes = rd_u32(b, 44);
+    if w == 0 || h == 0 || w > 4096 || h > 4096 || nv > 2000000 || nt > 3000000 {
+        return None;
+    }
+    if nm > 1024 || nl > 32 || sm_w > 2048 || sm_h > 2048 || tex_bytes > 67108864 {
+        return None;
+    }
+    Some(Hdr {
+        w: w, h: h, nv: nv, nt: nt, nm: nm, nl: nl,
+        flags: rd_u32(b, 28),
+        model: rd_u32(b, 32),
+        sm_w: sm_w, sm_h: sm_h, tex_bytes: tex_bytes,
+        clear_rgba: rd_u32(b, 48),
+        shadow_bias: rd_u32(b, 52) as i32 as i64,
+        shadow_idx: rd_u32(b, 56),
+        view_proj: rd_mat(b, 64),
+        model_m: rd_mat(b, 192),
+        shadow_vp: rd_mat(b, 320),
+        cam_x: rd_i64(b, 448),
+        cam_y: rd_i64(b, 456),
+        cam_z: rd_i64(b, 464),
+        amb_r: rd_i64(b, 472),
+        amb_g: rd_i64(b, 480),
+        amb_b: rd_i64(b, 488),
+        shininess: rd_i64(b, 496),
+    })
+}
+
+fn compute_offsets(h: &Hdr) -> Offsets {
+    let nv = h.nv as usize;
+    let nt = h.nt as usize;
+    let nm = h.nm as usize;
+    let nl = h.nl as usize;
+    let mut o: usize = 0;
+    let pos = o;
+    o += nv * 3 * 8;
+    let nrm = o;
+    o += nv * 3 * 8;
+    let uv = o;
+    o += nv * 2 * 8;
+    let mpar = o;
+    o += nm * 8 * 8;
+    let muv = o;
+    o += nm * 4 * 8;
+    let memi = o;
+    o += nm * 3 * 8;
+    let lpd = o;
+    o += nl * 4 * 8;
+    let lcol = o;
+    o += nl * 3 * 8;
+    let idx = o;
+    o += nt * 3 * 4;
+    let tmat = o;
+    o += nt * 4;
+    let mtm = o;
+    o += nm * 4 * 4;
+    let mrgb = o;
+    o += nm * 4;
+    let tex = o;
+    o += h.tex_bytes as usize;
+    Offsets {
+        pos: pos, nrm: nrm, uv: uv, mpar: mpar, muv: muv, memi: memi,
+        lpd: lpd, lcol: lcol, idx: idx, tmat: tmat, mtm: mtm, mrgb: mrgb,
+        tex: tex, total: o,
+    }
+}
+
+fn alloc_targets(arena: &mut PageArena, h: &Hdr) -> Option<Targets> {
+    let aa = (h.flags & 1) != 0;
+    let iw = if aa { h.w * 2 } else { h.w };
+    let ih = if aa { h.h * 2 } else { h.h };
+    let pixels = (iw as usize) * (ih as usize);
+    let out_px = (h.w as usize) * (h.h as usize);
+    let rgba = arena.alloc_bytes(pixels * 4);
+    let out_rgba = arena.alloc_bytes(out_px * 4);
+    let zbuf = arena.alloc_bytes(pixels * 4);
+    let sm_px = (h.sm_w as usize) * (h.sm_h as usize);
+    let sm_n = if sm_px < 1 { 1 } else { sm_px };
+    let shadow = arena.alloc_bytes(sm_n * 4);
+    let clipv = arena.alloc_bytes((h.nv as usize) * 96);
+    let rgb = arena.alloc_bytes(out_px * 3);
+    if rgba.ptr_addr == 0 || out_rgba.ptr_addr == 0 || zbuf.ptr_addr == 0 {
+        return None;
+    }
+    if shadow.ptr_addr == 0 || clipv.ptr_addr == 0 || rgb.ptr_addr == 0 {
+        return None;
+    }
+    Some(Targets { rgba: rgba, out_rgba: out_rgba, zbuf: zbuf, shadow: shadow, clipv: clipv, rgb: rgb })
+}
+
+unsafe fn sl_i64<'a>(base: usize, off: usize, count: usize) -> &'a [i64] {
+    view((base + off) as *const i64, count)
+}
+
+unsafe fn sl_u32<'a>(base: usize, off: usize, count: usize) -> &'a [u32] {
+    view((base + off) as *const u32, count)
+}
+
+unsafe fn sl_i32<'a>(base: usize, off: usize, count: usize) -> &'a [i32] {
+    view((base + off) as *const i32, count)
+}
+
+unsafe fn sl_u8<'a>(base: usize, off: usize, count: usize) -> &'a [u8] {
+    view((base + off) as *const u8, count)
+}
+
+unsafe fn sm_i32<'a>(base: usize, off: usize, count: usize) -> &'a mut [i32] {
+    view_mut((base + off) as *mut i32, count)
+}
+
+unsafe fn sm_u8<'a>(base: usize, off: usize, count: usize) -> &'a mut [u8] {
+    view_mut((base + off) as *mut u8, count)
+}
+
+unsafe fn sm_clipv<'a>(base: usize, off: usize, count: usize) -> &'a mut [ClipVert] {
+    view_mut((base + off) as *mut ClipVert, count)
+}
+
+fn run_shadow_pass(h: &Hdr, offs: &Offsets, payload: AllocBuf, t: &Targets) -> bool {
+    let base = payload.ptr_addr;
+    let nv = h.nv as usize;
+    let nt = h.nt as usize;
+    let verts = unsafe { sl_i64(base, offs.pos, nv * 3) };
+    let idx = unsafe { sl_u32(base, offs.idx, nt * 3) };
+    let sm_px = (h.sm_w as usize) * (h.sm_h as usize);
+    let zb = unsafe { sm_i32(t.shadow.ptr_addr, 0, sm_px) };
+    let cv = unsafe { sm_clipv(t.clipv.ptr_addr, 0, nv) };
+    render_shadow_map(h.sm_w, h.sm_h, nv, nt, verts, idx, h.model_m, h.shadow_vp, zb, cv)
+}
+
+fn run_main_pass(h: &Hdr, offs: &Offsets, payload: AllocBuf, t: &Targets) -> bool {
+    let base = payload.ptr_addr;
+    let nv = h.nv as usize; let nt = h.nt as usize;
+    let nm = h.nm as usize; let nl = h.nl as usize;
+    let positions = unsafe { sl_i64(base, offs.pos, nv * 3) };
+    let normals = unsafe { sl_i64(base, offs.nrm, nv * 3) };
+    let uvs = unsafe { sl_i64(base, offs.uv, nv * 2) };
+    let mpar = unsafe { sl_i64(base, offs.mpar, nm * 8) };
+    let muv = unsafe { sl_i64(base, offs.muv, nm * 4) };
+    let memi = unsafe { sl_i64(base, offs.memi, nm * 3) };
+    let lpd = unsafe { sl_i64(base, offs.lpd, nl * 4) };
+    let lcol = unsafe { sl_i64(base, offs.lcol, nl * 3) };
+    let idx = unsafe { sl_u32(base, offs.idx, nt * 3) };
+    let tmat = unsafe { sl_u32(base, offs.tmat, nt) };
+    let mtm = unsafe { sl_u32(base, offs.mtm, nm * 4) };
+    let mrgb = unsafe { sl_u8(base, offs.mrgb, nm * 4) };
+    let tex = unsafe { sl_u8(base, offs.tex, h.tex_bytes as usize) };
+    let aa = (h.flags & 1) != 0;
+    let iw = if aa { h.w * 2 } else { h.w };
+    let ih = if aa { h.h * 2 } else { h.h };
+    let pixels = (iw as usize) * (ih as usize);
+    let rgba = unsafe { sm_u8(t.rgba.ptr_addr, 0, pixels * 4) };
+    let zbuf = unsafe { sm_i32(t.zbuf.ptr_addr, 0, pixels) };
+    let shadow = unsafe { sl_i32(t.shadow.ptr_addr, 0, (h.sm_w as usize) * (h.sm_h as usize)) };
+    let clipv = unsafe { sm_clipv(t.clipv.ptr_addr, 0, nv) };
+    let cfg = RenderCfg {
+        width: iw, height: ih, cull_backfaces: h.flags & 4,
+        clear_r: (h.clear_rgba & 255) as u8, clear_g: ((h.clear_rgba >> 8) & 255) as u8,
+        clear_b: ((h.clear_rgba >> 16) & 255) as u8,
+    };
+    let scfg = ShadeCfg {
+        model: h.model, shadow_enabled: h.flags & 2, shadow_light_idx: h.shadow_idx,
+        sm_w: h.sm_w, sm_h: h.sm_h, shadow_bias: h.shadow_bias,
+        cam_x: h.cam_x, cam_y: h.cam_y, cam_z: h.cam_z,
+        amb_r: h.amb_r, amb_g: h.amb_g, amb_b: h.amb_b,
+        shininess_global: h.shininess, shadow_vp: h.shadow_vp,
+    };
+    render_scene(
+        &cfg, &scfg, h.view_proj, h.model_m, nv, nt, nl,
+        positions, normals, uvs, idx, tmat, mrgb, mpar, mtm, muv, memi,
+        shadow, lpd, lcol, tex, rgba, zbuf, clipv,
+    )
+}
+
+fn put_u32(b: &mut [u8], off: usize, v: u32) {
+    if off + 3 < b.len() {
+        b[off] = (v & 255) as u8;
+        b[off + 1] = ((v >> 8) & 255) as u8;
+        b[off + 2] = ((v >> 16) & 255) as u8;
+        b[off + 3] = ((v >> 24) & 255) as u8;
+    }
+}
+
+fn rgba_to_rgb24(src: &[u8], dst: &mut [u8], pixels: usize) {
+    let mut i: usize = 0;
+    while i < pixels {
+        let so = i * 4;
+        let dof = i * 3;
+        if so + 3 < src.len() && dof + 2 < dst.len() {
+            dst[dof] = src[so];
+            dst[dof + 1] = src[so + 1];
+            dst[dof + 2] = src[so + 2];
+        }
+        i += 1;
+    }
+}
+
+fn emit_output(h: &Hdr, t: &Targets) -> bool {
+    let w = h.w;
+    let hh = h.h;
+    let aa = (h.flags & 1) != 0;
+    let pixels = (w as usize) * (hh as usize);
+    let mut src_addr = t.rgba.ptr_addr;
+    if aa {
+        let iw = w * 2;
+        let ih = hh * 2;
+        let src_s = unsafe { sl_u8(t.rgba.ptr_addr, 0, (iw as usize) * (ih as usize) * 4) };
+        let dst_s = unsafe { sm_u8(t.out_rgba.ptr_addr, 0, pixels * 4) };
+        if !downsample2x_rgba(src_s, iw, ih, dst_s, w, hh) {
+            return false;
+        }
+        src_addr = t.out_rgba.ptr_addr;
+    }
+    let src = unsafe { sl_u8(src_addr, 0, pixels * 4) };
+    let dst = unsafe { sm_u8(t.rgb.ptr_addr, 0, pixels * 3) };
+    rgba_to_rgb24(src, dst, pixels);
+    let mut oh = [0u8; 16];
+    oh[0] = 80;
+    oh[1] = 51;
+    oh[2] = 86;
+    oh[3] = 79;
+    put_u32(&mut oh, 4, w);
+    put_u32(&mut oh, 8, hh);
+    put_u32(&mut oh, 12, 3);
+    if !write_all(1, &oh) {
+        return false;
+    }
+    write_all(1, dst)
+}
+
+fn run_all() -> u8 {
+    let mut hb = [0u8; HDR_BYTES];
+    if !read_exact(0, &mut hb) {
+        let _ = write_all(2, b"P3V2: short header\n");
+        return 2;
+    }
+    let h = match parse_header(&hb) {
+        Some(v) => v,
+        None => {
+            let _ = write_all(2, b"P3V2: bad header\n");
+            return 3;
+        }
+    };
+    let offs = compute_offsets(&h);
+    let mut arena = PageArena::new();
+    let payload = match alloc_and_read(&mut arena, offs.total) {
+        Some(b) => b,
+        None => {
+            let _ = write_all(2, b"P3V2: short payload\n");
+            return 4;
+        }
+    };
+    let targets = match alloc_targets(&mut arena, &h) {
+        Some(t) => t,
+        None => {
+            let _ = write_all(2, b"P3V2: arena alloc failed\n");
+            return 5;
+        }
+    };
+    let mut ok = true;
+    if (h.flags & 2) != 0 {
+        ok = run_shadow_pass(&h, &offs, payload, &targets);
+    }
+    if ok {
+        ok = run_main_pass(&h, &offs, payload, &targets);
+    }
+    if !ok {
+        let _ = write_all(2, b"P3V2: render failed\n");
+        return 6;
+    }
+    if !emit_output(&h, &targets) { return 7; }
+    0
+}
+
+fn main() -> u8 {
+    run_all()
+}

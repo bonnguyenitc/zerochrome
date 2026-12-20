@@ -1,0 +1,272 @@
+-- Formal specs and machine-checked proofs for remotion_rgba2
+-- (premultiplied RGBA32 compositing, clip/layer arithmetic, timeline offsets, blur weights).
+
+from Prim.Native.Nat use min, max, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Nat use
+    add-mul, div-le_of_le-mul, div-lt_iff_lt-mul, mul-div_cancel, one-mul,
+    mul-le-mul_left, mul-le-mul_right, mul_comm, min-le_left, min-le_right, le-max_left,
+    le-max_right, mod-add-div, mod-lt
+from std.Path use refl, ◌≡◌
+
+-- ============================================================================
+-- 1. Premultiplied source-over channel / alpha bounds
+-- ============================================================================
+
+-- Premultiplied source-over channel: cs + cd * (255 - as) / 255 (integer floor).
+abbrev pub so_chan : ℕ → ℕ → ℕ → ℕ
+so_chan cs cd as_ = cs + cd * (255 - as_) / 255
+
+-- Premultiplied source-over output alpha: as + ad * (255 - as) / 255.
+abbrev pub so_alpha : ℕ → ℕ → ℕ
+so_alpha as_ ad = as_ + ad * (255 - as_) / 255
+
+pub div_le_div : (x y k : ℕ) → x ≤ y → 0 < k → x / k ≤ y / k
+div_le_div x y k hx hk =
+    let e1 : y % k + k * (y / k) ≡ y = mod-add-div y k in
+    let hmod : y % k < k = mod-lt y hk in
+    let hlt0 : x < y + k = omega (hx, hmod) in
+    let hlt : x < (y / k + 1) * k = omega (e1, hlt0) in
+    let q : x / k < y / k + 1 =
+        (div-lt_iff_lt-mul {k = k} {x = x} {y = y / k + 1} hk).1 hlt in
+    omega q
+
+pub so_alpha_zero_src : (ad : ℕ) → so_alpha 0 ad ≡ ad
+so_alpha_zero_src ad =
+    let c : ad * 255 / 255 ≡ ad = mul-div_cancel ad omega in
+    omega c
+
+pub so_alpha_full_src : (ad : ℕ) → so_alpha 255 ad ≡ 255
+so_alpha_full_src ad = omega
+
+pub so_alpha_zero_dst : (as_ : ℕ) → so_alpha as_ 0 ≡ as_
+so_alpha_zero_dst as_ = omega
+
+pub so_alpha_le_255 :
+    (as_ ad : ℕ) → as_ ≤ 255 → ad ≤ 255 → so_alpha as_ ad ≤ 255
+so_alpha_le_255 as_ ad has had =
+    let p1 : ad * (255 - as_) ≤ 255 * (255 - as_) = mul-le-mul_right (255 - as_) had in
+    let p2 : ad * (255 - as_) / 255 ≤ 255 - as_ = div-le_of_le-mul 255 p1 in
+    omega p2
+
+pub so_chan_le_alpha :
+    (cs cd as_ ad : ℕ) → cs ≤ as_ → cd ≤ ad → so_chan cs cd as_ ≤ so_alpha as_ ad
+so_chan_le_alpha cs cd as_ ad hcs hcd =
+    let p1 : cd * (255 - as_) ≤ ad * (255 - as_) = mul-le-mul_right (255 - as_) hcd in
+    let p2 : cd * (255 - as_) / 255 ≤ ad * (255 - as_) / 255 =
+        div_le_div (cd * (255 - as_)) (ad * (255 - as_)) 255 p1 omega in
+    omega (hcs, p2)
+
+pub so_chan_le_255 :
+    (cs cd as_ : ℕ) → cs ≤ as_ → as_ ≤ 255 → cd ≤ 255 → so_chan cs cd as_ ≤ 255
+so_chan_le_255 cs cd as_ has has255 hcd =
+    let p1 : cd * (255 - as_) ≤ 255 * (255 - as_) = mul-le-mul_right (255 - as_) hcd in
+    let p2 : cd * (255 - as_) / 255 ≤ 255 - as_ = div-le_of_le-mul 255 p1 in
+    omega (has, has255, p2)
+
+pub so_chan_full_src : (cs cd : ℕ) → so_chan cs cd 255 ≡ cs
+so_chan_full_src cs cd = omega
+
+pub so_chan_zero_src : (cd : ℕ) → so_chan 0 cd 0 ≡ cd
+so_chan_zero_src cd =
+    let c : cd * 255 / 255 ≡ cd = mul-div_cancel cd omega in
+    omega c
+
+-- ============================================================================
+-- 2. Clamping and opacity scaling
+-- ============================================================================
+
+abbrev pub premul_chan : ℕ → ℕ → ℕ
+premul_chan c a = min c a
+
+pub premul_chan_le_alpha : (c a : ℕ) → premul_chan c a ≤ a
+premul_chan_le_alpha c a = min-le_right c a
+
+pub premul_chan_le_self : (c a : ℕ) → premul_chan c a ≤ c
+premul_chan_le_self c a = min-le_left c a
+
+-- Rounded Q16 alpha scaling: (a * op + 32768) / 65536.
+abbrev pub opacity_scale : ℕ → ℕ → ℕ
+opacity_scale a op = (a * op + 32768) / 65536
+
+pub opacity_scale_le_alpha :
+    (a op : ℕ) → op ≤ 65536 → opacity_scale a op ≤ a
+opacity_scale_le_alpha a op hop =
+    let le1 : a * op ≤ a * 65536 = mul-le-mul_left a hop in
+    let e1 : (a + 1) * 65536 ≡ a * 65536 + 1 * 65536 = add-mul a 1 65536 in
+    let e2 : 1 * 65536 ≡ 65536 = one-mul 65536 in
+    let hlt : a * op + 32768 < (a + 1) * 65536 = omega (le1, e1, e2) in
+    let qlt : (a * op + 32768) / 65536 < a + 1 =
+        (div-lt_iff_lt-mul {k = 65536} {x = a * op + 32768} {y = a + 1} omega).1 hlt in
+    omega qlt
+
+pub opacity_scale_le_255 :
+    (a op : ℕ) → a ≤ 255 → op ≤ 65536 → opacity_scale a op ≤ 255
+opacity_scale_le_255 a op ha hop =
+    let le1 : a * op ≤ 255 * 65536 = omega (mul-le-mul_left a hop, mul-le-mul_left 255 ha) in
+    let hlt : a * op + 32768 < 256 * 65536 = omega le1 in
+    let qlt : (a * op + 32768) / 65536 < 256 =
+        (div-lt_iff_lt-mul {k = 65536} {x = a * op + 32768} {y = 256} omega).1 hlt in
+    omega qlt
+
+-- ============================================================================
+-- 3. Clip intersection containment
+-- ============================================================================
+
+pub clip_x0_ge_old : (a b : ℕ) → a ≤ max a b
+clip_x0_ge_old a b = le-max_left a b
+
+pub clip_x0_ge_new : (a b : ℕ) → b ≤ max a b
+clip_x0_ge_new a b = le-max_right a b
+
+pub clip_x1_le_old : (a b : ℕ) → min a b ≤ a
+clip_x1_le_old a b = min-le_left a b
+
+pub clip_x1_le_new : (a b : ℕ) → min a b ≤ b
+clip_x1_le_new a b = min-le_right a b
+
+pub clip_intersect_subset :
+    (a0 a1 b0 b1 : ℕ) → max a0 b0 ≤ min a1 b1 → (a0 ≤ a1) × (b0 ≤ b1)
+clip_intersect_subset a0 a1 b0 b1 h =
+    let h0 : max a0 b0 ≤ a1 = omega (le-max_left a0 b0, h, min-le_left a1 b1) in
+    let h1 : max a0 b0 ≤ b1 = omega (le-max_right a0 b0, h, min-le_right a1 b1) in
+    (omega (le-max_left a0 b0, h0), omega (le-max_right b0 a0, h1))
+
+-- ============================================================================
+-- 4. Layer stack stride / slot arithmetic
+-- ============================================================================
+
+abbrev pub layer_stride : ℕ → ℕ → ℕ
+layer_stride w h = w * h * 4
+
+abbrev pub layer_slot_off : ℕ → ℕ → ℕ
+layer_slot_off slot stride = slot * stride
+
+pub layer_slot_offsets_step :
+    (slot stride : ℕ) → layer_slot_off slot stride + stride ≡ layer_slot_off (slot + 1) stride
+layer_slot_offsets_step slot stride =
+    let e1 : (slot + 1) * stride ≡ slot * stride + 1 * stride = add-mul slot 1 stride in
+    let e2 : 1 * stride ≡ stride = one-mul stride in
+    omega (e1, e2)
+
+pub layer_slots_disjoint_le :
+    (slot stride : ℕ) → layer_slot_off slot stride + stride ≤ layer_slot_off (slot + 1) stride
+layer_slots_disjoint_le slot stride = omega (layer_slot_offsets_step slot stride)
+
+pub layer_slot_end_fits :
+    (used stride cap : ℕ) → used + stride ≤ cap → used + stride ≤ cap
+layer_slot_end_fits used stride cap h = h
+
+pub layer_stride_i31_bound :
+    (w h : ℕ) → w ≤ 2147483647 → h ≤ 2147483647 → layer_stride w h < 18446744073709551616
+layer_stride_i31_bound w h hw hh =
+    let p1 : w * h ≤ 2147483647 * h = mul-le-mul_right h hw in
+    let p2 : 2147483647 * h ≤ 2147483647 * 2147483647 = mul-le-mul_left 2147483647 hh in
+    let p3 : layer_stride w h ≡ w * h * 4 = refl in
+    omega (p1, p2, p3)
+
+pub layer_stride_zero_dim : (h : ℕ) → layer_stride 0 h ≡ 0
+layer_stride_zero_dim h = omega
+
+-- ============================================================================
+-- 5. Signed negative-from Sequence trimming (ℕ shift model)
+-- ============================================================================
+
+-- Negative `from = -shift` trims the beginning: local frame = global + shift.
+abbrev pub trimmed_local : ℕ → ℕ → ℕ
+trimmed_local shift global = shift + global
+
+pub trimmed_local_at_zero : (shift : ℕ) → trimmed_local shift 0 ≡ shift
+trimmed_local_at_zero shift = omega
+
+pub trimmed_local_monotone :
+    (shift g1 g2 : ℕ) → g1 ≤ g2 → trimmed_local shift g1 ≤ trimmed_local shift g2
+trimmed_local_monotone shift g1 g2 h = omega h
+
+pub trimmed_active_le_duration :
+    (g shift dur : ℕ) → trimmed_local shift g < dur → g < dur
+trimmed_active_le_duration g shift dur h = omega h
+
+pub premount_window_contains_base :
+    (from pre dur g : ℕ) → from ≤ g → g < from + dur → from - pre ≤ g
+premount_window_contains_base from pre dur g h1 h2 = omega h1
+
+pub postmount_extends_end : (from dur post : ℕ) → from + dur ≤ from + dur + post
+postmount_extends_end from dur post = omega
+
+-- ============================================================================
+-- 6. TransitionSeries overlap offsets
+-- ============================================================================
+
+abbrev pub ts_next : ℕ → ℕ → ℕ → ℕ
+ts_next prev dur overlap = prev + dur - overlap
+
+pub ts_next_le_sum : (prev dur overlap : ℕ) → ts_next prev dur overlap ≤ prev + dur
+ts_next_le_sum prev dur overlap = omega
+
+pub ts_two_scene_decomp :
+    (d0 d1 ov : ℕ) → ov ≤ d0 → (d0 + d1) - ov ≡ (d0 - ov) + d1
+ts_two_scene_decomp d0 d1 ov h = omega h
+
+pub ts_overlap_reduces_total :
+    (d0 d1 ov : ℕ) → ov ≤ d0 → (d0 + d1) - ov ≤ d0 + d1
+ts_overlap_reduces_total d0 d1 ov h = omega
+
+-- ============================================================================
+-- 7. Normalized Gaussian kernel weighted-average bounds
+-- ============================================================================
+
+abbrev pub blur_avg : ℕ → ℕ → ℕ → ℕ → ℕ
+blur_avg w0 w1 v0 v1 = (w0 * v0 + w1 * v1) / 65536
+
+pub blur_avg_le_255 :
+    (w0 w1 v0 v1 : ℕ) → v0 ≤ 255 → v1 ≤ 255 → w0 + w1 ≤ 65536 →
+    blur_avg w0 w1 v0 v1 ≤ 255
+blur_avg_le_255 w0 w1 v0 v1 hv0 hv1 hsum =
+    let p0 : w0 * v0 ≤ w0 * 255 = mul-le-mul_left w0 hv0 in
+    let p1 : w1 * v1 ≤ w1 * 255 = mul-le-mul_left w1 hv1 in
+    let p2 : (w0 + w1) * 255 ≤ 65536 * 255 = mul-le-mul_right 255 hsum in
+    let p3 : (w0 + w1) * 255 ≡ w0 * 255 + w1 * 255 = add-mul w0 w1 255 in
+    let p4 : w0 * v0 + w1 * v1 ≤ 65536 * 255 = omega (p0, p1, p2, p3) in
+    div-le_of_le-mul 65536 p4
+
+pub blur_avg_bounded_by_max :
+    (w0 w1 v0 v1 cap : ℕ) → v0 ≤ cap → v1 ≤ cap → w0 + w1 ≤ 65536 →
+    blur_avg w0 w1 v0 v1 ≤ cap
+blur_avg_bounded_by_max w0 w1 v0 v1 cap hv0 hv1 hsum =
+    let p0 : w0 * v0 ≤ w0 * cap = mul-le-mul_left w0 hv0 in
+    let p1 : w1 * v1 ≤ w1 * cap = mul-le-mul_left w1 hv1 in
+    let p2 : (w0 + w1) * cap ≤ 65536 * cap = mul-le-mul_right cap hsum in
+    let p3 : (w0 + w1) * cap ≡ w0 * cap + w1 * cap = add-mul w0 w1 cap in
+    let p4 : w0 * v0 + w1 * v1 ≤ 65536 * cap = omega (p0, p1, p2, p3) in
+    div-le_of_le-mul 65536 p4
+
+pub blur_avg_zeros : (w0 w1 : ℕ) → blur_avg w0 w1 0 0 ≡ 0
+blur_avg_zeros w0 w1 = omega
+
+pub blur_kernel_center_dominates :
+    (total center : ℕ) → 0 < total → total ≤ 65536 * center →
+    total / 65536 ≤ center
+blur_kernel_center_dominates total center ht hc =
+    let hcomm : 65536 * center ≡ center * 65536 = mul_comm 65536 center in
+    div-le_of_le-mul 65536 (omega (hc, hcomm))
+
+-- ============================================================================
+-- 8. Motion-blur resolve bounds
+-- ============================================================================
+
+abbrev pub avg_linear : ℕ → ℕ → ℕ
+avg_linear sum total = sum / total
+
+pub avg_linear_le_total :
+    (sum total maxv : ℕ) → 0 < total → sum ≤ total * maxv →
+    avg_linear sum total ≤ maxv
+avg_linear_le_total sum total maxv ht hb = div-le_of_le-mul total hb
+
+pub unresolve_alpha_le_255 :
+    (aavg : ℕ) → aavg ≤ 65536 → (aavg * 255 + 32768) / 65536 ≤ 255
+unresolve_alpha_le_255 aavg ha =
+    let le1 : aavg * 255 ≤ 65536 * 255 = mul-le-mul_right 255 ha in
+    let hlt : aavg * 255 + 32768 < 256 * 65536 = omega le1 in
+    let qlt : (aavg * 255 + 32768) / 65536 < 256 =
+        (div-lt_iff_lt-mul {k = 65536} {x = aavg * 255 + 32768} {y = 256} omega).1 hlt in
+    omega qlt

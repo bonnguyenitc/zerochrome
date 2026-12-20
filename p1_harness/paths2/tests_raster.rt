@@ -1,0 +1,302 @@
+//! Anti-aliased fill and stroke render tests into RGB24 frames.
+
+use crate::hbuf::{bytes_ptr, cross_ptr, finish_frame, i64_ptr, pcms_ptr, segs_ptr};
+use remotion_paths2::{
+    affine_translate, fill_path_rgb24, make_circle, make_heart, make_pie, make_polygon,
+    make_rect, make_star, parse_svg_d, stroke_path_rgb24, transform_path, Crossing2, PCmd,
+    Rgb8, Seg2, StrokeStyle, CAP_BUTT, CAP_ROUND, CAP_SQUARE, JOIN_BEVEL, JOIN_MITER,
+    JOIN_ROUND, QTR_Q16, RULE_EVENODD, RULE_NONZERO, SCALE_Q16,
+};
+use std::arena::{view_mut, PageArena};
+
+const BG_R: u8 = 20;
+const BG_G: u8 = 28;
+const BG_B: u8 = 36;
+
+fn clear_image(pixels: &mut [u8], n_px: usize, r: u8, g: u8, b: u8) {
+    let mut i: usize = 0;
+    while i < n_px && i * 3 + 2 < pixels.len() {
+        pixels[i * 3] = r;
+        pixels[i * 3 + 1] = g;
+        pixels[i * 3 + 2] = b;
+        i += 1;
+    }
+}
+
+fn raster_circle(arena: &mut PageArena) {
+    let w: u32 = 320;
+    let h: u32 = 240;
+    let n = 320usize * 240usize;
+    let img = unsafe { view_mut::<u8>(bytes_ptr(arena, n * 3), n * 3) };
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 16384), 16384) };
+    let row_cov = unsafe { view_mut::<i64>(i64_ptr(arena, 512), 512) };
+    let cross = unsafe { view_mut::<Crossing2>(cross_ptr(arena, 8192), 8192) };
+    clear_image(img, n, BG_R, BG_G, BG_B);
+    let so = make_circle(cmds, 160 * SCALE_Q16, 120 * SCALE_Q16, 80 * SCALE_Q16);
+    let mut touched: usize = 0;
+    let mut ok = false;
+    if so.ok {
+        let c: &[PCmd] = cmds.split_at(so.count).0;
+        let color = Rgb8 { r: 255, g: 40, b: 20, a: 255 };
+        let res = fill_path_rgb24(
+            img, w, h, c, segs, 64, color, RULE_NONZERO, cross, row_cov,
+        );
+        touched = res.touched;
+        ok = res.ok;
+    }
+    finish_frame(0, b"circle", w, h, img, touched, ok);
+}
+
+fn raster_star24(arena: &mut PageArena) {
+    let w: u32 = 320;
+    let h: u32 = 240;
+    let n = 320usize * 240usize;
+    let img = unsafe { view_mut::<u8>(bytes_ptr(arena, n * 3), n * 3) };
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 128), 128) };
+    let cmds2 = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 128), 128) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 16384), 16384) };
+    let row_cov = unsafe { view_mut::<i64>(i64_ptr(arena, 512), 512) };
+    let cross = unsafe { view_mut::<Crossing2>(cross_ptr(arena, 8192), 8192) };
+    clear_image(img, n, BG_R, BG_G, BG_B);
+    let so = make_star(cmds, 42 * SCALE_Q16, 105 * SCALE_Q16, 24, 0);
+    let mut touched: usize = 0;
+    let mut ok = false;
+    if so.ok {
+        let c: &[PCmd] = cmds.split_at(so.count).0;
+        let m = affine_translate(160 * SCALE_Q16, 120 * SCALE_Q16);
+        let cn = transform_path(c, m, cmds2);
+        if cn > 0 {
+            let c2: &[PCmd] = cmds2.split_at(cn).0;
+            let color = Rgb8 { r: 250, g: 210, b: 40, a: 255 };
+            let res = fill_path_rgb24(
+                img, w, h, c2, segs, 64, color, RULE_NONZERO, cross, row_cov,
+            );
+            touched = res.touched;
+            ok = res.ok;
+        }
+    }
+    finish_frame(1, b"star24", w, h, img, touched, ok);
+}
+
+fn raster_heart(arena: &mut PageArena) {
+    let w: u32 = 320;
+    let h: u32 = 240;
+    let n = 320usize * 240usize;
+    let img = unsafe { view_mut::<u8>(bytes_ptr(arena, n * 3), n * 3) };
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let cmds2 = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 16384), 16384) };
+    let row_cov = unsafe { view_mut::<i64>(i64_ptr(arena, 512), 512) };
+    let cross = unsafe { view_mut::<Crossing2>(cross_ptr(arena, 8192), 8192) };
+    clear_image(img, n, BG_R, BG_G, BG_B);
+    let so = make_heart(cmds, 160 * SCALE_Q16, 140 * SCALE_Q16);
+    let mut touched: usize = 0;
+    let mut ok = false;
+    if so.ok {
+        let c: &[PCmd] = cmds.split_at(so.count).0;
+        let m = affine_translate(80 * SCALE_Q16, 50 * SCALE_Q16);
+        let cn = transform_path(c, m, cmds2);
+        if cn > 0 {
+            let c2: &[PCmd] = cmds2.split_at(cn).0;
+            let color = Rgb8 { r: 240, g: 70, b: 120, a: 255 };
+            let res = fill_path_rgb24(
+                img, w, h, c2, segs, 64, color, RULE_NONZERO, cross, row_cov,
+            );
+            touched = res.touched;
+            ok = res.ok;
+        }
+    }
+    finish_frame(2, b"heart", w, h, img, touched, ok);
+}
+
+fn raster_holes(arena: &mut PageArena) {
+    let w: u32 = 320;
+    let h: u32 = 320;
+    let n = 320usize * 320usize;
+    let img = unsafe { view_mut::<u8>(bytes_ptr(arena, n * 3), n * 3) };
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 16384), 16384) };
+    let row_cov = unsafe { view_mut::<i64>(i64_ptr(arena, 512), 512) };
+    let cross = unsafe { view_mut::<Crossing2>(cross_ptr(arena, 8192), 8192) };
+    let d1 = b"M 40 40 L 280 40 L 280 280 L 40 280 Z M 110 110 L 110 210 L 210 210 L 210 110 Z";
+    clear_image(img, n, BG_R, BG_G, BG_B);
+    let r1 = parse_svg_d(d1, cmds);
+    let mut touched: usize = 0;
+    let mut ok = false;
+    if r1.ok {
+        let c: &[PCmd] = cmds.split_at(r1.count).0;
+        let color = Rgb8 { r: 40, g: 200, b: 90, a: 255 };
+        let res = fill_path_rgb24(
+            img, w, h, c, segs, 64, color, RULE_NONZERO, cross, row_cov,
+        );
+        touched = res.touched;
+        ok = res.ok;
+    }
+    finish_frame(3, b"hole_nonzero", w, h, img, touched, ok);
+    let d2 = b"M 40 40 L 280 40 L 280 280 L 40 280 Z M 110 110 L 210 110 L 210 210 L 110 210 Z";
+    clear_image(img, n, BG_R, BG_G, BG_B);
+    let r2 = parse_svg_d(d2, cmds);
+    touched = 0;
+    ok = false;
+    if r2.ok {
+        let c2: &[PCmd] = cmds.split_at(r2.count).0;
+        let color2 = Rgb8 { r: 40, g: 200, b: 90, a: 255 };
+        let res2 = fill_path_rgb24(
+            img, w, h, c2, segs, 64, color2, RULE_EVENODD, cross, row_cov,
+        );
+        touched = res2.touched;
+        ok = res2.ok;
+    }
+    finish_frame(4, b"hole_evenodd", w, h, img, touched, ok);
+}
+
+fn raster_fills2(arena: &mut PageArena) {
+    let img = unsafe { view_mut::<u8>(bytes_ptr(arena, 256 * 256 * 3), 256 * 256 * 3) };
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 256), 256) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 16384), 16384) };
+    let row_cov = unsafe { view_mut::<i64>(i64_ptr(arena, 512), 512) };
+    let cross = unsafe { view_mut::<Crossing2>(cross_ptr(arena, 8192), 8192) };
+    clear_image(img, 256 * 256, BG_R, BG_G, BG_B);
+    let so = make_polygon(cmds, 32, 128 * SCALE_Q16, 128 * SCALE_Q16, 90 * SCALE_Q16, 0);
+    let mut touched: usize = 0;
+    let mut ok = false;
+    if so.ok {
+        let c: &[PCmd] = cmds.split_at(so.count).0;
+        let color = Rgb8 { r: 60, g: 140, b: 250, a: 255 };
+        let res = fill_path_rgb24(
+            img, 256, 256, c, segs, 64, color, RULE_NONZERO, cross, row_cov,
+        );
+        touched = res.touched;
+        ok = res.ok;
+    }
+    finish_frame(5, b"poly32", 256, 256, img, touched, ok);
+}
+
+fn raster_roundrect(arena: &mut PageArena) {
+    let img = unsafe { view_mut::<u8>(bytes_ptr(arena, 256 * 192 * 3), 256 * 192 * 3) };
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 16384), 16384) };
+    let row_cov = unsafe { view_mut::<i64>(i64_ptr(arena, 512), 512) };
+    let cross = unsafe { view_mut::<Crossing2>(cross_ptr(arena, 8192), 8192) };
+    clear_image(img, 256 * 192, BG_R, BG_G, BG_B);
+    let so = make_rect(
+        cmds, 40 * SCALE_Q16, 30 * SCALE_Q16, 176 * SCALE_Q16, 132 * SCALE_Q16, 24 * SCALE_Q16,
+    );
+    let mut touched: usize = 0;
+    let mut ok = false;
+    if so.ok {
+        let c: &[PCmd] = cmds.split_at(so.count).0;
+        let color = Rgb8 { r: 40, g: 220, b: 220, a: 255 };
+        let res = fill_path_rgb24(
+            img, 256, 192, c, segs, 64, color, RULE_NONZERO, cross, row_cov,
+        );
+        touched = res.touched;
+        ok = res.ok;
+    }
+    finish_frame(6, b"roundrect", 256, 192, img, touched, ok);
+}
+
+fn raster_pie(arena: &mut PageArena) {
+    let img = unsafe { view_mut::<u8>(bytes_ptr(arena, 256 * 256 * 3), 256 * 256 * 3) };
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 16384), 16384) };
+    let row_cov = unsafe { view_mut::<i64>(i64_ptr(arena, 512), 512) };
+    let cross = unsafe { view_mut::<Crossing2>(cross_ptr(arena, 8192), 8192) };
+    clear_image(img, 256 * 256, BG_R, BG_G, BG_B);
+    let so = make_pie(
+        cmds, 128 * SCALE_Q16, 128 * SCALE_Q16, 95 * SCALE_Q16, 0, QTR_Q16, true,
+    );
+    let mut touched: usize = 0;
+    let mut ok = false;
+    if so.ok {
+        let c: &[PCmd] = cmds.split_at(so.count).0;
+        let color = Rgb8 { r: 250, g: 150, b: 30, a: 255 };
+        let res = fill_path_rgb24(
+            img, 256, 256, c, segs, 64, color, RULE_NONZERO, cross, row_cov,
+        );
+        touched = res.touched;
+        ok = res.ok;
+    }
+    finish_frame(7, b"pie", 256, 256, img, touched, ok);
+}
+
+fn stroke_line_frame(
+    arena: &mut PageArena, idx: u32, name: &[u8], w: u32, h: u32,
+    d: &[u8], style: StrokeStyle, dashes: &[i64],
+) {
+    let wu = w as usize;
+    let hu = h as usize;
+    let img = unsafe { view_mut::<u8>(bytes_ptr(arena, wu * hu * 3), wu * hu * 3) };
+    let cmds = unsafe { view_mut::<PCmd>(pcms_ptr(arena, 64), 64) };
+    let segs = unsafe { view_mut::<Seg2>(segs_ptr(arena, 1024), 1024) };
+    let cov = unsafe { view_mut::<i64>(i64_ptr(arena, wu * hu), wu * hu) };
+    let row_cov = unsafe { view_mut::<i64>(i64_ptr(arena, 512), 512) };
+    let cross = unsafe { view_mut::<Crossing2>(cross_ptr(arena, 4096), 4096) };
+    clear_image(img, wu * hu, BG_R, BG_G, BG_B);
+    let r = parse_svg_d(d, cmds);
+    let mut touched: usize = 0;
+    let mut ok = false;
+    if r.ok {
+        let c: &[PCmd] = cmds.split_at(r.count).0;
+        let res = stroke_path_rgb24(
+            img, w, h, c, segs, 64, style, dashes, cov, row_cov, cross,
+        );
+        touched = res.touched;
+        ok = res.ok;
+    }
+    finish_frame(idx, name, w, h, img, touched, ok);
+}
+
+fn raster_strokes(arena: &mut PageArena) {
+    let dashes: [i64; 2] = [20 * SCALE_Q16, 15 * SCALE_Q16];
+    let ds: &[i64] = dashes.split_at(2).0;
+    let st1 = StrokeStyle {
+        width_q16: 12 * SCALE_Q16, r: 240, g: 240, b: 255, a: 255,
+        cap: CAP_BUTT, join: JOIN_MITER, dash_offset_q16: 0,
+    };
+    stroke_line_frame(arena, 8, b"dashed", 320, 200, b"M 20 100 L 300 100", st1, ds);
+    let none: [i64; 1] = [0];
+    let ns: &[i64] = none.split_at(1).0;
+    let st2 = StrokeStyle {
+        width_q16: 16 * SCALE_Q16, r: 255, g: 150, b: 30, a: 255,
+        cap: CAP_ROUND, join: JOIN_ROUND, dash_offset_q16: 0,
+    };
+    stroke_line_frame(
+        arena, 9, b"stroke_round", 320, 240, b"M 50 180 L 160 60 L 270 180", st2, ns,
+    );
+    let st3 = StrokeStyle {
+        width_q16: 18 * SCALE_Q16, r: 120, g: 220, b: 255, a: 255,
+        cap: CAP_SQUARE, join: JOIN_MITER, dash_offset_q16: 0,
+    };
+    stroke_line_frame(
+        arena, 10, b"stroke_square_miter", 320, 240, b"M 60 190 L 160 80 L 260 190", st3, ns,
+    );
+    let st4 = StrokeStyle {
+        width_q16: 16 * SCALE_Q16, r: 200, g: 120, b: 255, a: 255,
+        cap: CAP_BUTT, join: JOIN_BEVEL, dash_offset_q16: 0,
+    };
+    stroke_line_frame(
+        arena, 11, b"stroke_bevel", 320, 240, b"M 70 180 L 160 70 L 250 180", st4, ns,
+    );
+    let dashes2: [i64; 2] = [25 * SCALE_Q16, 15 * SCALE_Q16];
+    let ds2: &[i64] = dashes2.split_at(2).0;
+    let st5 = StrokeStyle {
+        width_q16: 10 * SCALE_Q16, r: 120, g: 255, b: 180, a: 255,
+        cap: CAP_ROUND, join: JOIN_ROUND, dash_offset_q16: 7 * SCALE_Q16,
+    };
+    stroke_line_frame(
+        arena, 12, b"dashed_round", 320, 200, b"M 30 60 L 290 140", st5, ds2,
+    );
+}
+
+pub fn run_raster(arena: &mut PageArena) {
+    raster_circle(arena);
+    raster_star24(arena);
+    raster_heart(arena);
+    raster_holes(arena);
+    raster_fills2(arena);
+    raster_roundrect(arena);
+    raster_pie(arena);
+    raster_strokes(arena);
+}

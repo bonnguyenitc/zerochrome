@@ -1,0 +1,186 @@
+//! Transition pixel blocks and signed timeline node scalar checks.
+
+use crate::{alloc_ok, Out};
+use remotion_rgba2::{
+    freeze_eval, loop_local, px_from_straight, seq_local_frame, series_local, series_starts,
+    series_total, transition_blend_rgba32, transition_offsets, transition_total_duration, Freeze,
+    SeqNode,
+};
+use std::arena::{byte_slice, byte_view, view_mut, PageArena};
+
+const Q: i64 = 65536;
+const FRAME_BYTES: usize = 32 * 32 * 4;
+
+fn fill_frame_a(buf: &mut [u8]) {
+    let mut y: i64 = 0;
+    while y < 32 {
+        let mut x: i64 = 0;
+        while x < 32 {
+            let r = ((x * 7 + 10) % 256) as u8;
+            let g = ((y * 5 + 20) % 256) as u8;
+            let b = (((x + y) * 3) % 256) as u8;
+            let p = px_from_straight(r, g, b, 255);
+            let idx = ((y as usize) * 32 + (x as usize)) * 4;
+            buf[idx] = p.r;
+            buf[idx + 1] = p.g;
+            buf[idx + 2] = p.b;
+            buf[idx + 3] = p.a;
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn fill_frame_b(buf: &mut [u8]) {
+    let mut y: i64 = 0;
+    while y < 32 {
+        let mut x: i64 = 0;
+        while x < 32 {
+            let r = (250 - x * 6) as u8;
+            let g = (240 - y * 5) as u8;
+            let b = ((x * 4 + y * 2) % 256) as u8;
+            let p = px_from_straight(r, g, b, 255);
+            let idx = ((y as usize) * 32 + (x as usize)) * 4;
+            buf[idx] = p.r;
+            buf[idx + 1] = p.g;
+            buf[idx + 2] = p.b;
+            buf[idx + 3] = p.a;
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn transition_blocks(out: &mut Out<'_>, arena: &mut PageArena) -> bool {
+    let ab = arena.alloc_bytes(FRAME_BYTES);
+    let bb = arena.alloc_bytes(FRAME_BYTES);
+    let wb = arena.alloc_bytes(FRAME_BYTES);
+    if !alloc_ok(ab) || !alloc_ok(bb) || !alloc_ok(wb) {
+        return false;
+    }
+    let fa = unsafe { byte_slice(ab) };
+    fill_frame_a(fa.split_at_mut(FRAME_BYTES).0);
+    let fb = unsafe { byte_slice(bb) };
+    fill_frame_b(fb.split_at_mut(FRAME_BYTES).0);
+    let av: &[u8] = unsafe { byte_view(ab) };
+    let bv: &[u8] = unsafe { byte_view(bb) };
+    let a = av.split_at(FRAME_BYTES).0;
+    let b = bv.split_at(FRAME_BYTES).0;
+    out.append_slice(a);
+    out.append_slice(b);
+    let mut kind: u32 = 0;
+    while kind <= 10 {
+        let w = unsafe { byte_slice(wb) };
+        if !transition_blend_rgba32(w, a, b, 32, 32, 32768, kind) {
+            return false;
+        }
+        let wv: &[u8] = unsafe { byte_view(wb) };
+        out.append_slice(wv.split_at(FRAME_BYTES).0);
+        kind += 1;
+    }
+    let w2 = unsafe { byte_slice(wb) };
+    if !transition_blend_rgba32(w2, a, b, 32, 32, 16384, 1) {
+        return false;
+    }
+    let wv2: &[u8] = unsafe { byte_view(wb) };
+    out.append_slice(wv2.split_at(FRAME_BYTES).0);
+    true
+}
+
+fn seq_checks(scal: &mut [i64]) {
+    let n1 = SeqNode { from_q16: 0, dur_q16: 10 * Q, premount_q16: 0, postmount_q16: 0 };
+    let r1 = seq_local_frame(n1, 5 * Q);
+    scal[20] = if r1.0 { 1 } else { 0 };
+    scal[21] = r1.1;
+    let n2 = SeqNode { from_q16: -5 * Q, dur_q16: 10 * Q, premount_q16: 0, postmount_q16: 0 };
+    let r2 = seq_local_frame(n2, 0);
+    scal[22] = if r2.0 { 1 } else { 0 };
+    scal[23] = r2.1;
+    let r3 = seq_local_frame(n2, -6 * Q);
+    scal[24] = if r3.0 { 1 } else { 0 };
+    scal[25] = r3.1;
+    let n4 = SeqNode { from_q16: 10 * Q, dur_q16: 5 * Q, premount_q16: 2 * Q, postmount_q16: 3 * Q };
+    let r4 = seq_local_frame(n4, 8 * Q);
+    scal[26] = if r4.0 { 1 } else { 0 };
+    scal[27] = r4.1;
+    let r5 = seq_local_frame(n4, 7 * Q);
+    scal[28] = if r5.0 { 1 } else { 0 };
+    let r6 = seq_local_frame(n4, 17 * Q);
+    scal[29] = if r6.0 { 1 } else { 0 };
+    scal[30] = r6.1;
+    let r7 = seq_local_frame(n4, 18 * Q);
+    scal[31] = if r7.0 { 1 } else { 0 };
+}
+
+fn loop_freeze_checks(scal: &mut [i64]) {
+    let l1 = loop_local(7 * Q, 3 * Q, 0, true);
+    scal[32] = if l1.0 { 1 } else { 0 };
+    scal[33] = l1.1;
+    let l2 = loop_local(7 * Q, 3 * Q, 2, true);
+    scal[34] = if l2.0 { 1 } else { 0 };
+    let l3 = loop_local(7 * Q, 3 * Q, 0, false);
+    scal[35] = if l3.0 { 1 } else { 0 };
+    scal[36] = l3.1;
+    let l4 = loop_local(7 * Q, 0, 0, true);
+    scal[37] = if l4.0 { 1 } else { 0 };
+    let fz1 = Freeze { frame_q16: 2 * Q, active: true };
+    let fz2 = Freeze { frame_q16: 2 * Q, active: false };
+    scal[38] = freeze_eval(fz1, 7 * Q);
+    scal[39] = freeze_eval(fz2, 7 * Q);
+}
+
+fn series_checks(scal: &mut [i64], arena: &mut PageArena) -> bool {
+    let p = arena.alloc_typed::<i64>(4);
+    if !arena.ok() {
+        return false;
+    }
+    let ts = unsafe { view_mut::<i64>(p, 4) };
+    let durs: [i64; 3] = [10 * Q, 20 * Q, 30 * Q];
+    let offs: [i64; 3] = [0, -5 * Q, 2 * Q];
+    let ds: &[i64] = &durs;
+    let os: &[i64] = &offs;
+    let n = series_starts(ds, os, ts);
+    scal[40] = n as i64;
+    scal[41] = ts[0];
+    scal[42] = ts[1];
+    scal[43] = ts[2];
+    scal[44] = series_total(ds, os);
+    let sl = series_local(ds, os, 1, 12 * Q);
+    scal[45] = if sl.0 { 1 } else { 0 };
+    scal[46] = sl.1;
+    true
+}
+
+fn trans_sched_checks(scal: &mut [i64], arena: &mut PageArena) -> bool {
+    let p = arena.alloc_typed::<i64>(4);
+    if !arena.ok() {
+        return false;
+    }
+    let ts = unsafe { view_mut::<i64>(p, 4) };
+    let durs: [i64; 3] = [10 * Q, 10 * Q, 10 * Q];
+    let ovs: [i64; 2] = [4 * Q, 6 * Q];
+    let ds: &[i64] = &durs;
+    let os: &[i64] = &ovs;
+    let n = transition_offsets(ds, os, ts);
+    scal[47] = n as i64;
+    scal[48] = ts[0];
+    scal[49] = ts[1];
+    scal[50] = ts[2];
+    scal[51] = transition_total_duration(ds, os);
+    true
+}
+
+pub fn run(out: &mut Out<'_>, arena: &mut PageArena, scal: &mut [i64]) -> bool {
+    if !transition_blocks(out, arena) {
+        return false;
+    }
+    seq_checks(scal);
+    loop_freeze_checks(scal);
+    if !series_checks(scal, arena) {
+        return false;
+    }
+    if !trans_sched_checks(scal, arena) {
+        return false;
+    }
+    true
+}

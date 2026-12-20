@@ -1,0 +1,78 @@
+//! CRC-32 (IEEE 802.3, reflected polynomial 0xEDB88320) and Adler-32 checksums.
+//!
+//! Pure `#[total]` kernels operating on caller slices. The CRC uses a 16-entry
+//! nibble table (no 1 KiB table, no static state); Adler-32 reduces modulo
+//! 65521 every 5552 bytes so the `u32` accumulators cannot overflow.
+
+const CRC_NIBBLE: [u32; 16] = [
+    0x00000000, 0x1DB71064, 0x3B6E20C8, 0x26D930AC,
+    0x76DC4190, 0x6B6B51F4, 0x4DB26158, 0x5005713C,
+    0xEDB88320, 0xF00F9344, 0xD6D6A3E8, 0xCB61B38C,
+    0x9B64C2B0, 0x86D3D2D4, 0xA00AE278, 0xBDBDF21C,
+];
+
+/// Advance a CRC-32 state by one byte using the reflected nibble table.
+#[total]
+pub fn crc32_byte(crc: u32, b: u8) -> u32 {
+    let mut c: u32 = crc ^ (b as u32);
+    c = (c >> 4) ^ CRC_NIBBLE[(c & 15) as usize];
+    c = (c >> 4) ^ CRC_NIBBLE[(c & 15) as usize];
+    c
+}
+
+/// Fold `data` into a running CRC-32 state (no initial/final inversion).
+#[total]
+pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
+    let mut c: u32 = crc;
+    let mut i: usize = 0;
+    while i < data.len() {
+        c = crc32_byte(c, data[i]);
+        i += 1;
+    }
+    c
+}
+
+/// CRC-32 of `data[off .. off + len]` clamped to the slice bounds.
+#[total]
+pub fn crc32_range(data: &[u8], off: usize, len: usize) -> u32 {
+    let mut c: u32 = 0xFFFFFFFF;
+    let mut i: usize = 0;
+    while i < len && off + i < data.len() {
+        c = crc32_byte(c, data[off + i]);
+        i += 1;
+    }
+    c ^ 0xFFFFFFFF
+}
+
+/// CRC-32 (IEEE) of a complete byte slice. `b"123456789"` maps to `0xCBF43926`.
+#[total]
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    crc32_update(0xFFFFFFFF, data) ^ 0xFFFFFFFF
+}
+
+/// Adler-32 over the first `len` bytes of `data` (clamped to `data.len()`).
+#[total]
+pub fn adler32_prefix(data: &[u8], len: usize) -> u32 {
+    let limit = if len < data.len() { len } else { data.len() };
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    let mut i: usize = 0;
+    while i < limit {
+        let end0 = i + 5552;
+        let end = if end0 < limit { end0 } else { limit };
+        while i < end {
+            a = a + (data[i] as u32);
+            b = b + a;
+            i += 1;
+        }
+        a = a % 65521;
+        b = b % 65521;
+    }
+    ((b % 65521) << 16) | (a % 65521)
+}
+
+/// Adler-32 of a complete byte slice.
+#[total]
+pub fn adler32(data: &[u8]) -> u32 {
+    adler32_prefix(data, data.len())
+}

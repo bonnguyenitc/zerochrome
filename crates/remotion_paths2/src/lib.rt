@@ -1,0 +1,41 @@
+#![targets("x86_64-linux")]
+
+//! Pure-Rattle SVG path toolkit: SVG path parsing/serialization, arc-length
+//! metrics and evolution, Bezier interpolation/warping, analytic AA fill and
+//! stroke rasterization, and `@remotion/shapes`-compatible shape builders.
+
+pub mod math2;
+pub mod types2;
+pub mod svg2;
+pub mod measure2;
+pub mod raster2;
+pub mod shapes2;
+
+pub use math2::{
+    SCALE_Q16, HALF_Q16, QTR_Q16, TURN_Q16, abs_i64, min_i64, max_i64, clamp_q16, qmul, qdiv,
+    isqrt_u64, qsqrt, sincos_turn, qsin_turn, qcos_turn, qatan2_turn, turn_to_rad_q16,
+    floor_div_q16, ceil_div_q16,
+};
+pub use types2::{
+    PCmd, ParseResult, ShapeOut, Affine2, KIND_MOVE, KIND_LINE, KIND_QUAD, KIND_CUBIC,
+    KIND_CLOSE, pc_zero, pc_move, pc_line, pc_quad, pc_cubic, pc_close, pc_end_x, pc_end_y,
+    pc_is_close, pc_push, pc_push_move, pc_push_line, pc_push_quad, pc_push_cubic,
+    pc_push_close, affine_identity, affine_translate, affine_scale, affine_rotate,
+    affine_compose, affine_apply,
+};
+pub use svg2::{parse_svg_d, serialize_svg_d};
+pub use measure2::{
+    DEFAULT_FLATTEN_TOL_Q16, Seg2, FlattenResult, ArcLutInfo, seg_len, flatten_path,
+    get_point_at_length, get_tangent_at_length, get_path_length, path_point_at_length,
+    path_tangent_at_length, build_arc_lut, lut_point_at_length, evolve_path, interpolate_path,
+    transform_path, warp_points, warp_path_bilinear,
+};
+pub use raster2::{
+    RULE_NONZERO, RULE_EVENODD, CAP_BUTT, CAP_ROUND, CAP_SQUARE,
+    JOIN_MITER, JOIN_ROUND, JOIN_BEVEL, Crossing2, FillResult, Rgb8, StrokeStyle,
+    blend_channel, composite_alpha, fill_path_rgb24, stroke_path_rgb24,
+};
+pub use shapes2::{
+    KAPPA_Q16, make_rect, make_rect_rx_ry, make_circle, make_ellipse, make_triangle,
+    make_polygon, make_star, make_pie, make_heart,
+};

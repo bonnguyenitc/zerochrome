@@ -1,0 +1,135 @@
+-- Formal specifications and machine-checked proofs for remotion_render.
+
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use ltb
+from native.Nat use add-mul, div-le_of_le-mul, div-lt_iff_lt-mul, mul-add, mul-le-mul_right, mul_comm
+from std.Bool use cond
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- RGB24 framebuffer byte offset for pixel (x, y) in a w-wide image.
+abbrev pub pixel_offset : ℕ → ℕ → ℕ → ℕ
+pixel_offset w x y = (y * w + x) * 3
+
+pub pixel_offset_in_bounds : (w h x y : ℕ) → x < w → y < h → pixel_offset w x y + 2 < w * h * 3
+pixel_offset_in_bounds w h x y hx hy =
+  let hy1 : y + 1 ≤ h = omega in
+  let step1 : (y + 1) * w ≤ h * w = mul-le-mul_right w hy1 in
+  let step2 : (y + 1) * w ≡ y * w + w = add-mul y 1 w ∙ omega in
+  let step3 : h * w ≡ w * h = mul_comm h w in
+  omega (step1, step2, step3)
+
+-- Rounded integer alpha blend of an 8-bit channel: (dst * (255 - alpha) + src * alpha + 127) / 255.
+abbrev pub blend_u8 : ℕ → ℕ → ℕ → ℕ
+blend_u8 dst src alpha = (dst * (255 - alpha) + src * alpha + 127) / 255
+
+pub blend_u8_zero : (dst src : ℕ) → dst ≤ 255 → blend_u8 dst src 0 ≡ dst
+blend_u8_zero dst src hd = omega
+
+pub blend_u8_full : (dst src : ℕ) → src ≤ 255 → blend_u8 dst src 255 ≡ src
+blend_u8_full dst src hs = omega
+
+pub blend_u8_in_bounds :
+  (dst src alpha : ℕ) → dst ≤ 255 → src ≤ 255 → alpha ≤ 255 → blend_u8 dst src alpha ≤ 255
+blend_u8_in_bounds dst src alpha hd hs ha =
+  let p1 : dst * (255 - alpha) ≤ 255 * (255 - alpha) = mul-le-mul_right (255 - alpha) hd in
+  let p2 : src * alpha ≤ 255 * alpha = mul-le-mul_right alpha hs in
+  let p3 : 255 * (255 - alpha) + 255 * alpha ≡ 255 * ((255 - alpha) + alpha) =
+    sym (mul-add 255 (255 - alpha) alpha) in
+  let p4 : (255 - alpha) + alpha ≡ 255 = omega in
+  let p5 : 255 * (255 - alpha) + 255 * alpha ≡ 255 * 255 = p3 ∙ ap (λ (k : ℕ). 255 * k) p4 in
+  omega (p1, p2, p5)
+
+pub blend_u8_same : (c alpha : ℕ) → c ≤ 255 → alpha ≤ 255 → blend_u8 c c alpha ≡ c
+blend_u8_same c alpha hc ha =
+  let p1 : c * (255 - alpha) + c * alpha ≡ c * ((255 - alpha) + alpha) =
+    sym (mul-add c (255 - alpha) alpha) in
+  let p2 : (255 - alpha) + alpha ≡ 255 = omega in
+  let p3 : c * (255 - alpha) + c * alpha ≡ c * 255 = p1 ∙ ap (λ (k : ℕ). c * k) p2 in
+  omega p3
+
+-- Axis clipping endpoint for 2D rasterization bounds.
+abbrev pub clip_end : ℕ → ℕ → ℕ → ℕ
+clip_end x len bound = min (x + len) bound
+
+pub clip_in_bounds : (x len bound : ℕ) → x ≤ bound → clip_end x len bound ≤ bound
+clip_in_bounds x len bound hx = omega
+
+-- Wipe transition pixel selector: chooses a when x < threshold, else b.
+abbrev pub wipe_select {ℓ} : {A : Type ℓ} → A → A → ℕ → ℕ → A
+wipe_select a b x threshold = cond (ltb x threshold) a b
+
+pub wipe_threshold_zero {ℓ} : {A : Type ℓ} (a b : A) (x : ℕ) → wipe_select a b x 0 ≡ b
+wipe_threshold_zero a b x = grind
+
+pub wipe_threshold_full {ℓ} : {A : Type ℓ} (a b : A) (x w : ℕ) → x < w → wipe_select a b x w ≡ a
+wipe_threshold_full a b x w h = grind
+
+-- Multiply blend channel: (a * b + 127) / 255.
+abbrev pub mul_u8 : ℕ → ℕ → ℕ
+mul_u8 a b = (a * b + 127) / 255
+
+pub mul_u8_in_bounds : (a b : ℕ) → a ≤ 255 → b ≤ 255 → mul_u8 a b ≤ 255
+mul_u8_in_bounds a b ha hb =
+  let p1 : a * b ≤ 255 * b = mul-le-mul_right b ha in
+  let p2 : 255 * b ≤ 255 * 255 = omega in
+  omega (p1, p2)
+
+pub mul_u8_zero : (a : ℕ) → mul_u8 a 0 ≡ 0
+mul_u8_zero a = omega
+
+pub mul_u8_full : (a : ℕ) → a ≤ 255 → mul_u8 a 255 ≡ a
+mul_u8_full a ha = omega
+
+-- Screen blend channel: 255 - ((255 - a) * (255 - b) + 127) / 255.
+abbrev pub screen_u8 : ℕ → ℕ → ℕ
+screen_u8 a b = 255 - ((255 - a) * (255 - b) + 127) / 255
+
+pub screen_u8_in_bounds : (a b : ℕ) → a ≤ 255 → b ≤ 255 → screen_u8 a b ≤ 255
+screen_u8_in_bounds a b ha hb = omega
+
+pub screen_u8_zero : (a : ℕ) → a ≤ 255 → screen_u8 a 0 ≡ a
+screen_u8_zero a ha = omega
+
+pub screen_u8_full : (a : ℕ) → a ≤ 255 → screen_u8 a 255 ≡ 255
+screen_u8_full a ha = omega
+
+-- Saturating additive blend channel: min (a + b) 255.
+abbrev pub add_u8 : ℕ → ℕ → ℕ
+add_u8 a b = min (a + b) 255
+
+pub add_u8_in_bounds : (a b : ℕ) → add_u8 a b ≤ 255
+add_u8_in_bounds a b = omega
+
+pub add_u8_comm : (a b : ℕ) → add_u8 a b ≡ add_u8 b a
+add_u8_comm a b = omega
+
+-- Nearest-neighbor image scaling coordinate mapping: d * src_len / dst_len.
+abbrev pub scale_coord : ℕ → ℕ → ℕ → ℕ
+scale_coord d src_len dst_len = d * src_len / dst_len
+
+pub scale_coord_in_bounds :
+  (d src_len dst_len : ℕ) → d < dst_len → 0 < src_len → scale_coord d src_len dst_len < src_len
+scale_coord_in_bounds d src_len dst_len hd hsrc =
+  let hdst : 0 < dst_len = omega in
+  let hd1 : d + 1 ≤ dst_len = omega in
+  let p1 : (d + 1) * src_len ≤ dst_len * src_len = mul-le-mul_right src_len hd1 in
+  let p2 : (d + 1) * src_len ≡ d * src_len + 1 * src_len = add-mul d 1 src_len in
+  let p3 : dst_len * src_len ≡ src_len * dst_len = mul_comm dst_len src_len in
+  let hlt : d * src_len < src_len * dst_len = omega (p1, p2, p3) in
+  (div-lt_iff_lt-mul {k = dst_len} {x = d * src_len} {y = src_len} hdst).1 hlt
+
+-- Active caption cue predicate: start ≤ frame < end_f.
+abbrev pub caption_active : ℕ → ℕ → ℕ → Type 0
+caption_active start end_f frame = (start ≤ frame) × (frame < end_f)
+
+pub caption_active_bounds : (s e f : ℕ) → caption_active s e f → (s ≤ f) × (f < e)
+caption_active_bounds s e f h = h
+
+pub caption_empty_inactive : (s e f : ℕ) → e ≤ s → ¬ caption_active s e f
+caption_empty_inactive s e f he (hs, hf) = omega
+
+-- Sliding-window box blur average stays within 8-bit channel bounds 0..=255.
+pub avg_window_in_bounds : (count sum : ℕ) → 0 < count → sum ≤ count * 255 → sum / count ≤ 255
+avg_window_in_bounds count sum hc hs = div-le_of_le-mul count hs
+
+

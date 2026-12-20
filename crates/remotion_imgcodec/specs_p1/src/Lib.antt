@@ -1,0 +1,3 @@
+-- P1 image codec proofs: checksums, DEFLATE bounds, PNG strides/filters, GIF LZW/delay.
+
+pub mod Imgcodec

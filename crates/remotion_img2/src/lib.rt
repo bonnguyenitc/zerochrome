@@ -1,0 +1,35 @@
+//! Pure-Rattle `remotion_img2`: baseline/progressive JPEG decoder with Q16.16
+//! integer IDCT, byte-budgeted LRU `AssetCache`, and Lanczos3/bicubic/bilinear
+//! separable RGBA32 resampler.
+//!
+//! All decode kernels are `#[total]` and operate on caller-provided scratch
+//! slices (metadata, quant/Huffman tables, coefficient blocks, component
+//! planes) so no big tables live on the stack and corrupt inputs fail cleanly.
+
+#![targets("x86_64-linux")]
+
+pub mod jmeta;
+pub mod zigzag;
+pub mod bitreader;
+pub mod idct;
+pub mod color;
+pub mod markers;
+pub mod scan;
+pub mod asset_cache;
+pub mod resample;
+
+pub use jmeta::{
+    G_AH, G_AL, G_BLOCKS, G_DRI, G_EOBRUN, G_H, G_HMAX, G_NS, G_NCOMP, G_PLANE, G_PROG,
+    G_SCAN0, G_SCAN1, G_SCAN2, G_SCAN3, G_SCANS, G_SE, G_SOFM, G_SS, G_VMAX, G_W, H_STRIDE,
+    HUFF_LEN, META_MIN_LEN, QT_LEN,
+};
+pub use zigzag::{zigzag_at, zigzag_coeff_index};
+pub use bitreader::{JBitReader, JMarker, huff_decode_br, jb_align, jb_expect_restart,
+    jb_get_bits, jb_new, jb_next_marker, jpeg_extend};
+pub use markers::{JpegDecodeResult, JpegInfo, decode_jpeg, jpeg_info_h, jpeg_info_v,
+    parse_jpeg_info};
+pub use idct::{idct_all_planes, idct_block_dequant};
+pub use color::convert_planes_rgba;
+pub use scan::decode_scan_cur;
+pub use asset_cache::{CacheStats, STATS_LEN, cache_get, cache_init, cache_put, cache_stats};
+pub use resample::resample_rgba;

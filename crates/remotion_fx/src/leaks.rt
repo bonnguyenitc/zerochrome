@@ -1,0 +1,106 @@
+//! Animated organic filmic light leaks blended via Screen mode.
+
+use remotion_animate::fixed::{SCALE, clamp_i64};
+use remotion_animate::trig::{sin_q16, cos_q16};
+use remotion_core::random::random_u32;
+use remotion_render::canvas::Canvas;
+use remotion_render::color::{Rgba, BlendMode};
+
+#[total]
+fn clamp_axis(v: i64, limit: u32) -> i32 {
+    let lim = limit as i64;
+    if v < 0 {
+        0
+    } else if v > lim {
+        lim as i32
+    } else {
+        v as i32
+    }
+}
+
+#[total]
+fn scale_u8(val: u8, pct: i64) -> u8 {
+    let v = ((val as i64) * pct) / 100;
+    clamp_i64(v, 0, 255) as u8
+}
+
+#[total]
+fn draw_bloom_ellipse(
+    canvas: &mut Canvas<'_>,
+    cx: i32,
+    cy: i32,
+    rx: i32,
+    ry: i32,
+    color: Rgba,
+    peak_a: u8,
+    wave_phase: i64,
+) {
+    if rx <= 0 || ry <= 0 || peak_a == 0 {
+        return;
+    }
+    let rx64 = rx as i64;
+    let ry64 = ry as i64;
+    let x0 = clamp_axis((cx as i64) - rx64, canvas.width);
+    let x1 = clamp_axis((cx as i64) + rx64 + 1, canvas.width);
+    let y0 = clamp_axis((cy as i64) - ry64, canvas.height);
+    let y1 = clamp_axis((cy as i64) + ry64 + 1, canvas.height);
+    let mut py = y0;
+    while py < y1 {
+        let ny = (((py - cy) as i64) * 256) / ry64;
+        let ny2 = ny * ny;
+        let wave = 224 + (sin_q16(wave_phase + ((py as i64) * 320)) * 31) / SCALE;
+        let mut px = x0;
+        while px < x1 {
+            let nx = (((px - cx) as i64) * 256) / rx64;
+            let d2 = nx * nx + ny2;
+            if d2 < 65536 {
+                let inv = (65536 - d2) / 256;
+                let fall = (inv * inv) / 256;
+                let mod_fall = (fall * wave) / 256;
+                let a = clamp_i64(((peak_a as i64) * mod_fall) / 256, 0, 255) as u8;
+                if a > 0 {
+                    canvas.blend_pixel_mode(px, py, color.with_alpha(a), BlendMode::Screen);
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+#[total]
+pub fn draw_light_leak(
+    canvas: &mut Canvas<'_>,
+    seed: u32,
+    progress_q16: i64,
+    warm: Rgba,
+    cool: Rgba,
+    intensity: u8,
+) {
+    if intensity == 0 || canvas.width == 0 || canvas.height == 0 {
+        return;
+    }
+    let w = canvas.width as i64;
+    let h = canvas.height as i64;
+    let p = clamp_i64(progress_q16, 0, SCALE);
+    let h1 = (random_u32(seed) & 0xFFFF) as i64;
+    let h2 = (random_u32(seed.wrapping_add(17)) & 0xFFFF) as i64;
+    let s1 = sin_q16(p + h1);
+    let c1 = cos_q16(p / 2 + h2);
+    let sweep_x = ((w * (p * 120 / 100 - SCALE / 10)) / SCALE) as i32;
+    let y_a = (h / 2 + (h * s1) / (SCALE * 3)) as i32;
+    let rx_a = ((w * 42) / 100 + (w * c1) / (SCALE * 12)) as i32;
+    let ry_a = ((h * 72) / 100) as i32;
+    draw_bloom_ellipse(canvas, sweep_x, y_a, rx_a, ry_a, warm, intensity, p * 2 + h1);
+
+    let cx_b = (w - (sweep_x as i64) + (w * c1) / (SCALE * 6)) as i32;
+    let cy_b = (h / 2 - (h * s1) / (SCALE * 4)) as i32;
+    let rx_b = ((w * 36) / 100) as i32;
+    let ry_b = ((h * 58) / 100) as i32;
+    draw_bloom_ellipse(canvas, cx_b, cy_b, rx_b, ry_b, cool, scale_u8(intensity, 80), p + h2);
+
+    let flare_y = (h / 3 + (h * c1) / (SCALE * 5)) as i32;
+    let flare_rx = ((w * 55) / 100) as i32;
+    let flare_ry = ((h * 18) / 100) as i32;
+    draw_bloom_ellipse(canvas, sweep_x + (w / 10) as i32, flare_y, flare_rx, flare_ry, warm, scale_u8(intensity, 55), p * 3);
+}

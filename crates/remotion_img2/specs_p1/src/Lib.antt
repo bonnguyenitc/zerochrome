@@ -1,0 +1,4 @@
+-- P1 img2 formal proofs: JPEG extend/Huffman/zigzag/IDCT bounds, LRU cache
+-- tick/budget invariants, Lanczos normalization, and playbackRate bounds.
+
+pub mod Img2

@@ -1,0 +1,25 @@
+{
+  "name": "remotion-rattle-tsx-compiler",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Tier A TSX/React compiler for remotion-rattle (TypeScript transpile + real React hooks runtime + Yoga Flexbox layout -> native .rscene DSL) with an opt-in Tier B headless-Chromium HTML layer plugin.",
+  "type": "module",
+  "main": "cli.mjs",
+  "bin": {
+    "rattle-tsx": "cli.mjs"
+  },
+  "scripts": {
+    "compositions": "node cli.mjs compositions fixtures/Root.tsx",
+    "validate": "node cli.mjs validate fixtures/Root.tsx",
+    "test": "python3 test_p2_tsx.py",
+    "test:extra": "python3 test_p2_extra.py"
+  },
+  "dependencies": {
+    "remotion": "^4.0.550",
+    "typescript": "^5.9.3",
+    "yoga-layout": "^3.2.1"
+  },
+  "optionalDependencies": {
+    "zod": "^3.25.76"
+  }
+}

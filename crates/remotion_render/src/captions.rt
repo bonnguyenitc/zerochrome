@@ -1,0 +1,127 @@
+use crate::canvas::Canvas;
+use crate::color::Rgba;
+use crate::shapes::draw_rounded_rect_aa;
+use crate::text::{draw_char_smooth, fit_text_scale, measure_text_width};
+
+#[derive(Copy, Clone)]
+pub struct CaptionCue<'a> {
+    pub start_frame: u32,
+    pub end_frame: u32,
+    pub text: &'a [u8],
+}
+
+#[total]
+pub fn active_caption_index(cues: &[CaptionCue<'_>], frame: u32) -> Option<usize> {
+    let mut i: usize = 0;
+    while i < cues.len() {
+        let cue = cues[i];
+        if frame >= cue.start_frame && frame < cue.end_frame {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[total]
+fn count_words(text: &[u8]) -> usize {
+    let mut words: usize = 0;
+    let mut in_word = false;
+    let mut i: usize = 0;
+    while i < text.len() {
+        if text[i] == b' ' {
+            in_word = false;
+        } else if !in_word {
+            in_word = true;
+            words += 1;
+        }
+        i += 1;
+    }
+    words
+}
+
+#[total]
+pub fn caption_word_index(cue: &CaptionCue<'_>, frame: u32) -> usize {
+    let words = count_words(cue.text);
+    if words == 0 {
+        return 0;
+    }
+    if frame <= cue.start_frame || cue.end_frame <= cue.start_frame {
+        return 0;
+    }
+    let dur = (cue.end_frame - cue.start_frame) as u64;
+    let elapsed = (frame - cue.start_frame) as u64;
+    if elapsed >= dur {
+        return words - 1;
+    }
+    let idx = ((elapsed * (words as u64)) / dur) as usize;
+    if idx >= words { words - 1 } else { idx }
+}
+
+#[total]
+fn draw_caption_words(
+    canvas: &mut Canvas<'_>,
+    text: &[u8],
+    x: i32,
+    y: i32,
+    scale: i32,
+    active_word: usize,
+    text_color: Rgba,
+    highlight_color: Rgba,
+) {
+    let advance = 6 * scale;
+    let mut word_idx: usize = 0;
+    let mut in_word = false;
+    let mut cx = x;
+    let mut i: usize = 0;
+    while i < text.len() {
+        let ch = text[i];
+        if ch == b' ' {
+            if in_word {
+                in_word = false;
+                word_idx += 1;
+            }
+        } else {
+            in_word = true;
+            let col = if word_idx == active_word { highlight_color } else { text_color };
+            draw_char_smooth(canvas, ch, cx, y, scale, col);
+        }
+        cx += advance;
+        i += 1;
+    }
+}
+
+#[total]
+pub fn draw_caption_bar(
+    canvas: &mut Canvas<'_>,
+    cue: &CaptionCue<'_>,
+    frame: u32,
+    center_x: i32,
+    y: i32,
+    max_width: i32,
+    bg: Rgba,
+    text_color: Rgba,
+    highlight_color: Rgba,
+) {
+    if cue.text.len() == 0 || max_width <= 0 {
+        return;
+    }
+    let inner_max = if max_width > 24 { max_width - 24 } else { max_width };
+    let scale = fit_text_scale(cue.text.len(), inner_max, 3);
+    let text_w = measure_text_width(cue.text.len(), scale);
+    let text_h = 7 * scale;
+    let pad_x = 4 * scale + 6;
+    let pad_y = 2 * scale + 4;
+    let pill_w = text_w + pad_x * 2;
+    let pill_h = text_h + pad_y * 2;
+    let pill_x = center_x - pill_w / 2;
+    let radius = pill_h / 2;
+    draw_rounded_rect_aa(canvas, pill_x, y, pill_w, pill_h, radius, bg);
+    let active_word = caption_word_index(cue, frame);
+    let text_x = center_x - text_w / 2;
+    let text_y = y + pad_y;
+    draw_caption_words(
+        canvas, cue.text, text_x, text_y, scale,
+        active_word, text_color, highlight_color,
+    );
+}

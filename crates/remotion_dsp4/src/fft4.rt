@@ -1,0 +1,366 @@
+//! Q16.16 radix-2 Cooley-Tukey FFT, Hann window, magnitude spectrum,
+//! Remotion-compatible `visualizeAudio` bar mapping/smoothing, and waveform peaks.
+//!
+//! Normalization convention: inputs to `fft_radix2_q16` are Q16.16 complex values
+//! pre-scaled by `1/N` (`re[i] = sample_q16 / N`), so the DFT sum cannot grow past
+//! the input magnitude scale. A unit-magnitude Q16.16 cosine (amplitude 65536)
+//! therefore yields `|X_k| = 0.5` (32768 in Q16.16) at its bin. `load_hann_q16`
+//! maps full-scale i16 PCM (`pcm * 2` -> Q16.16), applies the optional Q16.16 Hann
+//! window, and divides by `N`.
+
+use remotion_animate::fixed::clamp_i64;
+use remotion_animate::trig::{cos_q16, sin_q16, TURN_Q16};
+
+const Q16_ONE: i64 = 65536;
+const FFT_MIN_N: usize = 64;
+const FFT_MAX_N: usize = 4096;
+
+/// Integer square root `floor(sqrt(n))` via the bit-by-bit restoring algorithm.
+#[total]
+pub fn isqrt_u64(n: u64) -> u64 {
+    let mut bit: u64 = 1u64 << (62 as u64);
+    let mut rem: u64 = n;
+    let mut res: u64 = 0;
+    while bit > rem {
+        bit >>= 2;
+    }
+    while bit != 0 {
+        let trial = res + bit;
+        if rem >= trial {
+            rem -= trial;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    res
+}
+
+/// Q16.16 Hann window `0.5 * (1 - cos(2*pi*i/(n-1)))` for `i < n`.
+#[total]
+pub fn hann_q16(n: usize, i: usize) -> i64 {
+    if n <= 1 || i >= n {
+        return 0;
+    }
+    let angle = ((i as i64) * TURN_Q16) / ((n - 1) as i64);
+    let c = cos_q16(angle);
+    let half = (Q16_ONE - c) / 2;
+    clamp_i64(half, 0, Q16_ONE)
+}
+
+/// Periodic Q16.16 Hann window `0.5 * (1 - cos(2*pi*i/n))` for overlap-add.
+#[total]
+pub fn hann_periodic_q16(n: usize, i: usize) -> i64 {
+    if n == 0 || i >= n {
+        return 0;
+    }
+    let angle = ((i as i64) * TURN_Q16) / (n as i64);
+    let c = cos_q16(angle);
+    clamp_i64((Q16_ONE - c) / 2, 0, Q16_ONE)
+}
+
+/// True when `n` is a supported FFT size: power of two in 64..=4096.
+#[total]
+fn fft_size_ok(n: usize) -> bool {
+    if n < FFT_MIN_N || n > FFT_MAX_N {
+        return false;
+    }
+    (n & (n - 1)) == 0
+}
+
+/// Fill Q16.16 `re`/`im` buffers from i16 PCM, optionally Hann-windowed and
+/// pre-scaled by `1/n`. Returns false on shape/range errors.
+#[total]
+pub fn load_hann_q16(pcm: &[i16], re: &mut [i64], im: &mut [i64], use_hann: bool) -> bool {
+    let n = re.len();
+    if im.len() != n || !fft_size_ok(n) || pcm.len() < n {
+        return false;
+    }
+    let ni = n as i64;
+    let mut i: usize = 0;
+    while i < n {
+        let w = if use_hann { hann_q16(n, i) } else { Q16_ONE };
+        let base = (pcm[i] as i64) * Q16_ONE;
+        let scaled = (base * w) / Q16_ONE;
+        re[i] = scaled / ni;
+        im[i] = 0;
+        i += 1;
+    }
+    true
+}
+
+/// Bit reversal of `x` over `bits` low bits.
+#[total]
+fn bit_reverse(x: usize, bits: u32) -> usize {
+    let mut v = x;
+    let mut r: usize = 0;
+    let mut i: u32 = 0;
+    while i < bits {
+        r = (r << 1) | (v & 1);
+        v >>= 1;
+        i += 1;
+    }
+    r
+}
+
+/// In-place bit-reversal permutation of `re`/`im`.
+#[total]
+fn bit_reverse_permute(re: &mut [i64], im: &mut [i64]) {
+    let n = re.len();
+    let mut bits: u32 = 0;
+    let mut t = n;
+    while t > 1 {
+        bits += 1;
+        t >>= 1;
+    }
+    let mut i: usize = 1;
+    while i < n {
+        let j = bit_reverse(i, bits);
+        if i < j {
+            let tr = re[i];
+            re[i] = re[j];
+            re[j] = tr;
+            let ti = im[i];
+            im[i] = im[j];
+            im[j] = ti;
+        }
+        i += 1;
+    }
+}
+
+/// Q16.16 multiply helper `(a * b) / 65536`.
+#[total]
+fn mul_q16(a: i64, b: i64) -> i64 {
+    (a * b) / Q16_ONE
+}
+
+/// One radix-2 butterfly stage of span `len` over the whole array.
+#[total]
+fn fft_stage(re: &mut [i64], im: &mut [i64], len: usize) {
+    let n = re.len();
+    let half = len >> 1;
+    let li = len as i64;
+    let mut start: usize = 0;
+    while start < n {
+        let mut j: usize = 0;
+        while j < half {
+            let k = start + j;
+            let k2 = k + half;
+            let ang = TURN_Q16 - (((j as i64) * TURN_Q16) / li);
+            let wr = cos_q16(ang);
+            let wi = sin_q16(ang);
+            let br = re[k2];
+            let bi = im[k2];
+            let tr = mul_q16(br, wr) - mul_q16(bi, wi);
+            let ti = mul_q16(br, wi) + mul_q16(bi, wr);
+            let ar = re[k];
+            let ai = im[k];
+            re[k] = ar + tr;
+            im[k] = ai + ti;
+            re[k2] = ar - tr;
+            im[k2] = ai - ti;
+            j += 1;
+        }
+        start += len;
+    }
+}
+
+/// In-place forward radix-2 FFT over Q16.16 `re`/`im` (pre-scaled by 1/N).
+/// Returns false unless `re.len() == im.len()` is a power of two in 64..=4096.
+#[total]
+pub fn fft_radix2_q16(re: &mut [i64], im: &mut [i64]) -> bool {
+    let n = re.len();
+    if im.len() != n || !fft_size_ok(n) {
+        return false;
+    }
+    bit_reverse_permute(re, im);
+    let mut len: usize = 2;
+    while len <= n {
+        fft_stage(re, im, len);
+        len <<= 1;
+    }
+    true
+}
+
+/// Complex magnitude `|X_k|` in Q16.16: `isqrt(re^2 + im^2)` using u64 squares.
+#[total]
+fn mag_q16(re_v: i64, im_v: i64) -> i64 {
+    let mut r = re_v;
+    if r < 0 {
+        r = -r;
+    }
+    let mut m = im_v;
+    if m < 0 {
+        m = -m;
+    }
+    let ru = r as u64;
+    let mu = m as u64;
+    let sum = ru * ru + mu * mu;
+    isqrt_u64(sum) as i64
+}
+
+/// Write the first `bins` magnitudes of `re`/`im` into `out_mags`.
+#[total]
+pub fn fft_magnitudes_q16(
+    re: &[i64],
+    im: &[i64],
+    out_mags: &mut [i64],
+    bins: usize,
+) -> bool {
+    let n = re.len();
+    if im.len() != n || bins == 0 || bins > n / 2 || out_mags.len() < bins {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < bins {
+        out_mags[k] = mag_q16(re[k], im[k]);
+        k += 1;
+    }
+    true
+}
+
+/// Normalize one FFT magnitude bin to Remotion's 0..1 Q16.16 bar scale.
+/// Our 1/N prescale yields amplitude/2, so multiply by 2 and clamp to 1.0.
+#[total]
+fn bar_value(mags: &[i64], bins: usize, i: usize) -> i64 {
+    let m = mags.len();
+    if m == 0 || bins == 0 || i >= bins {
+        return 0;
+    }
+    let pos_num = (i as i64) * ((m - 1) as i64) * Q16_ONE;
+    let pos = if bins > 1 { pos_num / ((bins - 1) as i64) } else { 0 };
+    let idx = (pos >> 16) as usize;
+    let frac = pos & 65535;
+    let a = clamp_i64(mags[idx] / 16384, 0, Q16_ONE);
+    let idx2 = if idx + 1 < m { idx + 1 } else { idx };
+    let b = clamp_i64(mags[idx2] / 16384, 0, Q16_ONE);
+    clamp_i64(a + ((b - a) * frac) / Q16_ONE, 0, Q16_ONE)
+}
+
+/// Remotion-compatible `visualizeAudio`: map `fft_out_mags` to `bins` normalized
+/// Q16.16 bars (linear interpolation between bins), then apply temporal smoothing
+/// `next = prev * s + cur * (1 - s)` with `s = smoothing_q16 / 65536`.
+#[total]
+pub fn visualize_audio(
+    fft_out_mags: &[i64],
+    bins: usize,
+    out: &mut [i64],
+    smoothing_q16: i64,
+    prev: &mut [i64],
+) {
+    if bins == 0 || out.len() < bins || prev.len() < bins || fft_out_mags.len() == 0 {
+        return;
+    }
+    let s = clamp_i64(smoothing_q16, 0, Q16_ONE);
+    let inv = Q16_ONE - s;
+    let mut i: usize = 0;
+    while i < bins {
+        let cur = bar_value(fft_out_mags, bins, i);
+        let p = clamp_i64(prev[i], 0, Q16_ONE);
+        let next = (p * s + cur * inv) / Q16_ONE;
+        out[i] = next;
+        prev[i] = next;
+        i += 1;
+    }
+}
+
+/// Remotion's `smoothen`: 3 passes of a 3-point box average with edge replication.
+/// Uses `scratch` as ping-pong storage; returns false on length mismatch.
+#[total]
+pub fn smoothen_3pass_q16(input: &[i64], out: &mut [i64], scratch: &mut [i64]) -> bool {
+    let n = input.len();
+    if out.len() != n || scratch.len() != n || n == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        out[i] = input[i];
+        i += 1;
+    }
+    let mut pass: usize = 0;
+    while pass < 3 {
+        scratch[0] = out[0];
+        let last = n - 1;
+        scratch[last] = out[last];
+        let mut j: usize = 1;
+        while j < last {
+            scratch[j] = (out[j - 1] + out[j] + out[j + 1]) / 3;
+            j += 1;
+        }
+        let mut k: usize = 0;
+        while k < n {
+            out[k] = scratch[k];
+            k += 1;
+        }
+        pass += 1;
+    }
+    true
+}
+
+/// Peak waveform: maximum absolute sample per equal block, clipped to 0..32767.
+#[total]
+pub fn waveform_peaks(samples: &[i16], out: &mut [i16]) -> usize {
+    let nb = out.len();
+    if nb == 0 || samples.len() < nb {
+        return 0;
+    }
+    let block = samples.len() / nb;
+    if block == 0 {
+        return 0;
+    }
+    let mut b: usize = 0;
+    while b < nb {
+        let base = b * block;
+        let mut peak: i64 = 0;
+        let mut j: usize = 0;
+        while j < block {
+            let mut v = samples[base + j] as i64;
+            if v < 0 {
+                v = -v;
+            }
+            if v > peak {
+                peak = v;
+            }
+            j += 1;
+        }
+        if peak > 32767 {
+            peak = 32767;
+        }
+        out[b] = peak as i16;
+        b += 1;
+    }
+    nb
+}
+
+/// Remotion-style waveform average absolute amplitude per block, Q16.16 normalized
+/// to full-scale i16 (32768 -> 65536).
+#[total]
+pub fn waveform_avg_abs_q16(samples: &[i16], out: &mut [i64]) -> usize {
+    let nb = out.len();
+    if nb == 0 || samples.len() < nb {
+        return 0;
+    }
+    let block = samples.len() / nb;
+    if block == 0 {
+        return 0;
+    }
+    let mut b: usize = 0;
+    while b < nb {
+        let base = b * block;
+        let mut sum: i64 = 0;
+        let mut j: usize = 0;
+        while j < block {
+            let mut v = samples[base + j] as i64;
+            if v < 0 {
+                v = -v;
+            }
+            sum += v;
+            j += 1;
+        }
+        let avg = sum / (block as i64);
+        out[b] = clamp_i64(avg * 2, 0, Q16_ONE);
+        b += 1;
+    }
+    nb
+}

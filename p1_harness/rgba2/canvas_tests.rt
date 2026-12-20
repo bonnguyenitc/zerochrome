@@ -1,0 +1,278 @@
+//! Layer stack, clip stack, shape, blit, and large-canvas test blocks.
+
+use crate::{alloc_ok, Out};
+use remotion_rgba2::{
+    current_clip, pop_clip, push_clip, px_from_straight, rgba_blend_rect, rgba_blit_bilinear,
+    rgba_blit_nearest, rgba_clear, rgba_draw_circle_aa, rgba_fill_rect, ClipStack, LayerSlot,
+    LayerStack, Px,
+};
+use std::arena::{byte_slice, byte_view, view_mut, PageArena};
+
+fn group_test(out: &mut Out<'_>, arena: &mut PageArena) -> bool {
+    let total: usize = 64 * 64 * 4;
+    let cb = arena.alloc_bytes(total);
+    let mb = arena.alloc_bytes(2 * total);
+    if !alloc_ok(cb) || !alloc_ok(mb) {
+        return false;
+    }
+    let sp = arena.alloc_typed::<LayerSlot>(4);
+    if !arena.ok() {
+        return false;
+    }
+    let canvas = unsafe { byte_slice(cb) };
+    rgba_clear(canvas, 64, 64, px_from_straight(40, 40, 40, 255));
+    let mem = unsafe { byte_slice(mb) };
+    let slots = unsafe { view_mut::<LayerSlot>(sp, 4) };
+    let mut ls = LayerStack::new(mem, slots, 64, 64);
+    if !ls.push(32768, 0) {
+        return false;
+    }
+    let l1 = ls.current_buf();
+    rgba_blend_rect(l1, 64, 64, 8, 8, 40, 40, 0, 0, 64, 64, px_from_straight(255, 0, 0, 255), 0, 65536);
+    let l2 = ls.current_buf();
+    rgba_blend_rect(l2, 64, 64, 24, 24, 56, 56, 0, 0, 64, 64, px_from_straight(0, 0, 255, 255), 0, 65536);
+    if !ls.pop_layer_onto(canvas) {
+        return false;
+    }
+    let cv: &[u8] = unsafe { byte_view(cb) };
+    out.append_slice(cv.split_at(total).0);
+    true
+}
+
+fn nested_test(out: &mut Out<'_>, arena: &mut PageArena) -> bool {
+    let total: usize = 32 * 32 * 4;
+    let cb = arena.alloc_bytes(total);
+    let mb = arena.alloc_bytes(2 * total);
+    if !alloc_ok(cb) || !alloc_ok(mb) {
+        return false;
+    }
+    let sp = arena.alloc_typed::<LayerSlot>(4);
+    if !arena.ok() {
+        return false;
+    }
+    let canvas = unsafe { byte_slice(cb) };
+    rgba_clear(canvas, 32, 32, px_from_straight(0, 0, 0, 255));
+    let mem = unsafe { byte_slice(mb) };
+    let slots = unsafe { view_mut::<LayerSlot>(sp, 4) };
+    let mut ls = LayerStack::new(mem, slots, 32, 32);
+    if !ls.push(65536, 0) {
+        return false;
+    }
+    let l1 = ls.current_buf();
+    rgba_blend_rect(l1, 32, 32, 0, 0, 20, 20, 0, 0, 32, 32, px_from_straight(255, 0, 0, 255), 0, 65536);
+    if !ls.push(32768, 0) {
+        return false;
+    }
+    let l2 = ls.current_buf();
+    rgba_blend_rect(l2, 32, 32, 8, 0, 28, 20, 0, 0, 32, 32, px_from_straight(0, 0, 255, 255), 0, 65536);
+    if !ls.pop_layer() {
+        return false;
+    }
+    if !ls.pop_layer_onto(canvas) {
+        return false;
+    }
+    let cv: &[u8] = unsafe { byte_view(cb) };
+    out.append_slice(cv.split_at(total).0);
+    true
+}
+
+fn clip_free_checks(fbuf: &mut [i32], scal: &mut [i64]) {
+    fbuf[0] = 0;
+    fbuf[1] = 0;
+    fbuf[2] = 64;
+    fbuf[3] = 64;
+    let d1 = push_clip(fbuf, 1, 10, 10, 50, 50);
+    scal[5] = d1 as i64;
+    let cc = current_clip(fbuf, d1);
+    scal[6] = cc.2 as i64;
+    scal[7] = pop_clip(d1) as i64;
+    let d2 = push_clip(fbuf, d1, 20, 20, 40, 40);
+    scal[8] = d2 as i64;
+    let cc2 = current_clip(fbuf, d2);
+    scal[9] = cc2.0 as i64;
+}
+
+fn clip_test(out: &mut Out<'_>, arena: &mut PageArena, scal: &mut [i64]) -> bool {
+    let total: usize = 64 * 64 * 4;
+    let cb = arena.alloc_bytes(total);
+    if !alloc_ok(cb) {
+        return false;
+    }
+    let cp = arena.alloc_typed::<i32>(64);
+    let fp = arena.alloc_typed::<i32>(32);
+    if !arena.ok() {
+        return false;
+    }
+    let canvas = unsafe { byte_slice(cb) };
+    rgba_clear(canvas, 64, 64, px_from_straight(10, 20, 30, 255));
+    let clips = unsafe { view_mut::<i32>(cp, 64) };
+    let mut cs = ClipStack::new(clips, 64, 64);
+    if !cs.push(4, 4, 60, 60) {
+        return false;
+    }
+    let c1 = cs.current();
+    scal[1] = c1.0 as i64;
+    scal[2] = c1.2 as i64;
+    rgba_blend_rect(canvas, 64, 64, 0, 0, 64, 64, c1.0, c1.1, c1.2, c1.3, px_from_straight(255, 0, 0, 255), 0, 65536);
+    if !cs.push(16, 16, 48, 48) {
+        return false;
+    }
+    let c2 = cs.current();
+    scal[3] = c2.0 as i64;
+    rgba_blend_rect(canvas, 64, 64, 0, 0, 64, 64, c2.0, c2.1, c2.2, c2.3, px_from_straight(0, 0, 255, 255), 0, 65536);
+    if !cs.pop() {
+        return false;
+    }
+    let c3 = cs.current();
+    scal[4] = c3.0 as i64;
+    rgba_blend_rect(canvas, 64, 64, 0, 0, 64, 64, c3.0, c3.1, c3.2, c3.3, px_from_straight(0, 255, 0, 255), 0, 32768);
+    let pop_outer = cs.pop();
+    let base_pop = cs.pop();
+    if !pop_outer {
+        return false;
+    }
+    scal[0] = if base_pop { 1 } else { 0 };
+    let cv: &[u8] = unsafe { byte_view(cb) };
+    out.append_slice(cv.split_at(total).0);
+    let fbuf = unsafe { view_mut::<i32>(fp, 32) };
+    clip_free_checks(fbuf, scal);
+    true
+}
+
+fn circle_test(out: &mut Out<'_>, arena: &mut PageArena) -> bool {
+    let total: usize = 64 * 64 * 4;
+    let cb = arena.alloc_bytes(total);
+    if !alloc_ok(cb) {
+        return false;
+    }
+    let canvas = unsafe { byte_slice(cb) };
+    rgba_clear(canvas, 64, 64, Px { r: 0, g: 0, b: 0, a: 0 });
+    rgba_draw_circle_aa(
+        canvas, 64, 64, 32 * 65536, 32 * 65536, 20 * 65536,
+        0, 0, 64, 64, px_from_straight(255, 128, 0, 255), 0, 65536,
+    );
+    let cv: &[u8] = unsafe { byte_view(cb) };
+    out.append_slice(cv.split_at(total).0);
+    true
+}
+
+fn fill_blit_src(buf: &mut [u8]) {
+    let mut sy: i64 = 0;
+    while sy < 4 {
+        let mut sx: i64 = 0;
+        while sx < 4 {
+            let r = (sx * 60 + 30) as u8;
+            let g = (sy * 70 + 20) as u8;
+            let bl = (((sx + sy) * 30 + 10) % 256) as u8;
+            let a = if (sx + sy) % 2 == 0 { 255 } else { 128 };
+            let p = px_from_straight(r, g, bl, a);
+            let idx = ((sy as usize) * 4 + (sx as usize)) * 4;
+            buf[idx] = p.r;
+            buf[idx + 1] = p.g;
+            buf[idx + 2] = p.b;
+            buf[idx + 3] = p.a;
+            sx += 1;
+        }
+        sy += 1;
+    }
+}
+
+fn blit_test(out: &mut Out<'_>, arena: &mut PageArena) -> bool {
+    let total: usize = 32 * 32 * 4;
+    let db = arena.alloc_bytes(total);
+    let sb = arena.alloc_bytes(64);
+    if !alloc_ok(db) || !alloc_ok(sb) {
+        return false;
+    }
+    let dst = unsafe { byte_slice(db) };
+    rgba_clear(dst, 32, 32, Px { r: 0, g: 0, b: 0, a: 0 });
+    let sbuf = unsafe { byte_slice(sb) };
+    fill_blit_src(sbuf.split_at_mut(64).0);
+    let sv: &[u8] = unsafe { byte_view(sb) };
+    let src = sv.split_at(64).0;
+    if !rgba_blit_nearest(dst, 32, 32, src, 4, 4, 0, 0, 16, 16, 0, 0, 32, 32, 32768, 0) {
+        return false;
+    }
+    if !rgba_blit_bilinear(dst, 32, 32, src, 4, 4, 16, 0, 16, 16, 0, 0, 32, 32, 65536, 0) {
+        return false;
+    }
+    let dv: &[u8] = unsafe { byte_view(db) };
+    out.append_slice(dv.split_at(total).0);
+    true
+}
+
+fn rect_test(out: &mut Out<'_>, arena: &mut PageArena) -> bool {
+    let total: usize = 32 * 32 * 4;
+    let cb = arena.alloc_bytes(total);
+    if !alloc_ok(cb) {
+        return false;
+    }
+    let canvas = unsafe { byte_slice(cb) };
+    rgba_clear(canvas, 32, 32, px_from_straight(40, 40, 40, 255));
+    rgba_fill_rect(canvas, 32, 32, 4, 4, 12, 12, 0, 0, 32, 32, Px { r: 100, g: 50, b: 25, a: 128 });
+    rgba_blend_rect(
+        canvas, 32, 32, 8, 8, 24, 24, 0, 0, 32, 32,
+        px_from_straight(200, 100, 50, 200), 1, 32768,
+    );
+    let cv: &[u8] = unsafe { byte_view(cb) };
+    out.append_slice(cv.split_at(total).0);
+    true
+}
+
+fn append_crop(out: &mut Out<'_>, buf: &[u8], w: u32, x0: u32, y0: u32, cw: u32, ch: u32) {
+    let mut dy: u32 = 0;
+    while dy < ch {
+        let mut dx: u32 = 0;
+        while dx < cw {
+            let idx = (((y0 + dy) as usize) * (w as usize) + ((x0 + dx) as usize)) * 4;
+            if idx + 3 < buf.len() {
+                out.append_byte(buf[idx]);
+                out.append_byte(buf[idx + 1]);
+                out.append_byte(buf[idx + 2]);
+                out.append_byte(buf[idx + 3]);
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
+pub fn run_large(out: &mut Out<'_>, arena: &mut PageArena) -> bool {
+    let total: usize = 3840 * 2160 * 4;
+    let cb = arena.alloc_bytes(total);
+    if !alloc_ok(cb) {
+        return false;
+    }
+    let canvas = unsafe { byte_slice(cb) };
+    rgba_clear(canvas, 3840, 2160, px_from_straight(200, 100, 50, 255));
+    rgba_fill_rect(canvas, 3840, 2160, 100, 100, 3700, 2000, 0, 0, 3840, 2160, px_from_straight(10, 20, 30, 255));
+    let cv: &[u8] = unsafe { byte_view(cb) };
+    let buf = cv.split_at(total).0;
+    append_crop(out, buf, 3840, 0, 0, 8, 8);
+    append_crop(out, buf, 3840, 96, 96, 8, 8);
+    append_crop(out, buf, 3840, 2000, 1000, 8, 8);
+    append_crop(out, buf, 3840, 3832, 2152, 8, 8);
+    true
+}
+
+pub fn run(out: &mut Out<'_>, arena: &mut PageArena, scal: &mut [i64]) -> bool {
+    if !group_test(out, arena) {
+        return false;
+    }
+    if !nested_test(out, arena) {
+        return false;
+    }
+    if !clip_test(out, arena, scal) {
+        return false;
+    }
+    if !circle_test(out, arena) {
+        return false;
+    }
+    if !blit_test(out, arena) {
+        return false;
+    }
+    if !rect_test(out, arena) {
+        return false;
+    }
+    true
+}

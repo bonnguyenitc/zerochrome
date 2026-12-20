@@ -1,0 +1,283 @@
+//! W3C Compositing and Blending Level 1 blend modes in Q16.16 fixed point.
+//! Channel values are Q16 in [0, 65536] where 65536 represents 1.0.
+
+use crate::util2::{clamp_q16, isqrt_u64, max_i64, min_i64};
+
+pub const BLEND_NORMAL: u8 = 0;
+pub const BLEND_MULTIPLY: u8 = 1;
+pub const BLEND_SCREEN: u8 = 2;
+pub const BLEND_OVERLAY: u8 = 3;
+pub const BLEND_DARKEN: u8 = 4;
+pub const BLEND_LIGHTEN: u8 = 5;
+pub const BLEND_COLOR_DODGE: u8 = 6;
+pub const BLEND_COLOR_BURN: u8 = 7;
+pub const BLEND_HARD_LIGHT: u8 = 8;
+pub const BLEND_SOFT_LIGHT: u8 = 9;
+pub const BLEND_DIFFERENCE: u8 = 10;
+pub const BLEND_EXCLUSION: u8 = 11;
+pub const BLEND_HUE: u8 = 12;
+pub const BLEND_SATURATION: u8 = 13;
+pub const BLEND_COLOR: u8 = 14;
+pub const BLEND_LUMINOSITY: u8 = 15;
+pub const BLEND_PLUS_LIGHTER: u8 = 16;
+pub const BLEND_PLUS: u8 = 17;
+pub const BLEND_MODE_COUNT: u8 = 18;
+
+#[total]
+fn max3_q16(r: i64, g: i64, b: i64) -> i64 {
+    max_i64(r, max_i64(g, b))
+}
+
+#[total]
+fn min3_q16(r: i64, g: i64, b: i64) -> i64 {
+    min_i64(r, min_i64(g, b))
+}
+
+/// W3C `Lum(C) = 0.3 R + 0.59 G + 0.11 B` in Q16 (weights sum to 100).
+#[total]
+pub fn lum_q16(r: i64, g: i64, b: i64) -> i64 {
+    (30 * r + 59 * g + 11 * b) / 100
+}
+
+/// W3C `Sat(C) = max(C) - min(C)`.
+#[total]
+pub fn sat_q16(r: i64, g: i64, b: i64) -> i64 {
+    max3_q16(r, g, b) - min3_q16(r, g, b)
+}
+
+/// W3C `SetSat(C, s)` over RGB channels in Q16 (handles ties per spec limit).
+#[total]
+pub fn set_sat_q16(r: i64, g: i64, b: i64, s: i64) -> (i64, i64, i64) {
+    let mx = max3_q16(r, g, b);
+    let mn = min3_q16(r, g, b);
+    if mx == mn {
+        return (0, 0, 0);
+    }
+    let den = mx - mn;
+    let nr = set_sat_chan(r, mn, mx, den, s);
+    let ng = set_sat_chan(g, mn, mx, den, s);
+    let nb = set_sat_chan(b, mn, mx, den, s);
+    (nr, ng, nb)
+}
+
+#[total]
+fn set_sat_chan(c: i64, mn: i64, mx: i64, den: i64, s: i64) -> i64 {
+    if c >= mx {
+        return s;
+    }
+    if c <= mn {
+        return 0;
+    }
+    if den == 0 {
+        return 0;
+    }
+    ((c - mn) * s) / den
+}
+
+/// W3C `ClipColor(C)` adjusting out-of-gamut channels back toward L.
+#[total]
+pub fn clip_color_q16(r: i64, g: i64, b: i64) -> (i64, i64, i64) {
+    let l = lum_q16(r, g, b);
+    let n = min3_q16(r, g, b);
+    let x = max3_q16(r, g, b);
+    let mut rr = r;
+    let mut gg = g;
+    let mut bb = b;
+    if n < 0 {
+        let den = l - n;
+        if den != 0 {
+            rr = l + ((rr - l) * l) / den;
+            gg = l + ((gg - l) * l) / den;
+            bb = l + ((bb - l) * l) / den;
+        }
+    }
+    if x > 65536 {
+        let den = x - l;
+        if den != 0 {
+            let span = 65536 - l;
+            rr = l + ((rr - l) * span) / den;
+            gg = l + ((gg - l) * span) / den;
+            bb = l + ((bb - l) * span) / den;
+        }
+    }
+    (clamp_q16(rr), clamp_q16(gg), clamp_q16(bb))
+}
+
+/// W3C `SetLum(C, l)` shift channels by the luminance delta then clip.
+#[total]
+pub fn set_lum_q16(r: i64, g: i64, b: i64, l: i64) -> (i64, i64, i64) {
+    let d = l - lum_q16(r, g, b);
+    clip_color_q16(r + d, g + d, b + d)
+}
+
+#[total]
+fn soft_light_q16(cb: i64, cs: i64) -> i64 {
+    if cs <= 32768 {
+        let t = ((65536 - 2 * cs) * cb) / 65536;
+        let t2 = (t * (65536 - cb)) / 65536;
+        return clamp_q16(cb - t2);
+    }
+    let d = if cb <= 16384 {
+        let a = ((16 * cb - 12 * 65536) * cb) / 65536 + 4 * 65536;
+        (a * cb) / 65536
+    } else {
+        isqrt_u64((cb * 65536) as u64) as i64
+    };
+    clamp_q16(cb + ((2 * cs - 65536) * (d - cb)) / 65536)
+}
+
+#[total]
+fn hard_light_q16(cb: i64, cs: i64) -> i64 {
+    if cs <= 32768 {
+        clamp_q16((2 * cb * cs) / 65536)
+    } else {
+        let t = 2 * cs - 65536;
+        clamp_q16(65536 - ((65536 - cb) * (65536 - t)) / 65536)
+    }
+}
+
+#[total]
+fn overlay_q16(cb: i64, cs: i64) -> i64 {
+    if cb <= 32768 {
+        clamp_q16((2 * cb * cs) / 65536)
+    } else {
+        let t = 2 * cb - 65536;
+        clamp_q16(65536 - ((65536 - cs) * (65536 - t)) / 65536)
+    }
+}
+
+/// Advanced separable modes 6..11 in Q16.
+#[total]
+fn blend_advanced_q16(mode: u8, cb: i64, cs: i64) -> i64 {
+    if mode == BLEND_COLOR_DODGE {
+        if cb <= 0 {
+            return 0;
+        }
+        if cs >= 65536 {
+            return 65536;
+        }
+        return clamp_q16((cb * 65536) / (65536 - cs));
+    }
+    if mode == BLEND_COLOR_BURN {
+        if cb >= 65536 {
+            return 65536;
+        }
+        if cs <= 0 {
+            return 0;
+        }
+        let v = ((65536 - cb) * 65536) / cs;
+        if v >= 65536 {
+            return 0;
+        }
+        return 65536 - v;
+    }
+    if mode == BLEND_HARD_LIGHT {
+        return hard_light_q16(cb, cs);
+    }
+    if mode == BLEND_SOFT_LIGHT {
+        return soft_light_q16(cb, cs);
+    }
+    if mode == BLEND_DIFFERENCE {
+        let d = cb - cs;
+        if d < 0 {
+            return -d;
+        }
+        return d;
+    }
+    if mode == BLEND_EXCLUSION {
+        return clamp_q16(cb + cs - (2 * cb * cs) / 65536);
+    }
+    cs
+}
+
+/// Separable W3C blend modes evaluated per channel in Q16.
+#[total]
+pub fn blend_separable_q16(mode: u8, cb: i64, cs: i64) -> i64 {
+    if mode == BLEND_NORMAL {
+        return cs;
+    }
+    if mode == BLEND_MULTIPLY {
+        return clamp_q16((cb * cs) / 65536);
+    }
+    if mode == BLEND_SCREEN {
+        return clamp_q16(65536 - ((65536 - cb) * (65536 - cs)) / 65536);
+    }
+    if mode == BLEND_OVERLAY {
+        return overlay_q16(cb, cs);
+    }
+    if mode == BLEND_DARKEN {
+        return min_i64(cb, cs);
+    }
+    if mode == BLEND_LIGHTEN {
+        return max_i64(cb, cs);
+    }
+    if mode >= BLEND_COLOR_DODGE && mode <= BLEND_EXCLUSION {
+        return blend_advanced_q16(mode, cb, cs);
+    }
+    cs
+}
+
+#[total]
+pub fn blend_channel_q16(mode: u8, cb: i64, cs: i64) -> i64 {
+    blend_separable_q16(mode, clamp_q16(cb), clamp_q16(cs))
+}
+
+#[total]
+fn blend_hue_q16(br: i64, bg: i64, bb: i64, sr: i64, sg: i64, sb: i64) -> (i64, i64, i64) {
+    let sat = sat_q16(br, bg, bb);
+    let (tr, tg, tb) = set_sat_q16(sr, sg, sb, sat);
+    set_lum_q16(tr, tg, tb, lum_q16(br, bg, bb))
+}
+
+#[total]
+fn blend_saturation_q16(br: i64, bg: i64, bb: i64, sr: i64, sg: i64, sb: i64) -> (i64, i64, i64) {
+    let sat = sat_q16(sr, sg, sb);
+    let (tr, tg, tb) = set_sat_q16(br, bg, bb, sat);
+    set_lum_q16(tr, tg, tb, lum_q16(br, bg, bb))
+}
+
+#[total]
+fn blend_color_q16(br: i64, bg: i64, bb: i64, sr: i64, sg: i64, sb: i64) -> (i64, i64, i64) {
+    set_lum_q16(sr, sg, sb, lum_q16(br, bg, bb))
+}
+
+#[total]
+fn blend_luminosity_q16(br: i64, bg: i64, bb: i64, sr: i64, sg: i64, sb: i64) -> (i64, i64, i64) {
+    set_lum_q16(br, bg, bb, lum_q16(sr, sg, sb))
+}
+
+/// Blends source and backdrop RGB in non-premultiplied Q16. Returns Q16 channels.
+#[total]
+pub fn blend_rgb_q16(
+    mode: u8,
+    br: i64,
+    bg: i64,
+    bb: i64,
+    sr: i64,
+    sg: i64,
+    sb: i64,
+) -> (i64, i64, i64) {
+    let cr = clamp_q16(br);
+    let cg = clamp_q16(bg);
+    let cb = clamp_q16(bb);
+    let xr = clamp_q16(sr);
+    let xg = clamp_q16(sg);
+    let xb = clamp_q16(sb);
+    if mode == BLEND_HUE {
+        return blend_hue_q16(cr, cg, cb, xr, xg, xb);
+    }
+    if mode == BLEND_SATURATION {
+        return blend_saturation_q16(cr, cg, cb, xr, xg, xb);
+    }
+    if mode == BLEND_COLOR {
+        return blend_color_q16(cr, cg, cb, xr, xg, xb);
+    }
+    if mode == BLEND_LUMINOSITY {
+        return blend_luminosity_q16(cr, cg, cb, xr, xg, xb);
+    }
+    (
+        blend_separable_q16(mode, cr, xr),
+        blend_separable_q16(mode, cg, xg),
+        blend_separable_q16(mode, cb, xb),
+    )
+}

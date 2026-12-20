@@ -1,0 +1,134 @@
+//! Remotion v4 `random(seed)` port: Mulberry32 + hash string / numeric seed
+//! double-semantics emulation, Q32 (exact floor(v*2^32)) and Q16 helpers.
+
+pub const RAND_ADD: u32 = 1831565813; // 0x6d2b79f5
+
+#[total]
+pub fn hash_seed_bytes(seed: &[u8]) -> u32 {
+    let mut h: u32 = 0;
+    let mut i: usize = 0;
+    while i < seed.len() {
+        let ch = seed[i] as u32;
+        h = h.wrapping_mul(31).wrapping_add(ch);
+        i += 1;
+    }
+    h
+}
+
+#[total]
+fn mulberry_continue(t0: u32) -> u32 {
+    let t = t0;
+    let a = (t ^ (t >> 15)).wrapping_mul(t | 1u32);
+    let b = a ^ a.wrapping_add((a ^ (a >> 7)).wrapping_mul(a | 61u32));
+    b ^ (b >> 14)
+}
+
+#[total]
+fn mod_u32(x: i64) -> u32 {
+    let m = x % 4294967296;
+    let p = if m < 0 { m + 4294967296 } else { m };
+    p as u32
+}
+
+#[total]
+pub fn random_remotion_q32(seed: &[u8]) -> u32 {
+    let h = hash_seed_bytes(seed);
+    mulberry_continue(h.wrapping_add(RAND_ADD))
+}
+
+#[total]
+pub fn random_remotion_q16(seed: &[u8]) -> i64 {
+    (random_remotion_q32(seed) >> 16) as i64
+}
+
+/// Round an integer to the nearest IEEE-754 double representable value.
+#[total]
+fn round_double_i64(v: i64) -> i64 {
+    if v == 0 {
+        return 0;
+    }
+    let neg = v < 0;
+    let mut a = if neg { -v } else { v };
+    let mut bits: u32 = 0;
+    let mut t = a;
+    while t > 0 {
+        t = t / 2;
+        bits += 1;
+    }
+    if bits > 53 {
+        let shift = bits - 53;
+        let mut unit: i64 = 1;
+        let mut k: u32 = 0;
+        while k < shift {
+            unit *= 2;
+            k += 1;
+        }
+        let q = a / unit;
+        let rem = a - q * unit;
+        let half = unit / 2;
+        if rem > half || (rem == half && (q % 2) != 0) {
+            a = (q + 1) * unit;
+        } else {
+            a = q * unit;
+        }
+    }
+    if neg {
+        -a
+    } else {
+        a
+    }
+}
+
+#[total]
+pub fn random_number_int_q32(seed: i64) -> u32 {
+    if seed > 900000000 || seed < -900000000 {
+        return mulberry_continue(mod_u32(seed).wrapping_add(RAND_ADD));
+    }
+    let p = seed * 10000000000;
+    let a = round_double_i64(p);
+    let t = round_double_i64(a + (RAND_ADD as i64));
+    mulberry_continue(mod_u32(t))
+}
+
+/// Q16.16 numeric seed (seed_q16 / 65536); exact double semantics for |seed| <= 1000.
+#[total]
+pub fn random_number_q16_q32(seed_q16: i64) -> u32 {
+    if seed_q16 > 65536000000 || seed_q16 < -65536000000 {
+        return random_number_int_q32(seed_q16 / 65536);
+    }
+    let n = seed_q16 * 9765625 + (RAND_ADD as i64) * 64;
+    let t = n / 64;
+    mulberry_continue(mod_u32(t))
+}
+
+#[total]
+pub fn random_number_int_q16(seed: i64) -> i64 {
+    (random_number_int_q32(seed) >> 16) as i64
+}
+
+#[total]
+pub fn random_number_q16_q16(seed_q16: i64) -> i64 {
+    (random_number_q16_q32(seed_q16) >> 16) as i64
+}
+
+#[total]
+fn prng_next(state_in: u32) -> (u32, u32) {
+    let state = state_in.wrapping_add(RAND_ADD);
+    (state, mulberry_continue(state))
+}
+
+/// Deterministic fallback for Remotion's non-deterministic `random(null)`.
+#[total]
+pub fn random_null_q16(frame_seed: u32) -> i64 {
+    let (nst, v) = prng_next(frame_seed.wrapping_add(0x9E3779B9u32));
+    let _unused = nst;
+    (v >> 16) as i64
+}
+
+/// Deterministic PRNG step used for Fisher-Yates permutation tables.
+#[total]
+pub fn prng_step(state_in: u32) -> u32 {
+    let (nst, v) = prng_next(state_in);
+    let _unused = nst;
+    v
+}

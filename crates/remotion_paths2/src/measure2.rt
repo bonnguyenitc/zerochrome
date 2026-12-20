@@ -1,0 +1,840 @@
+//! Arc-length flattening, metrics, evolution, interpolation and warping.
+//!
+//! All heavy outputs are written into caller-sized slices (no vertex cap).
+//! Lengths and coordinates are Q16.16 fixed-point.
+
+use crate::math2::{clamp_q16, qdiv, qmul, qsqrt, SCALE_Q16};
+use crate::types2::{
+    Affine2, PCmd, pc_is_close, pc_line, pc_move, pc_push, pc_push_close, pc_push_line,
+    pc_push_move, affine_apply, KIND_CLOSE, KIND_CUBIC, KIND_LINE, KIND_MOVE, KIND_QUAD,
+};
+
+pub const DEFAULT_FLATTEN_TOL_Q16: i64 = 16;
+
+#[derive(Copy, Clone)]
+pub struct Seg2 {
+    pub x0: i64,
+    pub y0: i64,
+    pub x1: i64,
+    pub y1: i64,
+    pub cum_len: i64,
+    pub cmd_index: u32,
+    pub subpath: u32,
+}
+
+#[derive(Copy, Clone)]
+pub struct FlattenResult {
+    pub count: usize,
+    pub total_len: i64,
+    pub closed_count: usize,
+    pub ok: bool,
+}
+
+#[derive(Copy, Clone)]
+pub struct ArcLutInfo {
+    pub count: usize,
+    pub ok: bool,
+}
+
+#[derive(Copy, Clone)]
+struct FlatState {
+    n: usize,
+    cx: i64,
+    cy: i64,
+    sx: i64,
+    sy: i64,
+    has: bool,
+    cum: i64,
+    sub: u32,
+    closed: usize,
+    ok: bool,
+}
+
+#[total]
+pub fn dist_pts(x0: i64, y0: i64, x1: i64, y1: i64) -> i64 {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    qsqrt(qmul(dx, dx) + qmul(dy, dy))
+}
+
+#[total]
+pub fn seg_len(x0: i64, y0: i64, x1: i64, y1: i64) -> i64 {
+    dist_pts(x0, y0, x1, y1)
+}
+
+#[total]
+fn dist_to_line(px: i64, py: i64, x0: i64, y0: i64, x1: i64, y1: i64) -> i64 {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let vx = px - x0;
+    let vy = py - y0;
+    let len2 = qmul(dx, dx) + qmul(dy, dy);
+    if len2 <= 0 {
+        return qsqrt(qmul(vx, vx) + qmul(vy, vy));
+    }
+    let cross = qmul(dx, vy) - qmul(dy, vx);
+    qsqrt(qdiv(qmul(cross, cross), len2))
+}
+
+#[total]
+fn subdiv_count(d: i64, tol: i64) -> i64 {
+    if d <= 0 || tol > 100000000 {
+        return 1;
+    }
+    let mut n: i64 = 1;
+    while n < 2048 && d * 2 > tol * n * n {
+        n *= 2;
+    }
+    n
+}
+
+#[total]
+fn eval_quad_1d(p0: i64, p1: i64, p2: i64, t: i64) -> i64 {
+    let u = SCALE_Q16 - t;
+    let w0 = qmul(u, u);
+    let w1 = 2 * qmul(u, t);
+    let w2 = qmul(t, t);
+    qmul(w0, p0) + qmul(w1, p1) + qmul(w2, p2)
+}
+
+#[total]
+fn eval_cubic_1d(p0: i64, p1: i64, p2: i64, p3: i64, t: i64) -> i64 {
+    let u = SCALE_Q16 - t;
+    let u2 = qmul(u, u);
+    let t2 = qmul(t, t);
+    let w0 = qmul(u2, u);
+    let w1 = 3 * qmul(u2, t);
+    let w2 = 3 * qmul(u, t2);
+    let w3 = qmul(t2, t);
+    qmul(w0, p0) + qmul(w1, p1) + qmul(w2, p2) + qmul(w3, p3)
+}
+
+#[total]
+fn push_seg(
+    out: &mut [Seg2], st: &mut FlatState,
+    x0: i64, y0: i64, x1: i64, y1: i64, cmd_index: usize,
+) -> bool {
+    let l = seg_len(x0, y0, x1, y1);
+    let next = st.cum + l;
+    if st.n >= out.len() {
+        st.ok = false;
+        return false;
+    }
+    out[st.n] = Seg2 {
+        x0, y0, x1, y1, cum_len: next,
+        cmd_index: cmd_index as u32,
+        subpath: st.sub,
+    };
+    st.n += 1;
+    st.cum = next;
+    true
+}
+
+#[total]
+fn quad_flatness(x0: i64, y0: i64, cx: i64, cy: i64, x1: i64, y1: i64) -> i64 {
+    let d = dist_to_line(cx, cy, x0, y0, x1, y1);
+    if d > 0 {
+        return d;
+    }
+    let poly = dist_pts(x0, y0, cx, cy) + dist_pts(cx, cy, x1, y1);
+    let chord = dist_pts(x0, y0, x1, y1);
+    if poly > chord { poly - chord } else { 0 }
+}
+
+#[total]
+fn cubic_flatness(
+    x0: i64, y0: i64, c1x: i64, c1y: i64, c2x: i64, c2y: i64, x1: i64, y1: i64,
+) -> i64 {
+    let d1 = dist_to_line(c1x, c1y, x0, y0, x1, y1);
+    let d2 = dist_to_line(c2x, c2y, x0, y0, x1, y1);
+    let d = if d1 > d2 { d1 } else { d2 };
+    if d > 0 {
+        return d;
+    }
+    let poly = dist_pts(x0, y0, c1x, c1y)
+        + dist_pts(c1x, c1y, c2x, c2y) + dist_pts(c2x, c2y, x1, y1);
+    let chord = dist_pts(x0, y0, x1, y1);
+    if poly > chord { poly - chord } else { 0 }
+}
+
+#[total]
+fn emit_quad(
+    out: &mut [Seg2], st: &mut FlatState, ci: usize,
+    x0: i64, y0: i64, cx: i64, cy: i64, x1: i64, y1: i64, tol: i64,
+) -> bool {
+    let d = quad_flatness(x0, y0, cx, cy, x1, y1);
+    let n = subdiv_count(d, tol);
+    let mut ppx = x0;
+    let mut ppy = y0;
+    let mut k: i64 = 1;
+    while k <= n {
+        let t = if k == n { SCALE_Q16 } else { (k * SCALE_Q16) / n };
+        let nx = if k == n { x1 } else { eval_quad_1d(x0, cx, x1, t) };
+        let ny = if k == n { y1 } else { eval_quad_1d(y0, cy, y1, t) };
+        if !push_seg(out, st, ppx, ppy, nx, ny, ci) {
+            return false;
+        }
+        ppx = nx;
+        ppy = ny;
+        k += 1;
+    }
+    true
+}
+
+#[total]
+fn emit_cubic(
+    out: &mut [Seg2], st: &mut FlatState, ci: usize,
+    x0: i64, y0: i64, c1x: i64, c1y: i64, c2x: i64, c2y: i64,
+    x1: i64, y1: i64, tol: i64,
+) -> bool {
+    let d = cubic_flatness(x0, y0, c1x, c1y, c2x, c2y, x1, y1);
+    let n = subdiv_count(d, tol);
+    let mut ppx = x0;
+    let mut ppy = y0;
+    let mut k: i64 = 1;
+    while k <= n {
+        let t = if k == n { SCALE_Q16 } else { (k * SCALE_Q16) / n };
+        let nx = if k == n { x1 } else { eval_cubic_1d(x0, c1x, c2x, x1, t) };
+        let ny = if k == n { y1 } else { eval_cubic_1d(y0, c1y, c2y, y1, t) };
+        if !push_seg(out, st, ppx, ppy, nx, ny, ci) {
+            return false;
+        }
+        ppx = nx;
+        ppy = ny;
+        k += 1;
+    }
+    true
+}
+
+#[total]
+fn apply_move(st: &mut FlatState, x: i64, y: i64) {
+    st.cx = x;
+    st.cy = y;
+    st.sx = x;
+    st.sy = y;
+    st.has = true;
+    st.sub += 1;
+}
+
+#[total]
+fn apply_line(out: &mut [Seg2], st: &mut FlatState, c: PCmd, ci: usize) -> bool {
+    if !st.has {
+        st.ok = false;
+        return false;
+    }
+    let ok = push_seg(out, st, st.cx, st.cy, c.p[0], c.p[1], ci);
+    st.cx = c.p[0];
+    st.cy = c.p[1];
+    ok
+}
+
+#[total]
+fn apply_quad(out: &mut [Seg2], st: &mut FlatState, c: PCmd, ci: usize, tol: i64) -> bool {
+    if !st.has {
+        st.ok = false;
+        return false;
+    }
+    let ok = emit_quad(
+        out, st, ci, st.cx, st.cy, c.p[0], c.p[1], c.p[2], c.p[3], tol,
+    );
+    st.cx = c.p[2];
+    st.cy = c.p[3];
+    ok
+}
+
+#[total]
+fn apply_cubic(out: &mut [Seg2], st: &mut FlatState, c: PCmd, ci: usize, tol: i64) -> bool {
+    if !st.has {
+        st.ok = false;
+        return false;
+    }
+    let ok = emit_cubic(
+        out, st, ci, st.cx, st.cy, c.p[0], c.p[1], c.p[2], c.p[3], c.p[4], c.p[5], tol,
+    );
+    st.cx = c.p[4];
+    st.cy = c.p[5];
+    ok
+}
+
+#[total]
+fn apply_close(out: &mut [Seg2], st: &mut FlatState, ci: usize) -> bool {
+    if !st.has {
+        st.ok = false;
+        return false;
+    }
+    let ok = push_seg(out, st, st.cx, st.cy, st.sx, st.sy, ci);
+    st.cx = st.sx;
+    st.cy = st.sy;
+    st.closed += 1;
+    ok
+}
+
+/// Flattens `cmds` into line segments with adaptive flatness tolerance `tol`.
+#[total]
+pub fn flatten_path(cmds: &[PCmd], segs: &mut [Seg2], tol_q16: i64) -> FlattenResult {
+    let tol = if tol_q16 < 1 { 1 } else { tol_q16 };
+    let mut st = FlatState {
+        n: 0, cx: 0, cy: 0, sx: 0, sy: 0, has: false,
+        cum: 0, sub: 0, closed: 0, ok: true,
+    };
+    let mut i: usize = 0;
+    while i < cmds.len() && st.ok {
+        let c = cmds[i];
+        if c.kind == KIND_MOVE {
+            apply_move(&mut st, c.p[0], c.p[1]);
+        } else if c.kind == KIND_LINE {
+            apply_line(segs, &mut st, c, i);
+        } else if c.kind == KIND_QUAD {
+            apply_quad(segs, &mut st, c, i, tol);
+        } else if c.kind == KIND_CUBIC {
+            apply_cubic(segs, &mut st, c, i, tol);
+        } else if c.kind == KIND_CLOSE {
+            apply_close(segs, &mut st, i);
+        } else {
+            st.ok = false;
+        }
+        i += 1;
+    }
+    FlattenResult { count: st.n, total_len: st.cum, closed_count: st.closed, ok: st.ok }
+}
+
+#[total]
+fn find_seg(segs: &[Seg2], count: usize, length_q16: i64) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if segs[mid].cum_len < length_q16 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo >= count { count - 1 } else { lo }
+}
+
+#[total]
+fn point_tuple(
+    segs: &[Seg2], count: usize, total_len: i64, length_q16: i64,
+) -> (i64, i64, bool) {
+    if count == 0 || segs.len() == 0 {
+        return (0, 0, false);
+    }
+    let n = if count > segs.len() { segs.len() } else { count };
+    if length_q16 <= 0 {
+        return (segs[0].x0, segs[0].y0, true);
+    }
+    if length_q16 >= total_len {
+        return (segs[n - 1].x1, segs[n - 1].y1, true);
+    }
+    let idx = find_seg(segs, n, length_q16);
+    let s = segs[idx];
+    let prev = if idx == 0 { 0 } else { segs[idx - 1].cum_len };
+    let sl = s.cum_len - prev;
+    let mut t: i64 = 0;
+    if sl > 0 {
+        let rel = clamp_q16(length_q16 - prev, 0, sl);
+        t = (rel * SCALE_Q16) / sl;
+    }
+    let x = s.x0 + qmul(s.x1 - s.x0, t);
+    let y = s.y0 + qmul(s.y1 - s.y0, t);
+    (x, y, true)
+}
+
+#[total]
+pub fn get_point_at_length(
+    segs: &[Seg2], count: usize, total_len: i64, length_q16: i64, out_xy: &mut [i64],
+) -> bool {
+    if out_xy.len() < 2 {
+        return false;
+    }
+    let (x, y, ok) = point_tuple(segs, count, total_len, length_q16);
+    if !ok {
+        return false;
+    }
+    out_xy[0] = x;
+    out_xy[1] = y;
+    true
+}
+
+#[total]
+pub fn get_tangent_at_length(
+    segs: &[Seg2], count: usize, total_len: i64, length_q16: i64, out_tan: &mut [i64],
+) -> bool {
+    if out_tan.len() < 2 || count == 0 || segs.len() == 0 || total_len <= 0 {
+        return false;
+    }
+    let n = if count > segs.len() { segs.len() } else { count };
+    let l = clamp_q16(length_q16, 0, total_len - 1);
+    let idx = find_seg(segs, n, l);
+    let mut found = n;
+    let mut k = idx;
+    while k < n {
+        let s = segs[k];
+        if s.x1 != s.x0 || s.y1 != s.y0 {
+            found = k;
+            break;
+        }
+        k += 1;
+    }
+    if found == n {
+        let mut j = idx;
+        while j > 0 {
+            j -= 1;
+            let s = segs[j];
+            if s.x1 != s.x0 || s.y1 != s.y0 {
+                found = j;
+                break;
+            }
+        }
+    }
+    if found >= n {
+        return false;
+    }
+    let s = segs[found];
+    let dx = s.x1 - s.x0;
+    let dy = s.y1 - s.y0;
+    let len = qsqrt(qmul(dx, dx) + qmul(dy, dy));
+    if len <= 0 {
+        return false;
+    }
+    out_tan[0] = qdiv(dx, len);
+    out_tan[1] = qdiv(dy, len);
+    true
+}
+
+/// Flattens and returns the total arc length in Q16.16.
+#[total]
+pub fn get_path_length(cmds: &[PCmd], segs: &mut [Seg2]) -> i64 {
+    let r = flatten_path(cmds, segs, DEFAULT_FLATTEN_TOL_Q16);
+    if r.ok { r.total_len } else { 0 }
+}
+
+#[total]
+pub fn path_point_at_length(
+    cmds: &[PCmd], segs: &mut [Seg2], length_q16: i64, out_xy: &mut [i64],
+) -> bool {
+    let r = flatten_path(cmds, segs, DEFAULT_FLATTEN_TOL_Q16);
+    if !r.ok {
+        return false;
+    }
+    get_point_at_length(segs, r.count, r.total_len, length_q16, out_xy)
+}
+
+#[total]
+pub fn path_tangent_at_length(
+    cmds: &[PCmd], segs: &mut [Seg2], length_q16: i64, out_tan: &mut [i64],
+) -> bool {
+    let r = flatten_path(cmds, segs, DEFAULT_FLATTEN_TOL_Q16);
+    if !r.ok {
+        return false;
+    }
+    get_tangent_at_length(segs, r.count, r.total_len, length_q16, out_tan)
+}
+
+// ============================================================================
+// Arc-length LUT
+// ============================================================================
+
+/// Builds a LUT of `count + 1` points (`seg_count` segment endpoints plus the
+/// start point at length 0), storing cumulative lengths in `lens`.
+#[total]
+pub fn build_arc_lut(
+    segs: &[Seg2], count: usize, xs: &mut [i64], ys: &mut [i64], lens: &mut [i64],
+) -> ArcLutInfo {
+    let n = if count > segs.len() { segs.len() } else { count };
+    if n == 0 {
+        return ArcLutInfo { count: 0, ok: true };
+    }
+    let total = n + 1;
+    if xs.len() < total || ys.len() < total || lens.len() < total {
+        return ArcLutInfo { count: 0, ok: false };
+    }
+    xs[0] = segs[0].x0;
+    ys[0] = segs[0].y0;
+    lens[0] = 0;
+    let mut k: usize = 0;
+    while k < n {
+        let s = segs[k];
+        xs[k + 1] = s.x1;
+        ys[k + 1] = s.y1;
+        lens[k + 1] = s.cum_len;
+        k += 1;
+    }
+    ArcLutInfo { count: total, ok: true }
+}
+
+/// Queries a monotone arc-length LUT by binary search.
+#[total]
+pub fn lut_point_at_length(
+    xs: &[i64], ys: &[i64], lens: &[i64], count: usize, length_q16: i64, out_xy: &mut [i64],
+) -> bool {
+    if out_xy.len() < 2 || count < 2 || xs.len() < count || ys.len() < count || lens.len() < count {
+        return false;
+    }
+    if length_q16 <= lens[0] {
+        out_xy[0] = xs[0];
+        out_xy[1] = ys[0];
+        return true;
+    }
+    if length_q16 >= lens[count - 1] {
+        out_xy[0] = xs[count - 1];
+        out_xy[1] = ys[count - 1];
+        return true;
+    }
+    let mut lo: usize = 1;
+    let mut hi: usize = count - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if lens[mid] >= length_q16 {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let k = lo;
+    let p = k - 1;
+    let span = lens[k] - lens[p];
+    let mut t: i64 = 0;
+    if span > 0 {
+        let rel = clamp_q16(length_q16 - lens[p], 0, span);
+        t = (rel * SCALE_Q16) / span;
+    }
+    out_xy[0] = xs[p] + qmul(xs[k] - xs[p], t);
+    out_xy[1] = ys[p] + qmul(ys[k] - ys[p], t);
+    true
+}
+
+// ============================================================================
+// Evolve (arc-length trim) and interpolate
+// ============================================================================
+
+#[total]
+fn evolve_body(
+    segs: &[Seg2], count: usize, l0: i64, l1: i64, out: &mut [PCmd], start_n: usize,
+) -> usize {
+    let mut n = start_n;
+    let mut k: usize = 0;
+    let mut prev: i64 = 0;
+    while k < count && n < out.len() {
+        let s = segs[k];
+        if s.cum_len > l0 {
+            let target = if s.cum_len > l1 { l1 } else { s.cum_len };
+            let sl = s.cum_len - prev;
+            let mut t: i64 = 0;
+            if sl > 0 {
+                let rel = clamp_q16(target - prev, 0, sl);
+                t = (rel * SCALE_Q16) / sl;
+            }
+            let x = s.x0 + qmul(s.x1 - s.x0, t);
+            let y = s.y0 + qmul(s.y1 - s.y0, t);
+            let (nn, ok) = pc_push_line(out, n, x, y);
+            if !ok {
+                return 0;
+            }
+            n = nn;
+            if target >= l1 {
+                break;
+            }
+        }
+        prev = s.cum_len;
+        k += 1;
+    }
+    if n > start_n + 1 { n } else { 0 }
+}
+
+/// Trims `path` to the arc-length fraction range `[start, end]` and returns
+/// the number of polyline commands written (0 on empty or capacity failure).
+#[total]
+pub fn evolve_path(
+    path: &[PCmd], segs: &mut [Seg2], start_frac_q16: i64, end_frac_q16: i64,
+    out: &mut [PCmd],
+) -> usize {
+    let sf = clamp_q16(start_frac_q16, 0, SCALE_Q16);
+    let ef = clamp_q16(end_frac_q16, 0, SCALE_Q16);
+    if ef <= sf || out.len() < 2 {
+        return 0;
+    }
+    let fr = flatten_path(path, segs, DEFAULT_FLATTEN_TOL_Q16);
+    if !fr.ok || fr.count == 0 || fr.total_len <= 0 {
+        return 0;
+    }
+    let l0 = if sf >= SCALE_Q16 { fr.total_len } else { qmul(fr.total_len, sf) };
+    let l1 = if ef >= SCALE_Q16 { fr.total_len } else { qmul(fr.total_len, ef) };
+    if l1 <= l0 {
+        return 0;
+    }
+    let (sx, sy, okp) = point_tuple(segs, fr.count, fr.total_len, l0);
+    if !okp {
+        return 0;
+    }
+    let (n, ok) = pc_push_move(out, 0, sx, sy);
+    if !ok {
+        return 0;
+    }
+    evolve_body(segs, fr.count, l0, l1, out, n)
+}
+
+#[total]
+fn same_kinds(a: &[PCmd], b: &[PCmd]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i].kind != b[i].kind {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn interp_same(a: &[PCmd], b: &[PCmd], t: i64, out: &mut [PCmd]) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < a.len() {
+        let mut q = [0i64; 8];
+        let mut k: usize = 0;
+        while k < 8 {
+            q[k] = a[i].p[k] + qmul(b[i].p[k] - a[i].p[k], t);
+            k += 1;
+        }
+        let cmd = PCmd { kind: a[i].kind, p: q };
+        let (nn, ok) = pc_push(out, n, cmd);
+        if !ok {
+            return 0;
+        }
+        n = nn;
+        i += 1;
+    }
+    n
+}
+
+#[total]
+fn interp_point(
+    segs_a: &[Seg2], ca: usize, ta: i64,
+    segs_b: &[Seg2], cb: usize, tb: i64,
+    frac: i64, t: i64,
+) -> (i64, i64, bool) {
+    let la = qmul(ta, frac);
+    let lb = qmul(tb, frac);
+    let (ax, ay, oka) = point_tuple(segs_a, ca, ta, la);
+    let (bx, by, okb) = point_tuple(segs_b, cb, tb, lb);
+    if !oka || !okb {
+        return (0, 0, false);
+    }
+    if t <= 0 {
+        return (ax, ay, true);
+    }
+    if t >= SCALE_Q16 {
+        return (bx, by, true);
+    }
+    (ax + qmul(bx - ax, t), ay + qmul(by - ay, t), true)
+}
+
+#[total]
+fn interp_resampled(
+    n: usize, segs_a: &[Seg2], ca: usize, ta: i64,
+    segs_b: &[Seg2], cb: usize, tb: i64, t: i64, closed: bool, out: &mut [PCmd],
+) -> usize {
+    let mut cnt: usize = 0;
+    let mut k: usize = 0;
+    while k < n {
+        let frac = if k == 0 {
+            0
+        } else if k + 1 == n {
+            SCALE_Q16
+        } else {
+            ((k as i64) * SCALE_Q16) / ((n - 1) as i64)
+        };
+        let (x, y, okp) = interp_point(segs_a, ca, ta, segs_b, cb, tb, frac, t);
+        if !okp {
+            return 0;
+        }
+        let res = if k == 0 {
+            pc_push_move(out, cnt, x, y)
+        } else {
+            pc_push_line(out, cnt, x, y)
+        };
+        let (nn, ok) = res;
+        if !ok {
+            return 0;
+        }
+        cnt = nn;
+        k += 1;
+    }
+    if closed {
+        let (nn, ok) = pc_push_close(out, cnt);
+        if !ok {
+            return 0;
+        }
+        cnt = nn;
+    }
+    cnt
+}
+
+/// Interpolates two paths at `t_q16` in `[0, SCALE]`.
+/// Equal command layouts interpolate control points directly; otherwise both
+/// paths are resampled to the same arc-length polyline point count.
+#[total]
+pub fn interpolate_path(
+    a: &[PCmd], b: &[PCmd], t_q16: i64,
+    segs_a: &mut [Seg2], segs_b: &mut [Seg2], out: &mut [PCmd],
+) -> usize {
+    let t = clamp_q16(t_q16, 0, SCALE_Q16);
+    if a.len() == 0 || b.len() == 0 {
+        return 0;
+    }
+    if same_kinds(a, b) {
+        return interp_same(a, b, t, out);
+    }
+    let ra = flatten_path(a, segs_a, DEFAULT_FLATTEN_TOL_Q16);
+    let rb = flatten_path(b, segs_b, DEFAULT_FLATTEN_TOL_Q16);
+    if !ra.ok || !rb.ok || ra.count == 0 || rb.count == 0 {
+        return 0;
+    }
+    let closed = pc_is_close(a[a.len() - 1]) && pc_is_close(b[b.len() - 1]);
+    let reserve: usize = if closed { 1 } else { 0 };
+    if out.len() < reserve + 2 {
+        return 0;
+    }
+    let mc = if a.len() > b.len() { a.len() } else { b.len() };
+    let mut want: usize = if mc > 100000000 { 100000000 } else { mc * 8 + 8 };
+    let max_n = out.len() - reserve;
+    if want > max_n {
+        want = max_n;
+    }
+    if want < 2 {
+        return 0;
+    }
+    interp_resampled(
+        want, segs_a, ra.count, ra.total_len, segs_b, rb.count, rb.total_len,
+        t, closed, out,
+    )
+}
+
+// ============================================================================
+// Affine transform and bilinear warp
+// ============================================================================
+
+#[total]
+fn transform_cmd(c: PCmd, m: Affine2) -> PCmd {
+    if c.kind == KIND_CLOSE {
+        return c;
+    }
+    let mut q = [0i64; 8];
+    let (x0, y0) = affine_apply(m, c.p[0], c.p[1]);
+    q[0] = x0;
+    q[1] = y0;
+    if c.kind == KIND_QUAD {
+        let (x1, y1) = affine_apply(m, c.p[2], c.p[3]);
+        q[2] = x1;
+        q[3] = y1;
+    } else if c.kind == KIND_CUBIC {
+        let (x1, y1) = affine_apply(m, c.p[2], c.p[3]);
+        q[2] = x1;
+        q[3] = y1;
+        let (x2, y2) = affine_apply(m, c.p[4], c.p[5]);
+        q[4] = x2;
+        q[5] = y2;
+    }
+    PCmd { kind: c.kind, p: q }
+}
+
+#[total]
+pub fn transform_path(cmds: &[PCmd], m: Affine2, out: &mut [PCmd]) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < cmds.len() {
+        let (nn, ok) = pc_push(out, n, transform_cmd(cmds[i], m));
+        if !ok {
+            return 0;
+        }
+        n = nn;
+        i += 1;
+    }
+    n
+}
+
+/// Maps `(x, y)` inside `[sx0,sx0+sw] x [sy0,sy0+sh]` to the quad
+/// `quad = [TLx,TLy, TRx,TRy, BRx,BRy, BLx,BLy]` by clamped bilinear weights.
+#[total]
+fn warp_xy(
+    x: i64, y: i64, sx0: i64, sy0: i64, sw: i64, sh: i64, quad: &[i64],
+) -> (i64, i64) {
+    let u = clamp_q16(qdiv(x - sx0, sw), 0, SCALE_Q16);
+    let v = clamp_q16(qdiv(y - sy0, sh), 0, SCALE_Q16);
+    let u1 = SCALE_Q16 - u;
+    let v1 = SCALE_Q16 - v;
+    let w00 = qmul(u1, v1);
+    let w10 = qmul(u, v1);
+    let w11 = qmul(u, v);
+    let w01 = qmul(u1, v);
+    let nx = qmul(w00, quad[0]) + qmul(w10, quad[2]) + qmul(w11, quad[4]) + qmul(w01, quad[6]);
+    let ny = qmul(w00, quad[1]) + qmul(w10, quad[3]) + qmul(w11, quad[5]) + qmul(w01, quad[7]);
+    (nx, ny)
+}
+
+#[total]
+pub fn warp_points(
+    xs: &mut [i64], ys: &mut [i64], n: usize,
+    sx0: i64, sy0: i64, sw: i64, sh: i64, quad: &[i64],
+) -> bool {
+    if quad.len() < 8 || sw == 0 || sh == 0 || n > xs.len() || n > ys.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        let (nx, ny) = warp_xy(xs[i], ys[i], sx0, sy0, sw, sh, quad);
+        xs[i] = nx;
+        ys[i] = ny;
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn warp_cmd(c: PCmd, sx0: i64, sy0: i64, sw: i64, sh: i64, quad: &[i64]) -> PCmd {
+    if c.kind == KIND_CLOSE {
+        return c;
+    }
+    let mut q = [0i64; 8];
+    let (x0, y0) = warp_xy(c.p[0], c.p[1], sx0, sy0, sw, sh, quad);
+    q[0] = x0;
+    q[1] = y0;
+    if c.kind == KIND_QUAD {
+        let (x1, y1) = warp_xy(c.p[2], c.p[3], sx0, sy0, sw, sh, quad);
+        q[2] = x1;
+        q[3] = y1;
+    } else if c.kind == KIND_CUBIC {
+        let (x1, y1) = warp_xy(c.p[2], c.p[3], sx0, sy0, sw, sh, quad);
+        q[2] = x1;
+        q[3] = y1;
+        let (x2, y2) = warp_xy(c.p[4], c.p[5], sx0, sy0, sw, sh, quad);
+        q[4] = x2;
+        q[5] = y2;
+    }
+    PCmd { kind: c.kind, p: q }
+}
+
+#[total]
+pub fn warp_path_bilinear(
+    cmds: &[PCmd], sx0: i64, sy0: i64, sw: i64, sh: i64, quad: &[i64], out: &mut [PCmd],
+) -> usize {
+    if quad.len() < 8 || sw == 0 || sh == 0 {
+        return 0;
+    }
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < cmds.len() {
+        let (nn, ok) = pc_push(out, n, warp_cmd(cmds[i], sx0, sy0, sw, sh, quad));
+        if !ok {
+            return 0;
+        }
+        n = nn;
+        i += 1;
+    }
+    n
+}

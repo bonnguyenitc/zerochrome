@@ -1,0 +1,77 @@
+//! Video configuration and composition metadata.
+
+#[derive(Copy, Clone)]
+pub struct VideoConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub duration_in_frames: u32,
+}
+
+impl VideoConfig {
+    #[total]
+    pub fn new(width: u32, height: u32, fps: u32, duration_in_frames: u32) -> VideoConfig
+        ensures {
+            (result.width ≡ width)
+            × (result.height ≡ height)
+            × (result.fps ≡ fps)
+            × (result.duration_in_frames ≡ duration_in_frames)
+        }
+    {
+        VideoConfig {
+            width,
+            height,
+            fps,
+            duration_in_frames,
+        }
+    }
+
+    #[total]
+    pub fn pixel_count(&self) -> usize
+        ensures { result ≡ self.now.width * self.now.height }
+    {
+        (self.width as usize) * (self.height as usize)
+    }
+
+    #[total]
+    pub fn frame_bytes(&self) -> usize
+        ensures { result ≡ min ((self.now.width * self.now.height) * 3) (2 ^ 64 - 1) }
+    {
+        ((self.width as usize) * (self.height as usize)).saturating_mul(3)
+    }
+
+    #[total]
+    pub fn is_valid(&self) -> bool
+        ensures {
+            result ≡ specs.video_config_valid
+                self.now.width
+                self.now.height
+                self.now.fps
+                self.now.duration_in_frames
+        }
+    {
+        self.width > 0 && self.height > 0 && self.fps > 0 && self.duration_in_frames > 0
+    }
+
+    #[total]
+    pub fn is_valid_frame(&self, frame: u32) -> bool
+        ensures { result ≡ ltb frame self.now.duration_in_frames }
+    {
+        frame < self.duration_in_frames
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct Composition {
+    pub id_hash: u32,
+    pub config: VideoConfig,
+}
+
+impl Composition {
+    #[total]
+    pub fn new(id_hash: u32, config: VideoConfig) -> Composition
+        ensures { (result.id_hash ≡ id_hash) × (result.config ≡ config) }
+    {
+        Composition { id_hash, config }
+    }
+}

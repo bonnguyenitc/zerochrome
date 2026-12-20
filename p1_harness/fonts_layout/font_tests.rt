@@ -1,0 +1,364 @@
+//! Stage0 real-TTF harness: reads a TTF/TTC from stdin, parses SFNT tables
+//! through pure-Rattle `remotion_fonts` kernels, rasterizes fixed test glyphs
+//! with the analytic AA filler, and streams binary records to stdout.
+//!
+//! Output protocol (little-endian integers):
+//! - magic `FNT1`
+//! - num_glyphs u32, upem u32, cmap_format u32
+//! - synth_cmap12_hit u32, synth_cmap12_bmp u32, synth_cmap12_miss u32
+//! - kern_av i32
+//! - num_tests u32 (8)
+//! - per test: codepoint u32, gid u32, advance i32, lsb i32, n_pts u32,
+//!   n_contours u32, n_poly u32, w u32 (128), h u32 (128), then w*h alpha bytes.
+
+use crate::{STDIN_FD, STDOUT_FD, write_all, write_i32_le, write_u32_le};
+use remotion_fonts::{
+    aa_fill_alpha, advance_width, decode_glyph, find_table, flatten_contours,
+    kern_adjust, lsb, parse_head, parse_hhea, parse_maxp, select_cmap_subtable,
+    sfnt_info, transform_points, unicode_to_gid,
+    DecodeState, FlattenResult, GlyfCtx,
+    TAG_CMAP, TAG_GLYF, TAG_HEAD, TAG_HHEA, TAG_HMTX, TAG_KERN, TAG_LOCA, TAG_MAXP,
+};
+use std::arena::{PageArena, byte_slice, byte_view, view_mut};
+
+const CANVAS_W: u32 = 128;
+const CANVAS_H: u32 = 128;
+const TEST_COUNT: u32 = 8;
+const CMAP_PROBE_COUNT: u32 = 100;
+
+fn alloc_i64<'a>(arena: &'a mut PageArena, n: usize) -> &'a mut [i64] {
+    let p = arena.alloc_typed::<i64>(n);
+    unsafe { view_mut::<i64>(p, n) }
+}
+
+fn alloc_u32<'a>(arena: &'a mut PageArena, n: usize) -> &'a mut [u32] {
+    let p = arena.alloc_typed::<u32>(n);
+    unsafe { view_mut::<u32>(p, n) }
+}
+
+fn alloc_u8<'a>(arena: &'a mut PageArena, n: usize) -> &'a mut [u8] {
+    let p = arena.alloc_typed::<u8>(n);
+    unsafe { view_mut::<u8>(p, n) }
+}
+
+fn read_stdin_into(buf: &mut [u8]) -> usize {
+    let mut total: usize = 0;
+    while total < buf.len() {
+        let (_, rest) = buf.split_at_mut(total);
+        match std::io::read(STDIN_FD, rest) {
+            Ok(0) => return total,
+            Ok(n) => {
+                if n > rest.len() {
+                    return total;
+                }
+                total += n;
+            }
+            Err(e) => {
+                if e.code == 4 {
+                    continue;
+                }
+                return total;
+            }
+        }
+    }
+    total
+}
+
+fn test_codepoint(i: u32) -> u32 {
+    if i == 0 {
+        65
+    } else if i == 1 {
+        86
+    } else if i == 2 {
+        79
+    } else if i == 3 {
+        103
+    } else if i == 4 {
+        48
+    } else if i == 5 {
+        233
+    } else if i == 6 {
+        196
+    } else if i == 7 {
+        8364
+    } else {
+        63
+    }
+}
+
+fn put_be_u32(buf: &mut [u8], pos: usize, v: u32) {
+    if pos + 3 < buf.len() {
+        buf[pos] = ((v >> 24) & 255) as u8;
+        buf[pos + 1] = ((v >> 16) & 255) as u8;
+        buf[pos + 2] = ((v >> 8) & 255) as u8;
+        buf[pos + 3] = (v & 255) as u8;
+    }
+}
+
+fn put_be_u16(buf: &mut [u8], pos: usize, v: u32) {
+    if pos + 1 < buf.len() {
+        buf[pos] = ((v >> 8) & 255) as u8;
+        buf[pos + 1] = (v & 255) as u8;
+    }
+}
+
+/// Builds a tiny synthetic format-12 cmap subtable with two sorted groups
+/// (BMP `U+0041 -> 200`, supplementary `U+1F680..U+1F682 -> 100..102`).
+fn build_synth_cmap12(buf: &mut [u8]) -> bool {
+    if buf.len() < 44 {
+        return false;
+    }
+    put_be_u16(buf, 0, 12);
+    put_be_u16(buf, 2, 0);
+    put_be_u32(buf, 4, 40);
+    put_be_u32(buf, 8, 0);
+    put_be_u32(buf, 12, 2);
+    put_be_u32(buf, 16, 65);
+    put_be_u32(buf, 20, 65);
+    put_be_u32(buf, 24, 200);
+    put_be_u32(buf, 28, 128640);
+    put_be_u32(buf, 32, 128642);
+    put_be_u32(buf, 36, 100);
+    true
+}
+
+fn zero_canvas(buf: &mut [u8]) {
+    let mut i: usize = 0;
+    while i < buf.len() {
+        buf[i] = 0;
+        i += 1;
+    }
+}
+
+#[derive(Copy, Clone)]
+struct Tables {
+    ctx: GlyfCtx,
+    hmtx_off: u32,
+    num_hmetrics: u32,
+    upem: u32,
+    num_glyphs: u32,
+    cmap_off: u32,
+    kern_off: u32,
+    kern_found: bool,
+}
+
+fn empty_tables() -> Tables {
+    Tables {
+        ctx: GlyfCtx { loca_off: 0, loca_len: 0, loc_fmt: 0, glyf_off: 0, num_glyphs: 0 },
+        hmtx_off: 0,
+        num_hmetrics: 0,
+        upem: 0,
+        num_glyphs: 0,
+        cmap_off: 0,
+        kern_off: 0,
+        kern_found: false,
+    }
+}
+
+fn load_tables(input: &[u8]) -> (bool, Tables) {
+    let info = sfnt_info(input, 0);
+    if !info.valid {
+        return (false, empty_tables());
+    }
+    let head_rec = find_table(input, info.offset, TAG_HEAD);
+    let maxp_rec = find_table(input, info.offset, TAG_MAXP);
+    let hhea_rec = find_table(input, info.offset, TAG_HHEA);
+    let hmtx_rec = find_table(input, info.offset, TAG_HMTX);
+    let loca_rec = find_table(input, info.offset, TAG_LOCA);
+    let glyf_rec = find_table(input, info.offset, TAG_GLYF);
+    let cmap_rec = find_table(input, info.offset, TAG_CMAP);
+    let kern_rec = find_table(input, info.offset, TAG_KERN);
+    if !head_rec.found || !maxp_rec.found || !hhea_rec.found || !hmtx_rec.found
+        || !loca_rec.found || !glyf_rec.found || !cmap_rec.found {
+        return (false, empty_tables());
+    }
+    let head = parse_head(input, head_rec.offset);
+    let maxp = parse_maxp(input, maxp_rec.offset);
+    let hhea = parse_hhea(input, hhea_rec.offset);
+    if !head.valid || !maxp.valid || !hhea.valid {
+        return (false, empty_tables());
+    }
+    let t = Tables {
+        ctx: GlyfCtx {
+            loca_off: loca_rec.offset, loca_len: loca_rec.length,
+            loc_fmt: head.index_to_loc_format, glyf_off: glyf_rec.offset,
+            num_glyphs: maxp.num_glyphs,
+        },
+        hmtx_off: hmtx_rec.offset, num_hmetrics: hhea.num_hmetrics,
+        upem: head.units_per_em, num_glyphs: maxp.num_glyphs,
+        cmap_off: cmap_rec.offset, kern_off: kern_rec.offset,
+        kern_found: kern_rec.found,
+    };
+    (true, t)
+}
+
+fn run_font_tests_impl(arena: &mut PageArena) -> bool {
+    let in_cap: usize = 8 * 1024 * 1024;
+    let in_buf = arena.alloc_bytes(in_cap);
+    let in_slice = unsafe { byte_slice(in_buf) };
+    let n_in = read_stdin_into(in_slice);
+    if n_in < 12 {
+        return false;
+    }
+    let in_ro = unsafe { byte_view(in_buf) };
+    let input = in_ro.split_at(n_in).0;
+    let (ok_t, tables) = load_tables(input);
+    if !ok_t {
+        return false;
+    }
+    let sub = select_cmap_subtable(input, tables.cmap_off);
+    if !sub.found {
+        return false;
+    }
+    let (synth_hit, synth_bmp, synth_miss) = synth_cmap_checks(arena);
+    let gid_a = unicode_to_gid(input, sub.offset, 65);
+    let gid_v = unicode_to_gid(input, sub.offset, 86);
+    let kern_av: i64 = if tables.kern_found {
+        kern_adjust(input, tables.kern_off, gid_a, gid_v)
+    } else {
+        0
+    };
+    let m: &[u8] = b"FNT1";
+    if !write_all(STDOUT_FD, m) || !write_u32_le(tables.num_glyphs)
+        || !write_u32_le(tables.upem) || !write_u32_le(sub.format)
+        || !write_u32_le(synth_hit) || !write_u32_le(synth_bmp)
+        || !write_u32_le(synth_miss) || !write_i32_le(kern_av as i32)
+        || !write_u32_le(TEST_COUNT) || !write_cmap_probes(input, sub.offset) {
+        return false;
+    }
+    run_glyph_records(arena, input, &tables, sub.offset)
+}
+
+fn cmap_probe_cp(i: u32) -> u32 {
+    if i < 95 {
+        32 + i
+    } else if i == 95 {
+        233
+    } else if i == 96 {
+        224
+    } else if i == 97 {
+        252
+    } else if i == 98 {
+        8364
+    } else if i == 99 {
+        20013
+    } else {
+        63
+    }
+}
+
+fn write_cmap_probes(input: &[u8], sub_off: u32) -> bool {
+    if !write_u32_le(CMAP_PROBE_COUNT) {
+        return false;
+    }
+    let mut i: u32 = 0;
+    while i < CMAP_PROBE_COUNT {
+        let cp = cmap_probe_cp(i);
+        let gid = unicode_to_gid(input, sub_off, cp);
+        if !write_u32_le(cp) || !write_u32_le(gid) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn synth_cmap_checks(arena: &mut PageArena) -> (u32, u32, u32) {
+    let cb = arena.alloc_bytes(128);
+    let cbuf = unsafe { byte_slice(cb) };
+    zero_canvas(cbuf);
+    if !build_synth_cmap12(cbuf) {
+        return (0, 0, 0);
+    }
+    let hit = unicode_to_gid(cbuf, 0, 128641);
+    let bmp = unicode_to_gid(cbuf, 0, 65);
+    let miss = unicode_to_gid(cbuf, 0, 0x9999);
+    (hit, bmp, miss)
+}
+
+fn run_glyph_records(
+    arena: &mut PageArena, input: &[u8], tables: &Tables, sub_off: u32,
+) -> bool {
+    let pts = alloc_i64(arena, 4 * 4096);
+    let starts = alloc_u32(arena, 1024);
+    let px_x = alloc_i64(arena, 4096);
+    let px_y = alloc_i64(arena, 4096);
+    let poly_x = alloc_i64(arena, 16384);
+    let poly_y = alloc_i64(arena, 16384);
+    let poly_starts = alloc_u32(arena, 1024);
+    let meta = alloc_u32(arena, 8);
+    let cross_x = alloc_i64(arena, 4096);
+    let cross_dir = alloc_u8(arena, 4096);
+    let row_acc = alloc_i64(arena, 256);
+    let canvas_len = (CANVAS_W as usize) * (CANVAS_H as usize);
+    let canvas_buf = arena.alloc_bytes(canvas_len);
+    let alpha = unsafe { byte_slice(canvas_buf) };
+    let mut t: u32 = 0;
+    while t < TEST_COUNT {
+        if !emit_glyph_record(
+            input, tables, sub_off, test_codepoint(t), alpha,
+            pts, starts, px_x, px_y, poly_x, poly_y, poly_starts, meta,
+            cross_x, cross_dir, row_acc,
+        ) {
+            return false;
+        }
+        let aro = unsafe { byte_view(canvas_buf) };
+        if !write_all(STDOUT_FD, aro.split_at(canvas_len).0) {
+            return false;
+        }
+        t += 1;
+    }
+    true
+}
+
+fn emit_glyph_record(
+    input: &[u8], tables: &Tables, sub_off: u32, cp: u32, alpha: &mut [u8],
+    pts: &mut [i64], starts: &mut [u32], px_x: &mut [i64], px_y: &mut [i64],
+    poly_x: &mut [i64], poly_y: &mut [i64], poly_starts: &mut [u32], meta: &mut [u32],
+    cross_x: &mut [i64], cross_dir: &mut [u8], row_acc: &mut [i64],
+) -> bool {
+    let gid = unicode_to_gid(input, sub_off, cp);
+    let adv = advance_width(input, tables.hmtx_off, tables.num_hmetrics, gid);
+    let lsb_v = lsb(input, tables.hmtx_off, tables.num_hmetrics, gid);
+    if tables.upem == 0 {
+        return false;
+    }
+    let mut st = DecodeState { n_pts: 0, n_contours: 0, ok: true };
+    let mut res = FlattenResult { n_poly: 0, n_contours: 0, ok: false };
+    if gid < tables.num_glyphs {
+        st = decode_glyph(input, tables.ctx, gid, 0, st, pts, starts);
+    }
+    if st.ok && st.n_contours > 0 {
+        let scale_q16: i64 = ((80 * 65536) as i64) / (tables.upem as i64);
+        let ok_t = transform_points(
+            pts, st.n_pts, scale_q16, 16 * 65536, 104 * 65536, px_x, px_y,
+        );
+        if ok_t {
+            res = flatten_contours(
+                px_x, px_y, pts, st.n_pts, starts, st.n_contours,
+                poly_x, poly_y, poly_starts, meta, 16384,
+            );
+        }
+    }
+    zero_canvas(alpha);
+    if res.ok && res.n_poly >= 3 && res.n_contours > 0 {
+        aa_fill_alpha(
+            alpha, CANVAS_W, CANVAS_H, poly_x, poly_y, poly_starts,
+            res.n_poly, res.n_contours, cross_x, cross_dir, row_acc,
+        );
+    }
+    if !write_u32_le(cp) || !write_u32_le(gid) || !write_i32_le(adv as i32)
+        || !write_i32_le(lsb_v as i32) || !write_u32_le(st.n_pts)
+        || !write_u32_le(st.n_contours) || !write_u32_le(res.n_poly)
+        || !write_u32_le(CANVAS_W) || !write_u32_le(CANVAS_H) {
+        return false;
+    }
+    true
+}
+
+pub fn run_font_tests() -> bool {
+    let mut arena = PageArena::new();
+    let ok = run_font_tests_impl(&mut arena);
+    arena.free();
+    ok
+}

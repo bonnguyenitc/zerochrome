@@ -1,0 +1,33 @@
+{
+  "composition": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_b_demo/ChromiumKillerShowcase.tsx",
+  "resolution": "1280x720",
+  "fps": 30,
+  "frames": 90,
+  "gpu_device": "llvmpipe (LLVM 20.1.2, 256 bits)",
+  "cpu_90f_wall_s": 178.0,
+  "gpu_90f_wall_s": 41.68,
+  "end_to_end_speedup": 4.27,
+  "cpu_single_frame_ms": 5888.79,
+  "gpu_warm_frame_ms": 197.2,
+  "single_frame_speedup": 29.86,
+  "parity_vs_exact_cpu_f45": {
+    "psnr_db": 50.17,
+    "ssim": 0.99804,
+    "mean_abs_diff": 0.421
+  },
+  "parity_vs_strike_b_still_f45": {
+    "psnr_db": 36.33,
+    "ssim": 0.97519,
+    "mean_abs_diff": 2.275
+  },
+  "determinism": {
+    "bit_exact": true,
+    "raw_rgba_sha256": "7777df431ff5656a59aba74034472cd8d62444ed47d4658c51aa0a34d3347868",
+    "png_sha256": "8b9637d360ea8240eeea095967a10e1f15e1fa12fc805755251286ca5a6fcc55"
+  },
+  "outputs": {
+    "still_png": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_d_demo/gpu_showcase_f45.png",
+    "mp4": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_d_demo/gpu_showcase.mp4",
+    "comparison_png": "/home/antigravity/eleven-v3-rattle/p13_flagship/strike_d_demo/cpu_vs_gpu_tsx.png"
+  }
+}

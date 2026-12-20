@@ -1,0 +1,320 @@
+//! Remotion v4 spring physics port: exact frame-stepped damped harmonic oscillator
+//! with Q24.24 internal state and Q16.16 public config/values (no floats).
+
+use crate::m4math::{
+    ONE_Q24, SCALE_Q16, clamp_i64, mul_q24, div_q24, sqrt_q24, sin_cos_q24, exp_q24,
+    q24_to_q16, abs_i64,
+};
+
+const Q24_FROM_Q16: i64 = 256;
+const DEFAULT_REST_Q16: i64 = 328; // 0.00500488 ~= Remotion default threshold 0.005
+
+#[derive(Copy, Clone)]
+pub struct SpringCfg4 {
+    pub damping: i64,
+    pub mass: i64,
+    pub stiffness: i64,
+    pub from: i64,
+    pub to: i64,
+    pub delay: i32,
+    pub duration_in_frames: i32,
+    pub duration_rest_threshold: i64,
+    pub reverse: bool,
+    pub overshoot_clamping: bool,
+}
+
+#[total]
+pub fn spring_default_cfg() -> SpringCfg4 {
+    SpringCfg4 {
+        damping: 10 * SCALE_Q16,
+        mass: 1 * SCALE_Q16,
+        stiffness: 100 * SCALE_Q16,
+        from: 0,
+        to: SCALE_Q16,
+        delay: 0,
+        duration_in_frames: 0,
+        duration_rest_threshold: DEFAULT_REST_Q16,
+        reverse: false,
+        overshoot_clamping: false,
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct SpringConsts4 {
+    pub zeta: i64,
+    pub omega0: i64,
+    pub omega1: i64,
+    pub sin1: i64,
+    pub cos1: i64,
+    pub env: i64,
+    pub env_c: i64,
+    pub step_ms: i64,
+    pub under: bool,
+    pub valid: bool,
+}
+
+#[total]
+fn zero_consts() -> SpringConsts4 {
+    SpringConsts4 {
+        zeta: 0,
+        omega0: 0,
+        omega1: 0,
+        sin1: 0,
+        cos1: ONE_Q24,
+        env: ONE_Q24,
+        env_c: ONE_Q24,
+        step_ms: 0,
+        under: true,
+        valid: false,
+    }
+}
+
+#[total]
+fn spring_step_ms(fps: u32) -> i64 {
+    if fps == 0 {
+        return 0;
+    }
+    let mut step = (1000 * ONE_Q24) / (fps as i64);
+    if step > 64 * ONE_Q24 {
+        step = 64 * ONE_Q24;
+    }
+    step
+}
+
+#[total]
+fn spring_build_consts(cfg: SpringCfg4, fps: u32) -> SpringConsts4 {
+    let c = cfg.damping * Q24_FROM_Q16;
+    let m = cfg.mass * Q24_FROM_Q16;
+    let k = cfg.stiffness * Q24_FROM_Q16;
+    if m <= 0 || k <= 0 || fps == 0 || c < 0 {
+        return zero_consts();
+    }
+    let km = mul_q24(k, m);
+    let sqkm = sqrt_q24(km);
+    let zeta = if sqkm > 0 { div_q24(c, 2 * sqkm) } else { 0 };
+    let omega0 = sqrt_q24(div_q24(k, m));
+    let omin = clamp_i64(ONE_Q24 - mul_q24(zeta, zeta), 0, ONE_Q24);
+    let omega1 = mul_q24(omega0, sqrt_q24(omin));
+    let step_ms = spring_step_ms(fps);
+    let t = (step_ms + 500) / 1000;
+    let w1t = mul_q24(omega1, t);
+    let (sin1, cos1) = sin_cos_q24(w1t);
+    let env = exp_q24(-mul_q24(mul_q24(zeta, omega0), t));
+    let env_c = exp_q24(-mul_q24(omega0, t));
+    SpringConsts4 {
+        zeta,
+        omega0,
+        omega1,
+        sin1,
+        cos1,
+        env,
+        env_c,
+        step_ms,
+        under: zeta < ONE_Q24,
+        valid: true,
+    }
+}
+
+#[total]
+fn under_step(current: i64, velocity: i64, t: i64, sin1: i64, cos1: i64, env: i64, cn: SpringConsts4) -> (i64, i64) {
+    let v0 = -velocity;
+    let x0 = ONE_Q24 - current;
+    let zo = mul_q24(cn.zeta, cn.omega0);
+    let a = v0 + mul_q24(zo, x0);
+    let b = if cn.omega1 != 0 { div_q24(a, cn.omega1) } else { 0 };
+    let frag1 = mul_q24(env, mul_q24(sin1, b) + mul_q24(x0, cos1));
+    let pos = ONE_Q24 - frag1;
+    let inner = mul_q24(cos1, a) - mul_q24(mul_q24(cn.omega1, x0), sin1);
+    let vel = mul_q24(zo, frag1) - mul_q24(env, inner);
+    (pos, vel)
+}
+
+#[total]
+fn critical_step(current: i64, velocity: i64, t: i64, env_c: i64, cn: SpringConsts4) -> (i64, i64) {
+    let v0 = -velocity;
+    let x0 = ONE_Q24 - current;
+    let w0x = mul_q24(cn.omega0, x0);
+    let pos = ONE_Q24 - mul_q24(env_c, x0 + mul_q24(v0 + w0x, t));
+    let tw0 = mul_q24(t, cn.omega0) - ONE_Q24;
+    let tt = mul_q24(t, x0);
+    let w02 = mul_q24(cn.omega0, cn.omega0);
+    let vel = mul_q24(env_c, mul_q24(v0, tw0) + mul_q24(tt, w02));
+    (pos, vel)
+}
+
+#[total]
+fn advance_step(current: i64, velocity: i64, cn: SpringConsts4, dt_ms: i64) -> (i64, i64) {
+    if !cn.valid {
+        return (current, velocity);
+    }
+    let t = (dt_ms + 500) / 1000;
+    let mut sin1 = cn.sin1;
+    let mut cos1 = cn.cos1;
+    let mut env = cn.env;
+    let mut env_c = cn.env_c;
+    if dt_ms != cn.step_ms {
+        let (s, c) = sin_cos_q24(mul_q24(cn.omega1, t));
+        sin1 = s;
+        cos1 = c;
+        env = exp_q24(-mul_q24(mul_q24(cn.zeta, cn.omega0), t));
+        env_c = exp_q24(-mul_q24(cn.omega0, t));
+    }
+    let up = under_step(current, velocity, t, sin1, cos1, env, cn);
+    let cp = critical_step(current, velocity, t, env_c, cn);
+    if cn.under {
+        up
+    } else {
+        cp
+    }
+}
+
+#[total]
+pub fn spring_state_at_q24(frame_q24: i64, fps: u32, cfg: SpringCfg4) -> (i64, i64) {
+    let cn = spring_build_consts(cfg, fps);
+    if !cn.valid {
+        return (0, 0);
+    }
+    let fc = if frame_q24 > 0 { frame_q24 } else { 0 };
+    let floors = fc / ONE_Q24;
+    let mut cur: i64 = 0;
+    let mut vel: i64 = 0;
+    let mut f: i64 = 1;
+    while f <= floors {
+        let (nc, nv) = advance_step(cur, vel, cn, cn.step_ms);
+        cur = nc;
+        vel = nv;
+        f += 1;
+    }
+    let rem = fc - floors * ONE_Q24;
+    if rem > 0 && fps > 0 {
+        let mut dt = (rem * 1000) / (fps as i64);
+        if dt > 64 * ONE_Q24 {
+            dt = 64 * ONE_Q24;
+        }
+        let (nc, nv) = advance_step(cur, vel, cn, dt);
+        cur = nc;
+        vel = nv;
+    }
+    (cur, vel)
+}
+
+#[total]
+fn measure_tail(
+    cur_in: i64,
+    vel_in: i64,
+    cn: SpringConsts4,
+    threshold: i64,
+    frame_in: u32,
+    finished_in: u32,
+    max_iters: u32,
+) -> u32 {
+    let mut cur = cur_in;
+    let mut vel = vel_in;
+    let mut frame = frame_in;
+    let mut finished = finished_in;
+    let mut i: u32 = 0;
+    while i < 20 {
+        if frame >= max_iters {
+            return max_iters;
+        }
+        frame += 1;
+        let (nc, nv) = advance_step(cur, vel, cn, cn.step_ms);
+        cur = nc;
+        vel = nv;
+        let diff = abs_i64(cur - ONE_Q24);
+        if diff >= threshold {
+            i = 0;
+            finished = frame + 1;
+        }
+        i += 1;
+    }
+    finished
+}
+
+#[total]
+pub fn measure_spring_q16(fps: u32, cfg: SpringCfg4, max_iters: u32) -> u32 {
+    if fps == 0 || max_iters == 0 {
+        return 0;
+    }
+    let threshold = cfg.duration_rest_threshold * Q24_FROM_Q16;
+    if threshold == 0 {
+        return max_iters;
+    }
+    if threshold == ONE_Q24 {
+        return 0;
+    }
+    let cn = spring_build_consts(cfg, fps);
+    if !cn.valid {
+        return 0;
+    }
+    let mut cur: i64 = 0;
+    let mut vel: i64 = 0;
+    let mut frame: u32 = 0;
+    let mut diff = abs_i64(cur - ONE_Q24);
+    while diff >= threshold {
+        if frame >= max_iters {
+            return max_iters;
+        }
+        frame += 1;
+        let (nc, nv) = advance_step(cur, vel, cn, cn.step_ms);
+        cur = nc;
+        vel = nv;
+        diff = abs_i64(cur - ONE_Q24);
+    }
+    measure_tail(cur, vel, cn, threshold, frame, frame, max_iters)
+}
+
+#[total]
+fn map_spring_frame(cfg: SpringCfg4, natural: u32, frame_q16: i64) -> (i64, bool) {
+    let dur = cfg.duration_in_frames;
+    let needs = cfg.reverse || dur > 0;
+    let nat_frames = if needs { natural as i64 } else { 0 };
+    let frame24 = frame_q16 * Q24_FROM_Q16;
+    let rev = if cfg.reverse {
+        let span = if dur > 0 { dur as i64 } else { nat_frames };
+        span * ONE_Q24 - frame24
+    } else {
+        frame24
+    };
+    let delay24 = (cfg.delay as i64) * ONE_Q24;
+    let dp = if cfg.reverse { rev + delay24 } else { rev - delay24 };
+    let dproc = if dur > 0 {
+        if nat_frames <= 0 {
+            0
+        } else {
+            (dp * nat_frames) / (dur as i64)
+        }
+    } else {
+        dp
+    };
+    if dur > 0 && dp > (dur as i64) * ONE_Q24 {
+        return (0, true);
+    }
+    (dproc, false)
+}
+
+#[total]
+pub fn spring_q16(frame_q16: i64, fps: u32, cfg: SpringCfg4) -> i64 {
+    let needs = cfg.reverse || cfg.duration_in_frames > 0;
+    let natural = if needs {
+        measure_spring_q16(fps, cfg, 100000)
+    } else {
+        0
+    };
+    let (dproc, early_to) = map_spring_frame(cfg, natural, frame_q16);
+    if early_to {
+        return cfg.to;
+    }
+    let (spr, _vel) = spring_state_at_q24(dproc, fps, cfg);
+    let inner = if cfg.overshoot_clamping && spr > ONE_Q24 {
+        ONE_Q24
+    } else {
+        spr
+    };
+    if cfg.from == 0 && cfg.to == SCALE_Q16 {
+        return q24_to_q16(inner);
+    }
+    let from24 = cfg.from * Q24_FROM_Q16;
+    let to24 = cfg.to * Q24_FROM_Q16;
+    q24_to_q16(from24 + mul_q24(to24 - from24, inner))
+}

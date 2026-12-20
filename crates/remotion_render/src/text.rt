@@ -1,0 +1,452 @@
+use crate::canvas::Canvas;
+use crate::color::Rgba;
+use crate::shapes::draw_rect;
+
+const FONT_UPPER: &[u64; 26] = &[
+    0x1111111F11110E, // A
+    0x1E11111E11111E, // B
+    0x0E11101010110E, // C
+    0x1C12111111121C, // D
+    0x1F10101E10101F, // E
+    0x1010101E10101F, // F
+    0x0E11111710110E, // G
+    0x1111111F111111, // H
+    0x0E04040404040E, // I
+    0x0C121202020207, // J
+    0x11121418141211, // K
+    0x1F101010101010, // L
+    0x11111115151B11, // M
+    0x11111113151911, // N
+    0x0E11111111110E, // O
+    0x1010101E11111E, // P
+    0x0D12151111110E, // Q
+    0x1112141E11111E, // R
+    0x1E01010E10100F, // S
+    0x0404040404041F, // T
+    0x0E111111111111, // U
+    0x040A1111111111, // V
+    0x111B1515111111, // W
+    0x11110A040A1111, // X
+    0x040404040A1111, // Y
+    0x1F10080402011F, // Z
+];
+
+const FONT_DIGITS: &[u64; 10] = &[
+    0x0E11191513110E, // 0
+    0x0E040404040C04, // 1
+    0x1F10080601110E, // 2
+    0x1E01010E01011E, // 3
+    0x02021F120A0602, // 4
+    0x0E1101011E101F, // 5
+    0x0E1111111E100E, // 6
+    0x0808080402011F, // 7
+    0x0E11110E11110E, // 8
+    0x0E01010F11110E, // 9
+];
+
+#[total]
+fn glyph_symbol(ch: u8) -> u64 {
+    if ch == 45 {
+        0x0000001F000000 // '-'
+    } else if ch == 58 {
+        0x00040400040400 // ':'
+    } else if ch == 46 {
+        0x0C0C0000000000 // '.'
+    } else if ch == 47 {
+        0x10080804020201 // '/'
+    } else if ch == 33 {
+        0x04000404040404 // '!'
+    } else if ch == 43 {
+        0x0004041F040400 // '+'
+    } else if ch == 37 {
+        0x130B0804021A19 // '%'
+    } else if ch == 95 {
+        0x1F000000000000 // '_'
+    } else {
+        0
+    }
+}
+
+#[total]
+fn glyph_bitmap(ch: u8) -> u64 {
+    if ch >= 65 && ch <= 90 {
+        FONT_UPPER[(ch - 65) as usize]
+    } else if ch >= 97 && ch <= 122 {
+        FONT_UPPER[(ch - 97) as usize]
+    } else if ch >= 48 && ch <= 57 {
+        FONT_DIGITS[(ch - 48) as usize]
+    } else {
+        glyph_symbol(ch)
+    }
+}
+
+#[total]
+pub fn draw_char(canvas: &mut Canvas<'_>, ch: u8, x: i32, y: i32, scale: i32, color: Rgba) {
+    if scale <= 0 || color.a == 0 {
+        return;
+    }
+    let bits = glyph_bitmap(ch);
+    if bits == 0 {
+        return;
+    }
+    let mut row: i32 = 0;
+    while row < 7 {
+        let row_bits = (bits >> ((row as u64) * 8)) & 0x1F;
+        if row_bits != 0 {
+            let mut col: i32 = 0;
+            while col < 5 {
+                let mask = 1u64 << ((4 - col) as u64);
+                if (row_bits & mask) != 0 {
+                    draw_rect(canvas, x + col * scale, y + row * scale, scale, scale, color);
+                }
+                col += 1;
+            }
+        }
+        row += 1;
+    }
+}
+
+#[total]
+pub fn measure_text_width(len: usize, scale: i32) -> i32 {
+    if len == 0 || scale <= 0 {
+        return 0;
+    }
+    ((len as i32) * 6 - 1) * scale
+}
+
+#[total]
+pub fn draw_text(canvas: &mut Canvas<'_>, text: &[u8], x: i32, y: i32, scale: i32, color: Rgba) {
+    if scale <= 0 || color.a == 0 {
+        return;
+    }
+    let advance = 6 * scale;
+    let mut i: usize = 0;
+    let mut cx = x;
+    while i < text.len() {
+        draw_char(canvas, text[i], cx, y, scale, color);
+        cx += advance;
+        i += 1;
+    }
+}
+
+#[total]
+pub fn draw_text_centered(
+    canvas: &mut Canvas<'_>,
+    text: &[u8],
+    cx: i32,
+    y: i32,
+    scale: i32,
+    color: Rgba,
+) {
+    let w = measure_text_width(text.len(), scale);
+    draw_text(canvas, text, cx - w / 2, y, scale, color);
+}
+
+#[total]
+pub fn draw_u32(canvas: &mut Canvas<'_>, val: u32, x: i32, y: i32, scale: i32, color: Rgba) {
+    if scale <= 0 || color.a == 0 {
+        return;
+    }
+    let mut buf: [u8; 10] = [48; 10];
+    let mut n = val;
+    let mut pos: usize = 10;
+    if n == 0 {
+        pos = 9;
+        buf[9] = 48;
+    } else {
+        while n > 0 && pos > 0 {
+            pos -= 1;
+            buf[pos] = 48 + ((n % 10) as u8);
+            n /= 10;
+        }
+    }
+    let advance = 6 * scale;
+    let mut i = pos;
+    let mut cx = x;
+    while i < 10 {
+        draw_char(canvas, buf[i], cx, y, scale, color);
+        cx += advance;
+        i += 1;
+    }
+}
+
+#[total]
+pub fn draw_text_shadow(
+    canvas: &mut Canvas<'_>,
+    text: &[u8],
+    x: i32,
+    y: i32,
+    scale: i32,
+    color: Rgba,
+    shadow: Rgba,
+) {
+    if scale <= 0 {
+        return;
+    }
+    draw_text(canvas, text, x + scale, y + scale, scale, shadow);
+    draw_text(canvas, text, x, y, scale, color);
+}
+
+#[total]
+pub fn draw_text_centered_shadow(
+    canvas: &mut Canvas<'_>,
+    text: &[u8],
+    cx: i32,
+    y: i32,
+    scale: i32,
+    color: Rgba,
+    shadow: Rgba,
+) {
+    let w = measure_text_width(text.len(), scale);
+    draw_text_shadow(canvas, text, cx - w / 2, y, scale, color, shadow);
+}
+
+#[total]
+pub fn fit_text_scale(text_len: usize, max_width: i32, max_scale: i32) -> i32 {
+    if max_scale <= 1 {
+        return 1;
+    }
+    if text_len == 0 {
+        return if max_width >= 0 { max_scale } else { 1 };
+    }
+    if max_width <= 0 {
+        return 1;
+    }
+    let base = (text_len as i64) * 6 - 1;
+    if base <= 0 {
+        return max_scale;
+    }
+    let fit = (max_width as i64) / base;
+    if fit <= 1 {
+        1
+    } else if fit >= (max_scale as i64) {
+        max_scale
+    } else {
+        fit as i32
+    }
+}
+
+#[total]
+fn glyph_bit(bits: u64, col: i32, row: i32) -> bool {
+    if col < 0 || col >= 5 || row < 0 || row >= 7 {
+        return false;
+    }
+    let row_bits = (bits >> ((row as u64) * 8)) & 0x1F;
+    (row_bits & (1u64 << ((4 - col) as u64))) != 0
+}
+
+#[total]
+fn draw_set_cell_smooth(
+    canvas: &mut Canvas<'_>,
+    bits: u64,
+    col: i32,
+    row: i32,
+    px: i32,
+    py: i32,
+    scale: i32,
+    color: Rgba,
+) {
+    let up = glyph_bit(bits, col, row - 1);
+    let dn = glyph_bit(bits, col, row + 1);
+    let lt = glyph_bit(bits, col - 1, row);
+    let rt = glyph_bit(bits, col + 1, row);
+    let corner_col = color.with_alpha((((color.a as u32) * 2) / 3) as u8);
+    let last = scale - 1;
+    let mut dy: i32 = 0;
+    while dy < scale {
+        let mut dx: i32 = 0;
+        while dx < scale {
+            let chamfer = (dx == 0 && dy == 0 && !up && !lt)
+                || (dx == last && dy == 0 && !up && !rt)
+                || (dx == 0 && dy == last && !dn && !lt)
+                || (dx == last && dy == last && !dn && !rt);
+            canvas.blend_pixel(px + dx, py + dy, if chamfer { corner_col } else { color });
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
+#[total]
+fn draw_empty_cell_aa(
+    canvas: &mut Canvas<'_>,
+    bits: u64,
+    col: i32,
+    row: i32,
+    px: i32,
+    py: i32,
+    scale: i32,
+    soft: Rgba,
+) {
+    let up = glyph_bit(bits, col, row - 1);
+    let dn = glyph_bit(bits, col, row + 1);
+    let lt = glyph_bit(bits, col - 1, row);
+    let rt = glyph_bit(bits, col + 1, row);
+    let last = scale - 1;
+    if up && lt {
+        canvas.blend_pixel(px, py, soft);
+    }
+    if up && rt {
+        canvas.blend_pixel(px + last, py, soft);
+    }
+    if dn && lt {
+        canvas.blend_pixel(px, py + last, soft);
+    }
+    if dn && rt {
+        canvas.blend_pixel(px + last, py + last, soft);
+    }
+}
+
+#[total]
+pub(crate) fn draw_char_smooth(
+    canvas: &mut Canvas<'_>,
+    ch: u8,
+    x: i32,
+    y: i32,
+    scale: i32,
+    color: Rgba,
+) {
+    if scale <= 0 || color.a == 0 {
+        return;
+    }
+    if scale < 2 {
+        draw_char(canvas, ch, x, y, scale, color);
+        return;
+    }
+    let bits = glyph_bitmap(ch);
+    if bits == 0 {
+        return;
+    }
+    let soft = color.with_alpha(color.a / 2);
+    let mut row: i32 = 0;
+    while row < 7 {
+        let mut col: i32 = 0;
+        while col < 5 {
+            let px = x + col * scale;
+            let py = y + row * scale;
+            if glyph_bit(bits, col, row) {
+                draw_set_cell_smooth(canvas, bits, col, row, px, py, scale, color);
+            } else {
+                draw_empty_cell_aa(canvas, bits, col, row, px, py, scale, soft);
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+}
+
+#[total]
+pub fn draw_text_smooth(
+    canvas: &mut Canvas<'_>,
+    text: &[u8],
+    x: i32,
+    y: i32,
+    scale: i32,
+    color: Rgba,
+) {
+    if scale <= 0 || color.a == 0 {
+        return;
+    }
+    let advance = 6 * scale;
+    let mut i: usize = 0;
+    let mut cx = x;
+    while i < text.len() {
+        draw_char_smooth(canvas, text[i], cx, y, scale, color);
+        cx += advance;
+        i += 1;
+    }
+}
+
+#[total]
+pub fn draw_text_centered_smooth(
+    canvas: &mut Canvas<'_>,
+    text: &[u8],
+    cx: i32,
+    y: i32,
+    scale: i32,
+    color: Rgba,
+    shadow: Rgba,
+) {
+    if scale <= 0 {
+        return;
+    }
+    let w = measure_text_width(text.len(), scale);
+    let x = cx - w / 2;
+    if shadow.a > 0 {
+        draw_text_smooth(canvas, text, x + scale, y + scale, scale, shadow);
+    }
+    draw_text_smooth(canvas, text, x, y, scale, color);
+}
+
+#[total]
+fn find_wrap_end(text: &[u8], start: usize, max_chars: usize) -> usize {
+    let rem = text.len() - start;
+    if rem <= max_chars {
+        return text.len();
+    }
+    let limit = start + max_chars;
+    if limit < text.len() && text[limit] == b' ' {
+        return limit;
+    }
+    let mut k = limit;
+    while k > start {
+        if text[k - 1] == b' ' {
+            let mut end = k - 1;
+            while end > start && text[end - 1] == b' ' {
+                end -= 1;
+            }
+            if end > start {
+                return end;
+            }
+            break;
+        }
+        k -= 1;
+    }
+    limit
+}
+
+#[total]
+fn skip_spaces(text: &[u8], mut pos: usize) -> usize {
+    while pos < text.len() && text[pos] == b' ' {
+        pos += 1;
+    }
+    pos
+}
+
+#[total]
+pub fn draw_text_wrapped(
+    canvas: &mut Canvas<'_>,
+    text: &[u8],
+    x: i32,
+    y: i32,
+    max_width: i32,
+    scale: i32,
+    line_gap: i32,
+    color: Rgba,
+) -> i32 {
+    if text.len() == 0 || scale <= 0 || max_width <= 0 {
+        return 0;
+    }
+    let raw_max = ((max_width as i64) + (scale as i64)) / (6 * (scale as i64));
+    let max_chars = if raw_max < 1 { 1 } else { raw_max as usize };
+    let gap = if line_gap > 0 { line_gap } else { 0 };
+    let line_h = 7 * scale;
+    let step_y = line_h + gap;
+    let mut pos: usize = 0;
+    let mut cur_y = y;
+    let mut lines: i32 = 0;
+    while pos < text.len() {
+        let end = find_wrap_end(text, pos, max_chars);
+        let slice = text.split_at(pos).1.split_at(end - pos).0;
+        if color.a > 0 {
+            draw_text_smooth(canvas, slice, x, cur_y, scale, color);
+        }
+        pos = skip_spaces(text, end);
+        lines += 1;
+        cur_y += step_y;
+    }
+    if lines == 0 { 0 } else { lines * line_h + (lines - 1) * gap }
+}
+
+
+

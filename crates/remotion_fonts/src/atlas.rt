@@ -1,0 +1,123 @@
+//! Shelf-packed glyph atlas placement + `(font_id, gid, size_bucket)` bitmap
+//! cache key helpers (all integer, no heap allocation inside the kernels).
+
+#[derive(Copy, Clone)]
+pub struct AtlasState {
+    pub atlas_w: i64,
+    pub atlas_h: i64,
+    pub shelf_x: i64,
+    pub shelf_y: i64,
+    pub shelf_h: i64,
+    pub pad: i64,
+    pub ok: bool,
+}
+
+#[derive(Copy, Clone)]
+pub struct AtlasPlacement {
+    pub x: i64,
+    pub y: i64,
+    pub state: AtlasState,
+    pub ok: bool,
+}
+
+#[total]
+pub fn atlas_new(atlas_w: i64, atlas_h: i64, pad: i64) -> AtlasState {
+    let p = if pad < 0 { 0 } else { pad };
+    let ok = atlas_w > 0 && atlas_h > 0;
+    AtlasState { atlas_w, atlas_h, shelf_x: 0, shelf_y: 0, shelf_h: 0, pad: p, ok }
+}
+
+/// Places a `w x h` rectangle on the current shelf or opens a new shelf row.
+/// Returns the placement and the advanced state; `ok == false` (with `x = y =
+/// -1`) when the atlas cannot fit the rectangle.
+#[total]
+pub fn atlas_place(st: AtlasState, w: i64, h: i64) -> AtlasPlacement {
+    if !st.ok || w <= 0 || h <= 0 || w > st.atlas_w || h > st.atlas_h {
+        return AtlasPlacement { x: -1, y: -1, state: st, ok: false };
+    }
+    let mut s = st;
+    if s.shelf_x > 0 && s.shelf_x + w > s.atlas_w {
+        s.shelf_y = s.shelf_y + s.shelf_h + s.pad;
+        s.shelf_x = 0;
+        s.shelf_h = 0;
+    }
+    if s.shelf_y + h > s.atlas_h {
+        return AtlasPlacement { x: -1, y: -1, state: s, ok: false };
+    }
+    let px = s.shelf_x;
+    let py = s.shelf_y;
+    s.shelf_x = s.shelf_x + w + s.pad;
+    if h > s.shelf_h {
+        s.shelf_h = h;
+    }
+    AtlasPlacement { x: px, y: py, state: s, ok: true }
+}
+
+/// Packs `count` rectangles (sizes in `rects_w`/`rects_h`) into a fixed
+/// `atlas_w x atlas_h` atlas, writing top-left corners into `out_x`/`out_y`.
+#[total]
+pub fn atlas_pack_rects(
+    rects_w: &[i64], rects_h: &[i64], count: u32,
+    atlas_w: i64, atlas_h: i64, pad: i64,
+    out_x: &mut [i64], out_y: &mut [i64],
+) -> bool {
+    if (count as usize) > rects_w.len() || (count as usize) > rects_h.len() {
+        return false;
+    }
+    if (count as usize) > out_x.len() || (count as usize) > out_y.len() {
+        return false;
+    }
+    let mut st = atlas_new(atlas_w, atlas_h, pad);
+    let mut i: u32 = 0;
+    while i < count {
+        let pl = atlas_place(st, rects_w[i as usize], rects_h[i as usize]);
+        if !pl.ok {
+            return false;
+        }
+        out_x[i as usize] = pl.x;
+        out_y[i as usize] = pl.y;
+        st = pl.state;
+        i += 1;
+    }
+    true
+}
+
+/// Stable cache key packing `(font_id, gid, size_bucket)` into 64 bits.
+#[total]
+pub fn atlas_cache_key(font_id: u32, gid: u32, size_bucket: u32) -> u64 {
+    let f = (font_id as u64) & 65535;
+    let g = (gid as u64) & 65535;
+    let s = (size_bucket as u64) & 65535;
+    (f << 48) | (g << 16) | s
+}
+
+/// Returns the cached slot index for `key`, or `-1` when absent.
+#[total]
+pub fn atlas_cache_find(keys: &[u64], count: u32, key: u64) -> i64 {
+    let n = if (count as usize) > keys.len() { keys.len() } else { count as usize };
+    let mut i: usize = 0;
+    while i < n {
+        if keys[i] == key {
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+/// Appends `(key, x, y)` to the cache slot arrays; returns the new count
+/// (unchanged when capacity is exhausted).
+#[total]
+pub fn atlas_cache_insert(
+    keys: &mut [u64], xs: &mut [i64], ys: &mut [i64],
+    count: u32, key: u64, x: i64, y: i64,
+) -> u32 {
+    let idx = count as usize;
+    if idx >= keys.len() || idx >= xs.len() || idx >= ys.len() {
+        return count;
+    }
+    keys[idx] = key;
+    xs[idx] = x;
+    ys[idx] = y;
+    count + 1
+}

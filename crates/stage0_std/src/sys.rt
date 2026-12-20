@@ -1,0 +1,113 @@
+//! Thin syscall wrappers limited to `stage0`'s built-in system-call whitelist.
+
+use crate::io::Errno;
+
+pub const AT_FDCWD: u32 = 0xFFFF_FF9C;
+pub const O_RDONLY: u32 = 0;
+pub const O_DIRECTORY: u32 = 65536;
+pub const O_NOFOLLOW: u32 = 131072;
+pub const ELOOP_CODE: i32 = 40;
+pub const EINTR_CODE: i32 = 4;
+pub const ENAMETOOLONG_CODE: i32 = 36;
+pub const EINVAL_CODE: i32 = 22;
+pub const PATH_ESCAPE_CODE: i32 = 1001;
+
+#[system_call = "openat"]
+unsafe fn sys_openat(
+    dirfd: u32,
+    path: *const u8,
+    flags: u32,
+    mode: u32,
+    path_size: usize,
+) -> isize;
+
+#[system_call = "close"]
+unsafe fn sys_close(fd: u32) -> isize;
+
+#[system_call = "fstat"]
+unsafe fn sys_fstat(fd: u32, buf: *mut u8) -> isize;
+
+#[system_call = "pread64"]
+unsafe fn sys_pread64(fd: u32, buf: *mut u8, size: usize, offset: usize) -> isize;
+
+#[system_call = "lseek"]
+unsafe fn sys_lseek(fd: u32, offset: usize, origin: u32) -> isize;
+
+pub fn openat_nul(dirfd: u32, path_nul: &[u8], flags: u32) -> Result<u32, Errno> {
+    if path_nul.len() == 0 || path_nul.len() > 4096 {
+        return Err(Errno { code: ENAMETOOLONG_CODE });
+    }
+    let len = path_nul.len();
+    let res = unsafe { sys_openat(dirfd, path_nul.as_ptr(), flags, 0, len) };
+    if res < 0 {
+        Err(Errno { code: (-res) as i32 })
+    } else {
+        Ok(res as u32)
+    }
+}
+
+pub fn close_fd(fd: u32) {
+    let _ = unsafe { sys_close(fd) };
+}
+
+pub fn fstat_fd(fd: u32, buf: &mut [u8]) -> Result<(), Errno> {
+    if buf.len() < 144 {
+        return Err(Errno { code: EINVAL_CODE });
+    }
+    let res = unsafe { sys_fstat(fd, buf.as_mut_ptr()) };
+    if res < 0 {
+        Err(Errno { code: (-res) as i32 })
+    } else {
+        Ok(())
+    }
+}
+
+pub fn pread_at(fd: u32, out: &mut [u8], offset: usize) -> Result<usize, Errno> {
+    let len = out.len();
+    if len == 0 {
+        return Ok(0);
+    }
+    let res = unsafe { sys_pread64(fd, out.as_mut_ptr(), len, offset) };
+    if res < 0 {
+        Err(Errno { code: (-res) as i32 })
+    } else {
+        Ok(res as usize)
+    }
+}
+
+pub fn lseek_set(fd: u32) -> Result<usize, Errno> {
+    let res = unsafe { sys_lseek(fd, 0, 0) };
+    if res < 0 {
+        Err(Errno { code: (-res) as i32 })
+    } else {
+        Ok(res as usize)
+    }
+}
+
+#[total]
+pub fn read_u32_le(b: &[u8], off: usize) -> u32 {
+    if off + 4 > b.len() {
+        return 0;
+    }
+    let b0 = b[off] as u32;
+    let b1 = (b[off + 1] as u32) * 256;
+    let b2 = (b[off + 2] as u32) * 65536;
+    let b3 = (b[off + 3] as u32) * 16777216;
+    b0 + b1 + b2 + b3
+}
+
+#[total]
+pub fn read_u64_le(b: &[u8], off: usize) -> u64 {
+    if off + 8 > b.len() {
+        return 0;
+    }
+    let mut v: u64 = 0;
+    let mut mul: u64 = 1;
+    let mut i: usize = 0;
+    while i < 8 {
+        v += (b[off + i] as u64) * mul;
+        mul *= 256;
+        i += 1;
+    }
+    v
+}

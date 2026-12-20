@@ -1,0 +1,31 @@
+-- Crate-level formal specifications for remotion_animate (Q16.16 fixed-point animation).
+
+from RattleGenerated.Prelude use
+    cond, leb, ltb, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+
+abbrev pub SCALE : ℕ
+SCALE = 65536
+
+abbrev pub clamp_nat : ℕ → ℕ → ℕ → ℕ
+clamp_nat x lo hi = cond (ltb x lo) lo (cond (ltb hi x) hi x)
+
+abbrev pub lerp_nat : ℕ → ℕ → ℕ → ℕ
+lerp_nat a b t = a + (b - a) * t / SCALE
+
+abbrev pub ease_quad_in : ℕ → ℕ
+ease_quad_in t = t * t / SCALE
+
+abbrev pub ease_quad_out : ℕ → ℕ
+ease_quad_out t = SCALE - (SCALE - t) * (SCALE - t) / SCALE
+
+abbrev pub ease_cubic_in : ℕ → ℕ
+ease_cubic_in t = (t * t / SCALE) * t / SCALE
+
+abbrev pub ease_smoothstep : ℕ → ℕ
+ease_smoothstep t = (t * t / SCALE) * (3 * SCALE - 2 * t) / SCALE
+
+abbrev pub interp_channel : ℕ → ℕ → ℕ → ℕ
+interp_channel a b t = (a * (SCALE - t) + b * t) / SCALE
+
+abbrev pub spring_clamp : ℕ → ℕ
+spring_clamp x = cond (leb x SCALE) x SCALE

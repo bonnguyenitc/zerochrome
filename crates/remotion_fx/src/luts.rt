@@ -1,0 +1,171 @@
+//! Pure integer filmic LUT color grading presets and smooth radial vignette.
+
+use remotion_animate::fixed::clamp_i64;
+use remotion_render::canvas::Canvas;
+
+#[derive(Copy, Clone)]
+pub enum LutPreset {
+    None,
+    CinematicTealOrange,
+    LinearDark,
+    CyberNeon,
+    WarmFilm,
+    NoirMono,
+}
+
+#[total]
+fn clamp_u8_i64(v: i64) -> u8 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+#[total]
+fn s_curve(v: i64, pct: i64) -> i64 {
+    let vc = clamp_i64(v, 0, 255);
+    let sc = (vc * vc * (765 - 2 * vc)) / 65025;
+    vc + ((sc - vc) * pct) / 100
+}
+
+#[total]
+fn luma_u8(r: i64, g: i64, b: i64) -> i64 {
+    (r * 77 + g * 150 + b * 29) / 256
+}
+
+#[total]
+fn grade_teal_orange(r: i64, g: i64, b: i64) -> (u8, u8, u8) {
+    let sr = s_curve(r, 42);
+    let sg = s_curve(g, 42);
+    let sb = s_curve(b, 42);
+    let l = luma_u8(sr, sg, sb);
+    let sh = 255 - l;
+    let hi = l;
+    let nr = sr - (sh * 18) / 255 + (hi * 24) / 255;
+    let ng = sg + (sh * 8) / 255 + (hi * 8) / 255;
+    let nb = sb + (sh * 22) / 255 - (hi * 22) / 255;
+    (clamp_u8_i64(nr), clamp_u8_i64(ng), clamp_u8_i64(nb))
+}
+
+#[total]
+fn grade_linear_dark(r: i64, g: i64, b: i64) -> (u8, u8, u8) {
+    let sr = s_curve(r, 34);
+    let sg = s_curve(g, 34);
+    let sb = s_curve(b, 34);
+    let l = luma_u8(sr, sg, sb);
+    let sh = 255 - l;
+    let nr = (sr * 96) / 100 - (sh * 6) / 255;
+    let ng = (sg * 98) / 100 + (sh * 2) / 255;
+    let nb = (sb * 102) / 100 + (sh * 12) / 255;
+    (clamp_u8_i64(nr), clamp_u8_i64(ng), clamp_u8_i64(nb))
+}
+
+#[total]
+fn grade_cyber_neon(r: i64, g: i64, b: i64) -> (u8, u8, u8) {
+    let sr = s_curve(r, 52);
+    let sg = s_curve(g, 52);
+    let sb = s_curve(b, 52);
+    let l = luma_u8(sr, sg, sb);
+    let cr = l + ((sr - l) * 130) / 100;
+    let cg = l + ((sg - l) * 125) / 100;
+    let cb = l + ((sb - l) * 135) / 100;
+    let sh = 255 - l;
+    let nr = cr + (sh * 14) / 255 + (l * 10) / 255;
+    let ng = cg - (sh * 10) / 255 + (l * 14) / 255;
+    let nb = cb + (sh * 24) / 255 + (l * 12) / 255;
+    (clamp_u8_i64(nr), clamp_u8_i64(ng), clamp_u8_i64(nb))
+}
+
+#[total]
+fn grade_warm_film(r: i64, g: i64, b: i64) -> (u8, u8, u8) {
+    let sr = 10 + (s_curve(r, 28) * 245) / 255;
+    let sg = 8 + (s_curve(g, 28) * 247) / 255;
+    let sb = 6 + (s_curve(b, 28) * 244) / 255;
+    let l = luma_u8(sr, sg, sb);
+    let nr = sr + (l * 18) / 255 + 4;
+    let ng = sg + (l * 8) / 255;
+    let nb = sb - (l * 14) / 255;
+    (clamp_u8_i64(nr), clamp_u8_i64(ng), clamp_u8_i64(nb))
+}
+
+#[total]
+fn grade_noir_mono(r: i64, g: i64, b: i64) -> (u8, u8, u8) {
+    let l = (r * 90 + g * 135 + b * 31) / 256;
+    let c = s_curve(l, 64);
+    let mid = 255 - if c > 128 { (c - 128) * 2 } else { (128 - c) * 2 };
+    let nr = c - (mid * 3) / 255;
+    let ng = c;
+    let nb = c + (mid * 6) / 255;
+    (clamp_u8_i64(nr), clamp_u8_i64(ng), clamp_u8_i64(nb))
+}
+
+#[total]
+pub fn grade_pixel(r: u8, g: u8, b: u8, preset: LutPreset) -> (u8, u8, u8) {
+    let ri = r as i64;
+    let gi = g as i64;
+    let bi = b as i64;
+    match preset {
+        LutPreset::None => (r, g, b),
+        LutPreset::CinematicTealOrange => grade_teal_orange(ri, gi, bi),
+        LutPreset::LinearDark => grade_linear_dark(ri, gi, bi),
+        LutPreset::CyberNeon => grade_cyber_neon(ri, gi, bi),
+        LutPreset::WarmFilm => grade_warm_film(ri, gi, bi),
+        LutPreset::NoirMono => grade_noir_mono(ri, gi, bi),
+    }
+}
+
+#[total]
+fn vignette_factor(px: i64, py: i64, cx: i64, cy: i64, rx: i64, ry: i64, vig: i64) -> i64 {
+    if vig <= 0 || rx <= 0 || ry <= 0 {
+        return 255;
+    }
+    let nx = ((px - cx) * 256) / rx;
+    let ny = ((py - cy) * 256) / ry;
+    let d2 = (nx * nx + ny * ny) / 256;
+    if d2 <= 64 {
+        return 255;
+    }
+    let excess = clamp_i64(d2 - 64, 0, 448);
+    let dark = (excess * vig * 255) / 44800;
+    clamp_i64(255 - dark, 0, 255)
+}
+
+#[total]
+pub fn apply_lut_and_vignette(canvas: &mut Canvas<'_>, preset: LutPreset, vignette_pct: u32) {
+    if canvas.width == 0 || canvas.height == 0 {
+        return;
+    }
+    let w = canvas.width as i64;
+    let h = canvas.height as i64;
+    let cx = w / 2;
+    let cy = h / 2;
+    let rx = if cx < 1 { 1 } else { cx };
+    let ry = if cy < 1 { 1 } else { cy };
+    let vig = if vignette_pct > 100 { 100 } else { vignette_pct as i64 };
+    let plen = canvas.pixels.len();
+    let mut py: i64 = 0;
+    while py < h {
+        let row_base = (py as usize) * (canvas.width as usize) * 3;
+        let mut px: i64 = 0;
+        while px < w {
+            let idx = row_base + (px as usize) * 3;
+            if idx + 2 < plen {
+                let (gr, gg, gb) = grade_pixel(
+                    canvas.pixels[idx],
+                    canvas.pixels[idx + 1],
+                    canvas.pixels[idx + 2],
+                    preset,
+                );
+                let f = vignette_factor(px, py, cx, cy, rx, ry, vig);
+                canvas.pixels[idx] = (((gr as i64) * f) / 255) as u8;
+                canvas.pixels[idx + 1] = (((gg as i64) * f) / 255) as u8;
+                canvas.pixels[idx + 2] = (((gb as i64) * f) / 255) as u8;
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}

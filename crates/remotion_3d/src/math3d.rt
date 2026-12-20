@@ -1,0 +1,185 @@
+//! Deterministic Q16.16 fixed-point 3D vector math, rotations, and perspective projection.
+
+use remotion_animate::fixed::{SCALE, clamp_i64};
+use remotion_animate::trig::{sin_q16, cos_q16};
+
+const SAFE_MUL_LIM: i64 = 1_000_000_000;
+const NEAR_CLIP_Q16: i64 = 4096;
+
+#[derive(Copy, Clone)]
+pub struct Vec3 {
+    pub x: i64,
+    pub y: i64,
+    pub z: i64,
+}
+
+#[total]
+pub fn vec3(x: i64, y: i64, z: i64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+#[total]
+pub fn add3(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+#[total]
+pub fn sub3(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+#[total]
+fn mul_q16_safe(a: i64, b: i64) -> i64 {
+    let big_a = a > SAFE_MUL_LIM || a < -SAFE_MUL_LIM;
+    let big_b = b > SAFE_MUL_LIM || b < -SAFE_MUL_LIM;
+    if !big_a && !big_b {
+        (a * b) / SCALE
+    } else {
+        (a / 256) * (b / 256)
+    }
+}
+
+#[total]
+fn in_safe_range(v: Vec3) -> bool {
+    v.x <= SAFE_MUL_LIM
+        && v.x >= -SAFE_MUL_LIM
+        && v.y <= SAFE_MUL_LIM
+        && v.y >= -SAFE_MUL_LIM
+        && v.z <= SAFE_MUL_LIM
+        && v.z >= -SAFE_MUL_LIM
+}
+
+#[total]
+pub fn dot3(a: Vec3, b: Vec3) -> i64 {
+    if in_safe_range(a) && in_safe_range(b) {
+        (a.x * b.x + a.y * b.y + a.z * b.z) / SCALE
+    } else {
+        mul_q16_safe(a.x, b.x) + mul_q16_safe(a.y, b.y) + mul_q16_safe(a.z, b.z)
+    }
+}
+
+#[total]
+pub fn cross3(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: mul_q16_safe(a.y, b.z) - mul_q16_safe(a.z, b.y),
+        y: mul_q16_safe(a.z, b.x) - mul_q16_safe(a.x, b.z),
+        z: mul_q16_safe(a.x, b.y) - mul_q16_safe(a.y, b.x),
+    }
+}
+
+#[total]
+pub fn isqrt_u64(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let mut rem = n;
+    let mut res: u64 = 0;
+    let mut bit: u64 = 1u64 << 62;
+    while bit > rem {
+        bit = bit >> 2;
+    }
+    while bit != 0 {
+        if rem >= res + bit {
+            rem = rem - (res + bit);
+            res = (res >> 1) + bit;
+        } else {
+            res = res >> 1;
+        }
+        bit = bit >> 2;
+    }
+    res
+}
+
+#[total]
+fn abs_u64(v: i64) -> u64 {
+    if v >= 0 {
+        v as u64
+    } else if v <= -9_000_000_000_000_000_000 {
+        9_000_000_000_000_000_000u64
+    } else {
+        (-v) as u64
+    }
+}
+
+#[total]
+pub fn len3_q16(v: Vec3) -> i64 {
+    let ax = abs_u64(v.x);
+    let ay = abs_u64(v.y);
+    let az = abs_u64(v.z);
+    if ax <= 2_400_000_000 && ay <= 2_400_000_000 && az <= 2_400_000_000 {
+        isqrt_u64(ax * ax + ay * ay + az * az) as i64
+    } else {
+        let sx = ax >> 16;
+        let sy = ay >> 16;
+        let sz = az >> 16;
+        (isqrt_u64(sx * sx + sy * sy + sz * sz) << 16) as i64
+    }
+}
+
+#[total]
+pub fn normalize3(v: Vec3) -> Vec3 {
+    let len = len3_q16(v);
+    if len <= 0 {
+        return Vec3 { x: 0, y: 0, z: SCALE };
+    }
+    let mut vx = v.x;
+    let mut vy = v.y;
+    let mut vz = v.z;
+    let mut d = len;
+    while d > 100_000_000 {
+        vx /= 256;
+        vy /= 256;
+        vz /= 256;
+        d /= 256;
+    }
+    if d <= 0 {
+        return Vec3 { x: 0, y: 0, z: SCALE };
+    }
+    Vec3 {
+        x: (vx * SCALE) / d,
+        y: (vy * SCALE) / d,
+        z: (vz * SCALE) / d,
+    }
+}
+
+#[total]
+pub fn rotate_xyz(v: Vec3, rx_q16: i64, ry_q16: i64, rz_q16: i64) -> Vec3 {
+    let sx = sin_q16(rx_q16);
+    let cx = cos_q16(rx_q16);
+    let y1 = mul_q16_safe(v.y, cx) - mul_q16_safe(v.z, sx);
+    let z1 = mul_q16_safe(v.y, sx) + mul_q16_safe(v.z, cx);
+    let sy = sin_q16(ry_q16);
+    let cy = cos_q16(ry_q16);
+    let x2 = mul_q16_safe(v.x, cy) + mul_q16_safe(z1, sy);
+    let z2 = -mul_q16_safe(v.x, sy) + mul_q16_safe(z1, cy);
+    let sz = sin_q16(rz_q16);
+    let cz = cos_q16(rz_q16);
+    let x3 = mul_q16_safe(x2, cz) - mul_q16_safe(y1, sz);
+    let y3 = mul_q16_safe(x2, sz) + mul_q16_safe(y1, cz);
+    Vec3 { x: x3, y: y3, z: z2 }
+}
+
+#[total]
+fn proj_axis(coord: i64, focal: i64, denom: i64) -> i64 {
+    let big_c = coord > SAFE_MUL_LIM || coord < -SAFE_MUL_LIM;
+    let big_f = focal > SAFE_MUL_LIM || focal < -SAFE_MUL_LIM;
+    if !big_c && !big_f {
+        (coord * focal) / denom
+    } else {
+        let d = denom / 256;
+        if d <= 0 { 0 } else { ((coord / 256) * focal) / d }
+    }
+}
+
+#[total]
+pub fn project_point(v: Vec3, cx: i32, cy: i32, focal: i64, cam_z: i64) -> Option<(i32, i32)> {
+    let denom = v.z + cam_z;
+    if denom <= NEAR_CLIP_Q16 {
+        return None;
+    }
+    let sx = (cx as i64) + proj_axis(v.x, focal, denom);
+    let sy = (cy as i64) - proj_axis(v.y, focal, denom);
+    let px = clamp_i64(sx, -32768, 32767) as i32;
+    let py = clamp_i64(sy, -32768, 32767) as i32;
+    Some((px, py))
+}

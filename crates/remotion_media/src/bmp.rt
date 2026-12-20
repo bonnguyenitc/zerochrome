@@ -1,0 +1,189 @@
+use crate::video::{MaskShape, combine_alpha, mask_alpha};
+use remotion_render::{BlendMode, Canvas, Rgba};
+
+#[derive(Copy, Clone)]
+pub struct BmpHeader {
+    pub width: u32,
+    pub height: u32,
+    pub bpp: u16,
+    pub data_offset: usize,
+    pub top_down: bool,
+}
+
+#[total]
+fn read_u16_le(bytes: &[u8], off: usize) -> u16 {
+    if off + 1 >= bytes.len() {
+        return 0;
+    }
+    (bytes[off] as u16) | ((bytes[off + 1] as u16) << 8)
+}
+
+#[total]
+fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+    if off + 3 >= bytes.len() {
+        return 0;
+    }
+    (bytes[off] as u32)
+        | ((bytes[off + 1] as u32) << 8)
+        | ((bytes[off + 2] as u32) << 16)
+        | ((bytes[off + 3] as u32) << 24)
+}
+
+#[total]
+fn bmp_row_stride(width: u32, bpp: u16) -> u64 {
+    let raw = (width as u64) * ((bpp / 8) as u64);
+    ((raw + 3) / 4) * 4
+}
+
+#[total]
+pub fn parse_bmp_header(bytes: &[u8]) -> Option<BmpHeader> {
+    if bytes.len() < 54 || bytes[0] != b'B' || bytes[1] != b'M' {
+        return None;
+    }
+    let data_offset = read_u32_le(bytes, 10) as usize;
+    let dib_size = read_u32_le(bytes, 14);
+    let raw_w = read_u32_le(bytes, 18) as i32;
+    let raw_h = read_u32_le(bytes, 22) as i32;
+    let planes = read_u16_le(bytes, 26);
+    let bpp = read_u16_le(bytes, 28);
+    let compression = read_u32_le(bytes, 30);
+    if dib_size < 40 || raw_w <= 0 || raw_h == 0 || raw_h == -2147483648 {
+        return None;
+    }
+    if planes != 1 || (bpp != 24 && bpp != 32) || compression != 0 {
+        return None;
+    }
+    let width = raw_w as u32;
+    let top_down = raw_h < 0;
+    let height = if top_down { (-raw_h) as u32 } else { raw_h as u32 };
+    if data_offset >= bytes.len() {
+        return None;
+    }
+    let avail = (bytes.len() - data_offset) as u64;
+    let stride = bmp_row_stride(width, bpp);
+    let raw_row = (width as u64) * ((bpp / 8) as u64);
+    let needed = ((height as u64) - 1) * stride + raw_row;
+    if needed > avail {
+        return None;
+    }
+    Some(BmpHeader { width, height, bpp, data_offset, top_down })
+}
+
+#[total]
+fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+#[total]
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+#[derive(Copy, Clone)]
+struct BmpRowCfg {
+    src_w: i64,
+    bpp: u16,
+    dst_x: i64,
+    dst_w: i32,
+    dst_h: i32,
+    dy: i32,
+    py: i32,
+    x_start: i64,
+    x_end: i64,
+    alpha: u8,
+    mask: MaskShape,
+    mode: BlendMode,
+}
+
+#[total]
+fn read_bmp_pixel(bmp: &[u8], idx: usize, bpp: u16) -> Option<Rgba> {
+    if bpp == 32 {
+        if idx + 3 < bmp.len() {
+            Some(Rgba::rgba(bmp[idx + 2], bmp[idx + 1], bmp[idx], bmp[idx + 3]))
+        } else {
+            None
+        }
+    } else if idx + 2 < bmp.len() {
+        Some(Rgba::rgba(bmp[idx + 2], bmp[idx + 1], bmp[idx], 255))
+    } else {
+        None
+    }
+}
+
+#[total]
+fn draw_bmp_row(canvas: &mut Canvas<'_>, bmp: &[u8], row_off: usize, cfg: BmpRowCfg) {
+    let dw = cfg.dst_w as i64;
+    if dw <= 0 {
+        return;
+    }
+    let step = (cfg.bpp / 8) as usize;
+    let mut dx = cfg.x_start;
+    while dx < cfg.x_end {
+        let m = mask_alpha(dx as i32, cfg.dy, cfg.dst_w, cfg.dst_h, cfg.mask);
+        if m > 0 {
+            let sx = (dx * cfg.src_w) / dw;
+            if sx >= 0 && sx < cfg.src_w {
+                let idx = row_off + (sx as usize) * step;
+                if let Some(px) = read_bmp_pixel(bmp, idx, cfg.bpp) {
+                    let a1 = combine_alpha(px.a, cfg.alpha);
+                    let eff_a = combine_alpha(a1, m);
+                    if eff_a > 0 {
+                        let c = Rgba::rgba(px.r, px.g, px.b, eff_a);
+                        canvas.blend_pixel_mode((cfg.dst_x + dx) as i32, cfg.py, c, cfg.mode);
+                    }
+                }
+            }
+        }
+        dx += 1;
+    }
+}
+
+#[total]
+fn clip_span(dst: i32, len: i32, limit: u32) -> (i64, i64) {
+    let lo = max_i64(0, -(dst as i64));
+    let hi = min_i64(len as i64, (limit as i64) - (dst as i64));
+    (lo, hi)
+}
+
+#[total]
+pub fn draw_bmp_masked_scaled(
+    canvas: &mut Canvas<'_>,
+    bmp_bytes: &[u8],
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    alpha: u8,
+    mask: MaskShape,
+    mode: BlendMode,
+) -> bool {
+    let hdr = match parse_bmp_header(bmp_bytes) {
+        Some(v) => v,
+        None => return false,
+    };
+    if dst_w <= 0 || dst_h <= 0 {
+        return false;
+    }
+    if alpha == 0 || canvas.width == 0 || canvas.height == 0 {
+        return true;
+    }
+    let stride = bmp_row_stride(hdr.width, hdr.bpp) as usize;
+    let dh = dst_h as i64;
+    let (x_start, x_end) = clip_span(dst_x, dst_w, canvas.width);
+    let (y_start, y_end) = clip_span(dst_y, dst_h, canvas.height);
+    let mut dy = y_start;
+    while dy < y_end {
+        let sy = (dy * (hdr.height as i64)) / dh;
+        if sy >= 0 && (sy as u32) < hdr.height {
+            let row = if hdr.top_down { sy as usize } else { (hdr.height as usize) - 1 - (sy as usize) };
+            let cfg = BmpRowCfg {
+                src_w: hdr.width as i64, bpp: hdr.bpp, dst_x: dst_x as i64,
+                dst_w, dst_h, dy: dy as i32, py: ((dst_y as i64) + dy) as i32,
+                x_start, x_end, alpha, mask, mode,
+            };
+            draw_bmp_row(canvas, bmp_bytes, hdr.data_offset + row * stride, cfg);
+        }
+        dy += 1;
+    }
+    true
+}

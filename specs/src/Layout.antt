@@ -1,0 +1,111 @@
+-- Formally verified specifications and machine-checked proofs for 2D Rect geometry and flexbox layout.
+
+from Prim.Native.Nat use max, min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Nat use add-mul, mul-add, mul-div-le, mul-le-mul_right, mul_comm
+from std.Path use ◌≡◌
+
+-- ============================================================================
+-- 1. Rect & Inset
+-- ============================================================================
+
+pub record Rect : Type 0 where
+  pub x : ℕ
+  pub y : ℕ
+  pub w : ℕ
+  pub h : ℕ
+
+abbrev pub inset_rect : Rect → ℕ → ℕ → Rect
+inset_rect r px py = record {
+  x = r.x + px;
+  y = r.y + py;
+  w = r.w - 2 * px;
+  h = r.h - 2 * py;
+}
+
+pub inset_within_x : (r : Rect) (px py : ℕ) → r.x ≤ (inset_rect r px py).x
+inset_within_x r px py = omega
+
+pub inset_within_right :
+    (r : Rect) (px py : ℕ) → px ≤ r.w → (inset_rect r px py).x + (inset_rect r px py).w ≤ r.x + r.w
+inset_within_right r px py hpx = omega
+
+pub inset_within_y : (r : Rect) (px py : ℕ) → r.y ≤ (inset_rect r px py).y
+inset_within_y r px py = omega
+
+pub inset_within_bottom :
+    (r : Rect) (px py : ℕ) → py ≤ r.h → (inset_rect r px py).y + (inset_rect r px py).h ≤ r.y + r.h
+inset_within_bottom r px py hpy = omega
+
+-- ============================================================================
+-- 2. Flexbox Row Layout
+-- ============================================================================
+
+abbrev pub flex_item_width : ℕ → ℕ → ℕ → ℕ
+flex_item_width container_w count gap = (container_w - gap * (count - 1)) / count
+
+abbrev pub flex_row_x : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+flex_row_x container_x container_w count gap index =
+    container_x + index * (flex_item_width container_w count gap + gap)
+
+pub flex_row_within_x :
+    (container : Rect) (count gap index : ℕ) →
+    container.x ≤ flex_row_x container.x container.w count gap index
+flex_row_within_x container count gap index = omega
+
+pub flex_row_within_parent :
+    (container : Rect) (count gap index : ℕ) →
+    0 < count →
+    index < count →
+    gap * (count - 1) ≤ container.w →
+    flex_row_x container.x container.w count gap index + flex_item_width container.w count gap
+      ≤ container.x + container.w
+flex_row_within_parent container count gap index hcount hidx hgap =
+    let w : ℕ = flex_item_width container.w count gap in
+    let h_dist : index * (w + gap) ≡ index * w + index * gap = mul-add index w gap in
+    let h_add : (index + 1) * w ≡ index * w + 1 * w = add-mul index 1 w in
+    let h_idx1 : index + 1 ≤ count = omega in
+    let h_w1 : (index + 1) * w ≤ count * w = mul-le-mul_right w h_idx1 in
+    let h_w2 : count * w ≤ container.w - gap * (count - 1) =
+        mul-div-le (container.w - gap * (count - 1)) count in
+    let h_idx_sub : index ≤ count - 1 = omega in
+    let h_g1 : index * gap ≤ (count - 1) * gap = mul-le-mul_right gap h_idx_sub in
+    let h_g2 : (count - 1) * gap ≡ gap * (count - 1) = mul_comm (count - 1) gap in
+    omega (h_dist, h_add, h_w1, h_w2, h_g1, h_g2)
+
+-- ============================================================================
+-- 3. Clipping & Intersection Bounds
+-- ============================================================================
+
+pub clip_coord_in_bounds :
+    (x1 x2 y1 y2 : ℕ) →
+    x1 ≤ x2 →
+    y1 ≤ y2 →
+    (x1 ≤ max x1 y1) × (y1 ≤ max x1 y1) × (min x2 y2 ≤ x2) × (min x2 y2 ≤ y2)
+clip_coord_in_bounds x1 x2 y1 y2 hx hy = (omega, omega, omega, omega)
+
+abbrev pub intersect_rect : Rect → Rect → Rect
+intersect_rect a b = record {
+  x = max a.x b.x;
+  y = max a.y b.y;
+  w = min (a.x + a.w) (b.x + b.w) - max a.x b.x;
+  h = min (a.y + a.h) (b.y + b.h) - max a.y b.y;
+}
+
+pub intersect_size_le :
+    (a b : Rect) →
+    ((intersect_rect a b).w ≤ a.w) ×
+    ((intersect_rect a b).w ≤ b.w) ×
+    ((intersect_rect a b).h ≤ a.h) ×
+    ((intersect_rect a b).h ≤ b.h)
+intersect_size_le a b = (omega, omega, omega, omega)
+
+-- ============================================================================
+-- 4. Centering Bounds
+-- ============================================================================
+
+abbrev pub center_x_pos : ℕ → ℕ → ℕ → ℕ
+center_x_pos px pw cw = px + (pw - cw) / 2
+
+pub center_within_parent :
+    (px pw cw : ℕ) → cw ≤ pw → (px ≤ center_x_pos px pw cw) × (center_x_pos px pw cw + cw ≤ px + pw)
+center_within_parent px pw cw h = (omega, omega)

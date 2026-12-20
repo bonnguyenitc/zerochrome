@@ -1,0 +1,109 @@
+#![targets("x86_64-linux")]
+
+mod font_tests;
+mod layout_tests;
+
+use std::env;
+use std::io;
+
+pub const STDIN_FD: u32 = 0;
+pub const STDOUT_FD: u32 = 1;
+
+pub fn write_all(fd: u32, data: &[u8]) -> bool {
+    let mut rest = data;
+    while rest.len() > 0 {
+        match io::write(fd, rest) {
+            Ok(count) => {
+                if count == 0 || count > rest.len() {
+                    return false;
+                }
+                rest = rest.split_at(count).1;
+            }
+            Err(err) => {
+                if err.code == 4 {
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn write_u32_le(v: u32) -> bool {
+    let mut b: [u8; 4] = [0, 0, 0, 0];
+    b[0] = (v & 255) as u8;
+    b[1] = ((v >> 8) & 255) as u8;
+    b[2] = ((v >> 16) & 255) as u8;
+    b[3] = ((v >> 24) & 255) as u8;
+    let s: &[u8] = &b;
+    write_all(STDOUT_FD, s)
+}
+
+pub fn write_i32_le(v: i32) -> bool {
+    write_u32_le(v as u32)
+}
+
+pub fn write_i64_le(v: i64) -> bool {
+    let mut b: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+    let mut u = v as u64;
+    let mut i: usize = 0;
+    while i < 8 {
+        b[i] = (u & 255) as u8;
+        u = u >> 8;
+        i += 1;
+    }
+    let s: &[u8] = &b;
+    write_all(STDOUT_FD, s)
+}
+
+pub fn emit_i64_array(test_id: u32, vals: &[i64], n: u32) -> bool {
+    if !write_u32_le(test_id) {
+        return false;
+    }
+    if !write_u32_le(n) {
+        return false;
+    }
+    let mut i: u32 = 0;
+    while i < n {
+        let v: i64 = if (i as usize) < vals.len() { vals[i as usize] } else { 0 };
+        if !write_i64_le(v) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn arg_is(idx: usize, want: &[u8]) -> bool {
+    let mut buf: [u8; 32] = [0; 32];
+    let n = env::argv_copy(idx, &mut buf);
+    if n > 32 {
+        return false;
+    }
+    let hslice: &[u8] = &buf;
+    let got: &[u8] = hslice.split_at(n).0;
+    bytes_eq(got, want)
+}
+
+fn main() -> u8 {
+    if arg_is(1, b"layout") {
+        if layout_tests::run_layout_tests() { 0 } else { 1 }
+    } else {
+        if font_tests::run_font_tests() { 0 } else { 1 }
+    }
+}
