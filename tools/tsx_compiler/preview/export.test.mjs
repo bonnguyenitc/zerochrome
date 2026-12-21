@@ -16,6 +16,15 @@ const engine='skia-preview';
 const ffmpeg=(...args)=>execFileSync('ffmpeg',['-nostdin','-v','error',...args]);
 const streams=file=>JSON.parse(execFileSync('ffprobe',['-v','error','-count_frames','-show_streams','-of','json',file])).streams;
 const encoders=formats.availableEncoders();
+const applePlayback=process.env.ZEROCHROME_CHECK_MACOS==='1';
+const swift=fileURLToPath(new URL('../scripts/check-macos.swift',import.meta.url));
+if (applePlayback && process.platform!=='darwin') throw new Error('check:mac requires macOS and the Xcode Command Line Tools');
+if (applePlayback && !encoders.has('libx264')) throw new Error('check:mac requires FFmpeg with libx264');
+
+function checkApple(t,...files) {
+  const message=execFileSync('xcrun',['swift',swift,...files],{encoding:'utf8',timeout:90000});
+  for (const line of message.trim().split('\n')) t.diagnostic(line);
+}
 
 function fixture(t) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'zc-formats-'));
@@ -72,12 +81,26 @@ for (const [codec,ext,name,audio,...libraries] of codecs) {
     assert.ok(Math.abs(pcm.length/2-14700)<1100);
     assert.ok(Array.from(new Int16Array(pcm.buffer,pcm.byteOffset,pcm.length/2)).some(x=>Math.abs(x)>1000));
     assert.equal(streams(path.join(res.artifactsDir,'still.png'))[0].width,160);
+    if (applePlayback && ['h264','h265','prores'].includes(codec)) {
+      checkApple(t,res.out);
+    }
   });
 }
 
+test('WebM track metadata is stable across repeat exports with and without audio',async t=>{
+  const {preview}=fixture(t);
+  for (const muted of [false,true]) {
+    const a=await preview('one.webm',{muted});
+    const b=await preview('two.webm',{muted});
+    assert.equal(a.audio,!muted);
+    assert.ok(fs.readFileSync(a.out).equals(fs.readFileSync(b.out)),'WebM changed with muted='+muted);
+  }
+});
+
 test('Skia stills decode at the requested scale and keep full-size artifacts without an FFmpeg image encoder',async t=>{
-  const {job}=fixture(t);
+  const {job,dir}=fixture(t);
   const {loadImage,createCanvas}=canvasBinding();
+  const stills=[];
   for (const imageFormat of ['png','jpeg','webp']) {
     const result=await renderer.renderStill({...job,frame:6,imageFormat,scale:0.5,
       ...(imageFormat==='png'?{}:{quality:95})});
@@ -88,7 +111,13 @@ test('Skia stills decode at the requested scale and keep full-size artifacts wit
     const rgba=ctx.getImageData(40,24,1,1).data;
     [16,36,235,255].forEach((value,i)=>assert.ok(Math.abs(rgba[i]-value)<8));
     assert.equal((await loadImage(result.artifacts[0].content)).width,160);
+    if (applePlayback) {
+      const file=path.join(dir,'frame.'+imageFormat);
+      fs.writeFileSync(file,result.data);
+      stills.push(file);
+    }
   }
+  if (applePlayback) checkApple(t,...stills);
 });
 
 test('both CLI paths infer output formats outside the checkout and reject conflicting options',t=>{
@@ -125,6 +154,11 @@ test('the SDK scales sequences and stitching infers the actual PNG dimensions fo
     assert.deepEqual([clip.codec,clip.frames,clip.width,clip.height],[codec,8,160,96]);
     const [video,audio]=streams(output);
     assert.deepEqual([video.codec_name,+video.nb_read_frames,video.width,video.height,audio],[name,8,160,96,undefined]);
+    if (ext==='webm') {
+      const original=fs.readFileSync(output);
+      await renderer.stitchFramesToVideo({framesDir:batch.outputDir,output,fps:batch.fps,scale:0.5,codec});
+      assert.ok(original.equals(fs.readFileSync(output)),'stitched '+codec+' changed on repeat');
+    }
   }
 });
 

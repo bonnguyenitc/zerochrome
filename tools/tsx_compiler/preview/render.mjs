@@ -60,7 +60,7 @@ function mux(video,destination,tracks,start,end,fps,audio) {
   args.push('-filter_complex',filters.join(';'),'-map','0:v:0','-map','[mix]','-c:v','copy',
     '-c:a',audio==='opus'?'libopus':audio);
   if (audio!=='pcm_s16le') args.push('-b:a','160k');
-  args.push(destination);
+  args.push(...formats.containerArgs(destination),destination);
   execFileSync('ffmpeg',args,{stdio:['ignore','ignore','pipe']});
 }
 
@@ -148,7 +148,7 @@ export async function renderPreview({session,comp,props={},out,start=0,end,muted
         }
       }
       await encode(['-f','rawvideo','-pixel_format','rgba','-video_size',width+'x'+height,
-        '-framerate',String(fps),'-i','pipe:0','-an',...plan.args,video],frames());
+        '-framerate',String(fps),'-i','pipe:0','-an',...plan.args,...formats.containerArgs(video),video],frames());
       checkCancelled?.();
       const tracks = assembleAudio(audioEvents,fps,session.assets.cacheDir);
       audio = tracks.length>0;
