@@ -8,11 +8,15 @@
 //
 // Subcommands:
 //   compositions
-//     stdin:  { entry, inputProps? }
+//     stdin:  { entry, inputProps?, engine? }
 //     stdout: { ok:true, compositions:[{id,width,height,fps,durationInFrames,defaultProps,
 //               propsSchema,folder,isStill}], entry, sha256 }
 //             sha256 = sha256 of the resolved composition descriptor JSON
 //             (sourceSha256 = sha256 of the entry file itself is also included).
+//   render-preview
+//     Like render-media, with out in place of outMp4. A single worker writes
+//     a movie, a PNG (still: true) or a directory of PNGs (sequence: true).
+//     The caller publishes the staged output before reporting completion.
 //   render-media
 //     stdin:  { entry, id, inputProps?, outMp4, frameRange:[start,end]|null,
 //               codec?:"h264"|"vp9", crf?:number|null, muted?:boolean,
@@ -29,6 +33,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { createSession } from './compiler.mjs';
 import { renderVideo } from './render.mjs';
+import { previewDefaults, renderPreview } from '../preview/render.mjs';
 
 // Keep stdout pure JSON: route any stray console.log to stderr.
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
@@ -77,7 +82,7 @@ async function cmdCompositions(input) {
   if (!fs.existsSync(absEntry)) {
     return emit({ ok: false, error: `entry not found: ${absEntry}` }, 1);
   }
-  const session = createSession(absEntry, { cwd: process.cwd() });
+  const session = createSession(absEntry, input.engine === 'skia-preview' ? previewDefaults() : {});
   const resolved = await session.resolveCompositions(inputProps || {});
   const compositions = resolved.map((c) => ({
     id: c.id,
@@ -101,12 +106,11 @@ async function cmdCompositions(input) {
   });
 }
 
-async function cmdRenderMedia(input) {
+async function cmdRenderMedia(input, preview = false) {
   const {
     entry,
     id,
     inputProps,
-    outMp4,
     frameRange,
     codec: codecRaw,
     crf: crfRaw,
@@ -120,15 +124,20 @@ async function cmdRenderMedia(input) {
   if (!id || typeof id !== 'string') {
     return emit({ ok: false, error: 'id (composition id string) is required' }, 1);
   }
-  if (!outMp4 || typeof outMp4 !== 'string') {
-    return emit({ ok: false, error: 'outMp4 (absolute path string) is required' }, 1);
+  const outputKey = preview ? 'out' : 'outMp4';
+  const output = input[outputKey];
+  if (!output || typeof output !== 'string') {
+    return emit({ ok: false, error: outputKey + ' (absolute path string) is required' }, 1);
   }
   const absEntry = path.resolve(entry);
   if (!fs.existsSync(absEntry)) {
     return emit({ ok: false, error: `entry not found: ${absEntry}` }, 1);
   }
-  const session = createSession(absEntry, { cwd: process.cwd() });
+  const session = createSession(absEntry, preview ? previewDefaults() : {});
   const comp = await session.getResolvedComposition(id, inputProps || {});
+  const still = preview && input.still === true;
+  const sequence = preview && input.sequence === true;
+  if (still && sequence) throw new Error('Choose either a still or a frame sequence');
 
   // Resolve + validate frame range.
   let start = 0;
@@ -142,7 +151,7 @@ async function cmdRenderMedia(input) {
     if (!Number.isInteger(start) || !Number.isInteger(end)) {
       return emit({ ok: false, error: `frameRange must contain integers, got [${frameRange[0]}, ${frameRange[1]}]` }, 1);
     }
-    if (start < 0 || end <= start || end > comp.durationInFrames) {
+    if (start < 0 || end <= start || (end > comp.durationInFrames && !(still && comp.isStill))) {
       return emit(
         { ok: false, error: `frameRange [${start}, ${end}) is outside composition "${comp.id}" duration 0..${comp.durationInFrames}` },
         1,
@@ -168,10 +177,37 @@ async function cmdRenderMedia(input) {
     }
   }
   const muted = !!mutedRaw;
-  const outAbs = path.resolve(outMp4);
+  const outAbs = path.resolve(output);
   fs.mkdirSync(path.dirname(outAbs), { recursive: true });
   const progressFile = progressFileRaw ? path.resolve(progressFileRaw) : null;
   const cancelFile = progressFile ? `${progressFile}.cancel` : null;
+
+  if (preview) {
+    const extension = still ? '.png' : codec === 'vp9' ? '.webm' : '.mp4';
+    if (!sequence && path.extname(outAbs).toLowerCase() !== extension) {
+      throw new Error('Expected a ' + extension + ' preview output');
+    }
+    if (concurrency !== 1) throw new Error('Skia previews use a single rendering worker');
+    if (progressFile) fs.mkdirSync(path.dirname(progressFile), { recursive: true });
+    const step = Math.max(1, Math.floor((end - start) / 20));
+    const res = await renderPreview({
+      session, comp, props: inputProps || {}, out: outAbs, start, end, muted, crf, sequence,
+      checkCancelled() {
+        if (cancelFile && fs.existsSync(cancelFile)) {
+          throw Object.assign(new Error('render cancelled'), {code: 'ERR_CANCELLED'});
+        }
+      },
+      onProgress(renderedFrames, totalFrames) {
+        if (progressFile && (renderedFrames - 1) % step === 0) {
+          fs.appendFileSync(progressFile, JSON.stringify({renderedFrames, totalFrames}) + '\n');
+        }
+      },
+    });
+    if (sequence) return emit(res);
+    const hash = crypto.createHash('sha256');
+    for await (const chunk of fs.createReadStream(outAbs)) hash.update(chunk);
+    return emit({...res, sha256: hash.digest('hex')});
+  }
 
   const res = await renderVideo({
     session,
@@ -204,7 +240,7 @@ async function cmdRenderMedia(input) {
 
 async function main() {
   const cmd = process.argv[2];
-  if (!cmd) return emit({ ok: false, error: 'missing subcommand (compositions | render-media)' }, 1);
+  if (!cmd) return emit({ ok: false, error: 'missing subcommand (compositions | render-media | render-preview)' }, 1);
   let input;
   try {
     input = readStdinJson();
@@ -213,7 +249,8 @@ async function main() {
   }
   if (cmd === 'compositions') return cmdCompositions(input);
   if (cmd === 'render-media') return cmdRenderMedia(input);
-  return emit({ ok: false, error: `unknown subcommand '${cmd}' (expected compositions | render-media)` }, 1);
+  if (cmd === 'render-preview') return cmdRenderMedia(input, true);
+  return emit({ ok: false, error: `unknown subcommand '${cmd}' (expected compositions | render-media | render-preview)` }, 1);
 }
 
 main().catch((err) => {

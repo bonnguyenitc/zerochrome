@@ -68,6 +68,9 @@ the dials rotate through a cube transition and a flip on macOS or Linux.
 packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Aperture.tsx build/dials.mp4 --comp Aperture --props '{"variant":"3d"}'
 ```
 
+In JavaScript, pass `engine: 'skia-preview'` to the [renderer SDK](tools/tsx_compiler/README.md#javascript-sdk-previews)
+to export TSX stills, movies and PNG sequences without a native Linux build.
+
 ### Render with native Rattle
 
 ```bash

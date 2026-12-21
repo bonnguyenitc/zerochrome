@@ -600,6 +600,45 @@ Original `fixtures/Root.tsx` (20 comps) is untouched. `RootExtra.tsx` registers:
 
 ---
 
+## JavaScript SDK previews
+
+After installing the compiler and preview dependencies, run this ES module from
+the repository root. The same option works on TSX entry points and TSX bundles.
+
+```js
+import {selectComposition, renderStill, renderMedia, renderFrames} from './packages/renderer/index.js';
+
+const source = {
+  engine: 'skia-preview',
+  serveUrl: 'tools/tsx_compiler/fixtures/Aperture.tsx',
+  inputProps: {variant: '3d'},
+};
+const composition = await selectComposition({...source, id: 'Aperture'});
+const job = {...source, composition};
+await renderStill({...job, frame: 63, output: 'build/cube.png'});
+await renderMedia({...job, outputLocation: 'build/dials.mp4'});
+const batch = await renderFrames({...job, frameRange: [54, 72], outputDir: 'build/turn'});
+console.log(batch.frames[9]); // frame 63
+```
+
+- The default engine remains native Rattle. Select `skia-preview` explicitly
+  for each call, including `getCompositions` and `selectComposition` when host
+  fonts affect metadata. Only trusted TSX inputs should be executed.
+- `renderStill` returns a PNG buffer in `data` when `output` is absent. Scaled
+  stills, JPEG and WebP use FFmpeg. In-memory renders include artifact bytes.
+- `renderMedia` uses one rendering worker. Choose H.264/AAC with `.mp4` or
+  VP9/Opus with `.webm`. A matching explicit `codec`, `crf` from 0 to 51,
+  `muted`, `signal` or `cancelSignal`, and `onProgress` are supported.
+- `renderFrames` numbers PNGs relative to the start of the half-open range.
+  On success, `onFrame({frame, index, output})` reports each published file in
+  order with its absolute composition frame and relative index. Use
+  `stitchFramesToVideo({framesDir: batch.outputDir, fps: batch.fps, outputLocation: 'build/turn.mp4'})`
+  from the same module to create a silent clip. Use a fresh directory when
+  shortening a sequence to keep stale frames out of the clip.
+- Preview exports are staged until the complete render succeeds. Extra files
+  from `Artifact` go in the returned `artifactsDir`. Sequences and stills have
+  no audio. Preview warnings and the selected engine are included in results.
+
 ## 7c. SDK subprocess JSON bridge (`src/sdk_bridge_cli.mjs`)
 
 Invoked by Node v22 as `node tools/tsx_compiler/src/sdk_bridge_cli.mjs <subcommand>`.
@@ -624,6 +663,15 @@ stdout (ok):
 ```
 Metadata honours `calculateMetadata` with `inputProps`; Zod validation errors return
 `{ "ok": false, "error": "Zod validation failed ...", "code": "ERR_ZOD_VALIDATION", "issues": [...] }`.
+
+### `render-preview`
+
+The SDK uses a separate subcommand for previews. Supply `out` in place of
+`outMp4` in the request below. Use `still: true` with a single-frame range
+for a PNG, or `sequence: true` with a directory to export numbered PNGs.
+The result includes the engine, dimensions, start frame, frame count, byte
+count, warnings and any artifacts. Movies and stills include a SHA-256 digest.
+The SDK sends its final progress event after publishing the completed files.
 
 ### `render-media`
 
