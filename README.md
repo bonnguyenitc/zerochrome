@@ -56,6 +56,9 @@ packages/cli/bin/remotion-rattle render composition.tsx out_gpu.mp4 --comp MyCom
 
 # Run live benchmarks & regenerate charts
 python3 scripts/run_benchmarks.py
+
+# Run benchmark frame-parity regression tests (safe under -O / PYTHONOPTIMIZE=1)
+python3 scripts/test_run_benchmarks.py
 ```
 
 ---
