@@ -1270,13 +1270,28 @@ def render_media(
                 stderr=subprocess.PIPE,
                 timeout=300,
             )
-            if ares.returncode == 0 and len(ares.stdout) >= 44:
-                fd, audio_file = tempfile.mkstemp(prefix="remotion-rattle-audio-", suffix=".wav")
-                with os.fdopen(fd, "wb") as af:
-                    af.write(ares.stdout)
-                if start > 0:
-                    ff_args += ["-ss", str(start / fps)]
-                ff_args += ["-i", audio_file]
+            if ares.returncode != 0:
+                detail = ares.stderr.decode("utf-8", "replace").strip()
+                raise RemotionRattleError(
+                    f"audio render failed (exit {ares.returncode}): {detail or 'unknown error'}",
+                    code=ares.returncode, kind="engine",
+                )
+            wav = ares.stdout
+            if len(wav) < 44 or wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
+                raise RemotionRattleError("audio renderer returned an invalid WAV header", kind="engine")
+            # The engine writes a RIFF size excluding the first eight bytes,
+            # with 0xffffffff for streams larger than the 32-bit size field.
+            riff_size = int.from_bytes(wav[4:8], "little")
+            if riff_size != 0xFFFFFFFF and len(wav) < riff_size + 8:
+                raise RemotionRattleError(
+                    f"truncated audio: expected {riff_size + 8} bytes, got {len(wav)}", kind="engine",
+                )
+            fd, audio_file = tempfile.mkstemp(prefix="remotion-rattle-audio-", suffix=".wav")
+            with os.fdopen(fd, "wb") as af:
+                af.write(wav)
+            if start > 0:
+                ff_args += ["-ss", str(start / fps)]
+            ff_args += ["-i", audio_file]
         if is_prores:
             ff_args += ["-c:v", "prores_ks", "-profile:v", "422", "-pix_fmt", pixel_format or "yuva444p10le"]
         else:

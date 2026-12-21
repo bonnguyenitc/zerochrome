@@ -36,13 +36,12 @@ def _find_root() -> Path:
         cands.append(Path(env).resolve())
     here = Path(__file__).resolve()
     cands.extend(here.parents)
-    cands.append(Path("/home/antigravity/remotion-rattle"))
+    # Help and composition discovery work before any build. Render commands
+    # select their own binary (including --o3 and --engine-bin) via the SDK.
     for c in cands:
-        if (c / "sdk" / "python" / "remotion_rattle" / "__init__.py").exists() and (
-            c / "build" / "remotion-rattle"
-        ).exists():
+        if (c / "sdk" / "python" / "remotion_rattle" / "__init__.py").is_file():
             return c
-    return Path("/home/antigravity/remotion-rattle")
+    raise SystemExit("error: cannot locate sdk/python/remotion_rattle. Set REMOTION_RATTLE_ROOT to the checkout.")
 
 
 ROOT = _find_root()
@@ -223,6 +222,54 @@ def cmd_studio(args: argparse.Namespace) -> int:
     return 0  # unreachable
 
 
+def _encode_props_video(binary: str, payload: bytes, ff_args: list[str],
+                        frame_bytes: int, total: int, out: Path) -> None:
+    # FFmpeg may exit successfully after dropping a partial final RGB frame.
+    # Publish the file only after both children and the byte count agree.
+    expected = frame_bytes * total
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".rr-") as tmp:
+        staged = Path(tmp) / out.name
+        # Neither child should block on a full stderr pipe while streaming RGB.
+        with tempfile.TemporaryFile() as engine_log, tempfile.TemporaryFile() as ff_log:
+            with subprocess.Popen(
+                [binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=engine_log,
+            ) as eng, subprocess.Popen(
+                [*ff_args, str(staged)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=ff_log,
+            ) as ff:
+                received = 0
+                last = -1
+                pipe_closed = False
+                try:
+                    with eng.stdin:
+                        eng.stdin.write(payload)
+                    with ff.stdin:
+                        while chunk := eng.stdout.read(65536):
+                            received += len(chunk)
+                            if received > expected:
+                                break
+                            ff.stdin.write(chunk)
+                            frames = received // frame_bytes
+                            if last != frames and frames < total:
+                                print(f"rendered {frames}/{total} frames")
+                                last = frames
+                except BrokenPipeError:
+                    # Inspect both exit codes below for the underlying error.
+                    pipe_closed = True
+                finally:
+                    eng.stdout.close()
+            if eng.returncode:
+                engine_log.seek(0)
+                _die(f"renderer failed: {engine_log.read().decode('utf-8', 'replace').strip()}")
+            if ff.returncode:
+                ff_log.seek(0)
+                _die(f"ffmpeg failed: {ff_log.read().decode('utf-8', 'replace').strip()}")
+            if received != expected:
+                _die(f"invalid render: expected {expected} bytes, got {received}")
+            if pipe_closed:
+                _die("render pipeline closed before all data was written")
+        staged.replace(out)
+
+
 def cmd_render(args: argparse.Namespace) -> int:
     inp = Path(args.input)
     if not inp.exists():
@@ -273,11 +320,13 @@ def cmd_render(args: argparse.Namespace) -> int:
         merged = dict(base_props)
         merged.update(props_json)
         merged["mode"] = "raw"
-        w = int(merged.get("width", 640))
-        h = int(merged.get("height", 360))
-        fps = int(merged.get("fps", 30))
-        dur = int(merged.get("duration", 120))
-        start, end = frame_range if frame_range else (0, dur)
+        for key, default in (("width", 640), ("height", 360), ("fps", 30), ("duration", 120)):
+            value = merged.get(key, default)
+            if type(value) is not int or value <= 0:
+                _die(f"{key} must be a positive integer", 2)
+            merged[key] = value
+        w, h, fps = merged["width"], merged["height"], merged["fps"]
+        start, end = rr._normalize_frame_range(frame_range, merged["duration"])
         merged["frame_start"] = start
         merged["frame_end"] = end
         total = end - start
@@ -298,46 +347,12 @@ def cmd_render(args: argparse.Namespace) -> int:
             ff_args += ["-pix_fmt", args.pixel_format or pixfmt]
         if args.scale and float(args.scale) != 1.0:
             ff_args += ["-vf", f"scale={max(1, round(w*args.scale))}:{max(1, round(h*args.scale))}"]
-        ff_args += ["-r", str(fps), "-frames:v", str(total), "-an", str(out)]
+        ff_args += ["-r", str(fps), "-frames:v", str(total), "-an"]
         eng_bin = rr._resolve_binary(
             engine_bin=getattr(args, "engine_bin", None),
             o3=bool(getattr(args, "o3", False)),
         )
-        eng = subprocess.Popen([eng_bin], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        ff = subprocess.Popen(ff_args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        assert eng.stdin and eng.stdout and ff.stdin
-        eng.stdin.write(payload)
-        eng.stdin.close()
-        frame_bytes = w * h * 3
-        got = 0
-        last = -1
-        while True:
-            chunk = eng.stdout.read(65536)
-            if not chunk:
-                break
-            got += len(chunk)
-            try:
-                ff.stdin.write(chunk)
-            except BrokenPipeError:
-                break
-            rf = min(total, got // frame_bytes)
-            if rf != last:
-                last = rf
-                print(f"rendered {rf}/{total} frames")
-        eng.stdout.close()
-        erc = eng.wait()
-        eerr = eng.stderr.read().decode("utf-8", "replace") if eng.stderr else ""
-        if erc != 0:
-            ff.kill()
-            _die(f"renderer failed: {eerr.strip()}")
-        try:
-            ff.stdin.close()
-        except BrokenPipeError:
-            pass
-        frc = ff.wait()
-        ferr = ff.stderr.read().decode("utf-8", "replace") if ff.stderr else ""
-        if frc != 0:
-            _die(f"ffmpeg failed: {ferr.strip()}")
+        _encode_props_video(eng_bin, payload, ff_args, w * h * 3, total, out)
         print(f"rendered {total}/{total} frames")
         gl_part = f", gl={args.gl}" if getattr(args, "gl", None) else ""
         print(f"Rendered {total} frames to {out} ({out.stat().st_size} bytes{gl_part})")
@@ -1022,7 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
     except rr.RenderCancelledError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 130
-    except rr.RemotionRattleError as exc:
+    except (rr.RemotionRattleError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

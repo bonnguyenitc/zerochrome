@@ -13,6 +13,7 @@ Output bytes depend on start, end, full scene text, and referenced asset content
 
 Env fault injection for tests:
   MOCK_FAIL=1        exit 3 with NDJSON error on stderr
+  MOCK_FAIL_AUDIO=1  fail only the scene audio pass
   MOCK_TRUNCATE=1    drop the last output byte (triggers byte mismatch checks)
 """
 
@@ -254,10 +255,16 @@ def main():
             return
         emit_error(3, "ERR_PARSE", f"unsupported showcase mode: {mode}", 1, 1)
 
-    if b"\n" in payload:
-        first, rest = payload.split(b"\n", 1)
-    else:
-        first, rest = payload, b""
+    # Keep the shell scripts' leading command authoritative. The SDK appends
+    # RENDER to the scene and the TSX compiler places it just after CONFIG.
+    first, _, rest = payload.partition(b"\n")
+    if not first.startswith(b"RENDER "):
+        lines = payload.splitlines(keepends=True)
+        for i in reversed(range(len(lines))):
+            if lines[i].startswith(b"RENDER "):
+                first = lines.pop(i)
+                rest = b"".join(lines)
+                break
     tokens = first.strip().split()
 
     if len(tokens) >= 1 and tokens[0] == b"RENDER" and len(tokens) >= 2 and tokens[1] == b"audio":
@@ -279,6 +286,8 @@ def main():
     else:
         emit_error(3, "ERR_PARSE", "unsupported mock request", 1, 1)
 
+    if mode == "audio" and os.environ.get("MOCK_FAIL_AUDIO") == "1":
+        emit_error(3, "ERR_MOCK_AUDIO", "injected audio failure")
     asset_records = validate_and_hash_assets(scene_bytes, asset_root)
     w, h, fps, dur = parse_config(scene_bytes)
     if w < 1 or h < 1 or fps < 1 or dur < 1:
