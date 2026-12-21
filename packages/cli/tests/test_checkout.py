@@ -69,6 +69,58 @@ class CheckoutTests(unittest.TestCase):
         self.assertEqual(int(streams["h264"]["nb_frames"]), 8)
         self.assertIn("aac", streams)
 
+    def render_json(self, *args, **env):
+        props = {"width": 160, "height": 90, "duration": 4}
+        (self.cwd / "props.json").write_text(json.dumps(props))
+        return self.cli("render", "props.json", "out.mp4", "--engine-bin", MOCK, *args, **env)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
+    def test_json_rejects_partial_frame_and_preserves_output(self):
+        out = self.cwd / "out.mp4"
+        out.write_bytes(b"previous render")
+        result = self.render_json(MOCK_TRUNCATE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected 172800 bytes, got 172799", result.stderr)
+        self.assertNotIn("4/4 frames", result.stdout)
+        self.assertEqual(out.read_bytes(), b"previous render")
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    def test_json_subrange(self):
+        result = self.render_json("--frames", "1-3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        frames = subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=nb_frames", "-of", "csv=p=0", self.cwd / "out.mp4",
+        ], timeout=15)
+        self.assertEqual(int(frames), 2)
+
+    def test_json_rejects_range_past_duration(self):
+        result = self.render_json("--frames", "2-5")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exceeds duration", result.stderr)
+        self.assertFalse((self.cwd / "out.mp4").exists())
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
+    def test_json_engine_failure(self):
+        result = self.render_json(MOCK_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ERR_MOCK_FAIL", result.stderr)
+        self.assertFalse((self.cwd / "out.mp4").exists())
+        self.assertEqual(list(self.cwd.glob(".rr-*")), [])
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
+    def test_json_encoder_failure(self):
+        result = self.render_json("--pixel-format", "invalid_pixel_format")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ffmpeg failed", result.stderr)
+        self.assertFalse((self.cwd / "out.mp4").exists())
+
+    def test_missing_engine(self):
+        result = self.cli("render", self.repo / SCENE, "out.mp4", "--o3")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("remotion-rattle", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
