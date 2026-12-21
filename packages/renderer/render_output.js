@@ -67,12 +67,58 @@ class RenderOutput {
     }
   }
 
-  publish() {
-    if (!fs.statSync(this.media).size) throw new Error('Rendered file is empty');
+  publishSequence(total) {
+    const names = new Set();
+    for (let i=0;i<total;i++) {
+      const name = 'frame-'+String(i).padStart(5,'0')+'.png';
+      const frame = fs.lstatSync(path.join(this.media,name));
+      if (!frame.isFile() || !frame.size) throw new Error('Missing frame '+name);
+      names.add(name);
+    }
+    if (!names.size || fs.readdirSync(this.media).length!==names.size) throw new Error('Unexpected frame count');
+    if (!fs.existsSync(this.target)) {
+      fs.renameSync(this.media,this.target);
+      return;
+    }
+    if (!fs.lstatSync(this.target).isDirectory()) throw new Error('Frame output must be a directory');
+    // A stale tail from a longer movie would be included by the stitcher.
+    // Keep unrelated files, and never silently remove extra numbered frames.
+    for (const name of fs.readdirSync(this.target)) {
+      if (/^frame-\d+\.png$/i.test(name) && !names.has(name)) {
+        throw new Error('Extra numbered frames in '+this.target+'. Choose a fresh frame directory.');
+      }
+    }
+    const changes=[];
+    try {
+      for (const name of names) {
+        const from = path.join(this.media,name);
+        const to = path.join(this.target,name);
+        const existing = fs.lstatSync(to,{throwIfNoEntry:false});
+        let backup;
+        if (existing) {
+          if (!existing.isFile()) throw new Error('Cannot replace non-file frame '+name);
+          fs.chmodSync(from,existing.mode & 0o777);
+          backup = path.join(this.dir,'prior-'+name);
+          fs.renameSync(to,backup);
+        }
+        changes.push({to,backup});
+        fs.renameSync(from,to);
+      }
+    } catch (error) {
+      for (const {to,backup} of changes.reverse()) {
+        if (backup) fs.renameSync(backup,to);
+        else fs.rmSync(to,{force:true});
+      }
+      throw error;
+    }
+  }
+
+  publish({sequence=false,frames}={}) {
+    if (!sequence && !fs.statSync(this.media).size) throw new Error('Rendered file is empty');
     // A rename replaces the inode. Carry the previous file's access bits
     // forward even when the encoder's default mode is more permissive.
     const previous = fs.statSync(this.target,{throwIfNoEntry:false});
-    if (previous?.isFile()) fs.chmodSync(this.media,previous.mode & 0o777);
+    if (!sequence && previous?.isFile()) fs.chmodSync(this.media,previous.mode & 0o777);
     let folder;
     try {
       if (this.entries.length) {
@@ -81,7 +127,8 @@ class RenderOutput {
           fs.renameSync(path.join(this.files,name),path.join(folder,name));
         }
       }
-      fs.renameSync(this.media,this.target);
+      if (sequence) this.publishSequence(frames);
+      else fs.renameSync(this.media,this.target);
       return folder ? {artifactsDir:folder,artifacts:this.entries} : {};
     } catch (error) {
       if (folder) fs.rmSync(folder,{recursive:true,force:true});

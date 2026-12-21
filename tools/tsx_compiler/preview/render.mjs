@@ -70,17 +70,19 @@ function verify(file,width,height,count,audio) {
   }
 }
 
-export async function renderPreview({session,comp,props={},out,start=0,end,muted=false,delayRenderTimeoutMs}) {
+export async function renderPreview({session,comp,props={},out,start=0,end,muted=false,delayRenderTimeoutMs,
+  crf,onProgress,checkCancelled,sequence=false}) {
   const ext = path.extname(out).toLowerCase();
-  const still = ext==='.png';
+  const still = !sequence && ext==='.png';
   const webm = ext==='.webm';
-  if (!still && !webm && ext!=='.mp4') throw new Error('Preview output must end in .png, .mp4 or .webm');
+  if (!sequence && !still && !webm && ext!=='.mp4') throw new Error('Preview output must end in .png, .mp4 or .webm');
   const {width,height,fps,durationInFrames} = comp;
   end ??= still ? start+1 : durationInFrames;
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start<0 || start>=end ||
       (end>durationInFrames && !(still && comp.isStill)) || (still && end!==start+1)) {
     throw new Error('Invalid preview frame range ['+start+','+end+') outside composition '+comp.id);
   }
+  checkCancelled?.();
   const paint = createPainter(width,height);
   const output = new RenderOutput(out);
   const warnings = new Set();
@@ -89,9 +91,11 @@ export async function renderPreview({session,comp,props={},out,start=0,end,muted
   let attempts = 1;
   let stillInfo;
   const draw = async f=>{
+    checkCancelled?.();
     const ir = await session.renderSceneIRAsync(f,comp,props,{
-      muted:muted || still,delayRenderTimeoutMs,audioEvents,inlinePlanes:true,
+      muted:muted || still || sequence,delayRenderTimeoutMs,audioEvents,inlinePlanes:true,
     });
+    checkCancelled?.();
     for (const w of ir.warnings) warnings.add(w);
     barrierWaitMs += ir.barrierWaitMs || 0;
     attempts = Math.max(attempts,ir.attempts || 1);
@@ -102,7 +106,17 @@ export async function renderPreview({session,comp,props={},out,start=0,end,muted
   const {dir,media:staged} = output;
   let audio = false;
   try {
-    if (still) {
+    let sequenceBytes = 0;
+    if (sequence) {
+      // One session, font registry, painter and decode cache for the whole range.
+      fs.mkdirSync(staged);
+      for (let f=start;f<end;f++) {
+        const png = (await draw(f)).toBuffer('image/png');
+        fs.writeFileSync(path.join(staged,'frame-'+String(f-start).padStart(5,'0')+'.png'),png);
+        sequenceBytes += png.length;
+        if (f+1<end) onProgress?.(f+1-start,end-start);
+      }
+    } else if (still) {
       const canvas = await draw(start);
       const png = canvas.toBuffer('image/png');
       fs.writeFileSync(staged,png);
@@ -117,22 +131,25 @@ export async function renderPreview({session,comp,props={},out,start=0,end,muted
         for (let f=start;f<end;f++) {
           // Skia reuses the canvas while FFmpeg consumes the preceding frame.
           yield Buffer.from((await draw(f)).data());
+          if (f+1<end) onProgress?.(f+1-start,end-start);
         }
       }
-      const codec = webm ? ['-c:v','libvpx-vp9','-b:v','0','-crf','24','-row-mt','1']
-        : ['-c:v','libx264','-preset','veryfast','-crf','16'];
+      const codec = webm ? ['-c:v','libvpx-vp9','-b:v','0','-crf',String(crf ?? 24),'-row-mt','1']
+        : ['-c:v','libx264','-preset','veryfast','-crf',String(crf ?? 16)];
       await encode(['-f','rawvideo','-pixel_format','rgba','-video_size',width+'x'+height,
         '-framerate',String(fps),'-i','pipe:0','-an',...codec,'-threads','4','-pix_fmt',
         width%2 || height%2 ? 'yuv444p' : 'yuv420p',video],frames());
+      checkCancelled?.();
       const tracks = assembleAudio(audioEvents,fps,session.assets.cacheDir);
       audio = tracks.length>0;
       if (audio) mux(video,staged,tracks,start,end,fps,webm);
       else fs.renameSync(video,staged);
       verify(staged,width,height,end-start,audio);
     }
-    const bytes = fs.statSync(staged).size;
+    const bytes = sequence ? sequenceBytes : fs.statSync(staged).size;
     if (!bytes) throw new Error('Preview output is empty');
-    const files = output.publish();
+    checkCancelled?.();
+    const files = output.publish({sequence,frames:end-start});
     return {ok:true,engine:'skia-preview',comp:comp.id,out,width,height,fps,start,frames:end-start,audio,bytes,
       barrierWaitMs,attempts,...stillInfo,...files,warnings:[...warnings]};
   } finally {

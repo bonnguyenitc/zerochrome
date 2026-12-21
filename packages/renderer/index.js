@@ -5,8 +5,8 @@
  * Remotion-style programmatic rendering API backed by:
  *   - native/remotion_rattle.node  (N-API addon -> C-ABI bridge, in-process
  *     still rendering + PNG encoding)
- *   - the native `remotion-rattle` ELF for streaming frames into ffmpeg
- *     (zero raw RGB24 temp files).
+ *   - the native `remotion-rattle` ELF and FFmpeg
+ *   - optional CPU Skia previews for TSX stills, movies and PNG sequences.
  */
 
 const fs = require('fs');
@@ -114,6 +114,12 @@ function compositionsFromJson(data, fallbackId) {
   return out;
 }
 
+function wantsPreview(engine) {
+  if (engine === undefined || engine === null || engine === 'rattle') return false;
+  if (engine === 'skia-preview') return true;
+  throw new Error('engine must be "rattle" or "skia-preview"');
+}
+
 async function resolveSceneSource(inputSpec, opts = {}) {
   if (typeof inputSpec !== 'string' || inputSpec.length === 0) {
     throw new Error('A composition input path, bundle directory, or scene string is required');
@@ -148,9 +154,9 @@ async function resolveSceneSource(inputSpec, opts = {}) {
       const inputProps = opts.inputProps && typeof opts.inputProps === 'object' ? opts.inputProps : {};
       const hasProps = Object.keys(inputProps).length > 0;
       let compositions = Array.isArray(manifest.compositions) ? manifest.compositions : [];
-      if (hasProps || compositions.length === 0) {
+      if (hasProps || compositions.length === 0 || wantsPreview(opts.engine)) {
         if (tsxBridge.bridgeExists()) {
-          const bridged = await tsxBridge.compositionsBridge({ entry: entryPoint, inputProps });
+          const bridged = await tsxBridge.compositionsBridge({ ...opts, entry: entryPoint, inputProps });
           compositions = bridged.compositions;
         } else if (hasProps) {
           throw new Error('Cannot re-evaluate TSX compositions with inputProps: TSX compiler bridge not found');
@@ -249,6 +255,13 @@ async function resolveSceneSource(inputSpec, opts = {}) {
     };
   }
   if (ext === '.tsx' || ext === '.jsx' || ext === '.ts') {
+    if (wantsPreview(opts.engine) || tsxBridge.bridgeExists()) {
+      // Bundling would first resolve every composition using default props
+      // and would put that work outside the caller's cancellation boundary.
+      const { compositions } = await tsxBridge.compositionsBridge({ ...opts, entry: abs });
+      return { kind: 'tsx', entryPoint: abs, compositions };
+    }
+    // Minimal native installations can still convert through tsx2rscene.py.
     const bundler = require(path.join(ROOT, 'packages', 'bundler', 'index.js'));
     const bundleDir = await bundler.bundle({ entryPoint: abs });
     return resolveSceneSource(bundleDir, opts);
@@ -433,7 +446,12 @@ async function getCompositions(bundlePathOrOptions, opts) {
   if (inputProps === undefined && opts && typeof opts === 'object') {
     inputProps = opts.inputProps;
   }
-  const src = await resolveSceneSource(input, inputProps !== undefined ? { inputProps } : {});
+  const engine = bundlePathOrOptions?.engine ?? opts?.engine;
+  const preview = wantsPreview(engine);
+  const cancelSignal = bundlePathOrOptions?.cancelSignal ?? bundlePathOrOptions?.signal
+    ?? opts?.cancelSignal ?? opts?.signal;
+  const src = await resolveSceneSource(input, { inputProps, engine, cancelSignal });
+  if (preview && src.kind !== 'tsx') throw new Error('Skia previews require a TSX entry or bundle');
   return src.compositions;
 }
 
@@ -443,10 +461,10 @@ async function selectComposition(options) {
   }
   const input = options.serveUrl || options.input || options.entryPoint;
   if (!input) throw new Error('selectComposition requires serveUrl or input');
-  const inputProps = options.inputProps;
-  const comps = inputProps !== undefined
-    ? await getCompositions({ serveUrl: input, inputProps })
-    : await getCompositions(input);
+  const preview = wantsPreview(options.engine);
+  const src = await resolveSceneSource(input, { ...renderSourceOptions(options), selectedId: options.id ?? null });
+  if (preview && src.kind !== 'tsx') throw new Error('Skia previews require a TSX entry or bundle');
+  const comps = src.compositions;
   let comp;
   if (options.id !== undefined && options.id !== null) {
     comp = comps.find((c) => c.id === String(options.id));
@@ -491,44 +509,55 @@ function extractFrameFromVideo(videoPath, outPath, imageFormat, scale, width, he
   });
 }
 
+function renderSourceOptions(options) {
+  const specified = options.composition;
+  // undefined requests all compositions, null selects the first.
+  const selectedId = options.compositionId ?? options.comp ??
+    (typeof specified === 'object' ? specified?.id : specified) ?? null;
+  return { selectedId, inputProps: options.inputProps, engine: options.engine,
+    assetRoot: options.assetRoot, cancelSignal: options.cancelSignal || options.signal };
+}
+
+function tsxComposition(options, src) {
+  const comps = src.compositions || [];
+  const id = renderSourceOptions(options).selectedId ?? comps[0]?.id;
+  if (id == null || id === '') throw new Error('TSX rendering requires a composition id');
+  const comp = comps.find(c => c.id === String(id));
+  if (comp) return comp;
+  if (!comps.length) return {id: String(id)};
+  throw new Error(`Could not find composition with id "${id}" (available: ${comps.map(c => c.id).join(', ')})`);
+}
+
 async function renderStillTsx(options, src) {
+  const preview = wantsPreview(options.engine);
+  const cancelSignal = options.cancelSignal || options.signal;
   const frame = options.frame !== undefined ? Number(options.frame) : 0;
   if (!Number.isInteger(frame) || frame < 0) throw new Error('frame must be a non-negative integer');
-  const comps = src.compositions || [];
-  let compId = null;
-  if (options.compositionId !== undefined && options.compositionId !== null) compId = String(options.compositionId);
-  else if (options.comp !== undefined && options.comp !== null) compId = String(options.comp);
-  else if (options.composition !== undefined && options.composition !== null) {
-    compId = typeof options.composition === 'object' ? options.composition.id : String(options.composition);
-  } else if (comps.length) {
-    compId = comps[0].id;
-  }
-  if (!compId) throw new Error('TSX renderStill requires a composition id');
-  const comp = comps.find((c) => c.id === String(compId));
-  if (comps.length && !comp && compId) {
-    // allow explicit composition ids that exist in compiler output; if unknown reject clearly
-    throw new Error(`Could not find composition with id "${compId}" (available: ${comps.map((c) => c.id).join(', ')})`);
-  }
+  const comp = tsxComposition(options, src);
   const imageFormat = String(options.imageFormat || 'png').toLowerCase();
   const scale = options.scale;
+  if (scale != null && (!Number.isFinite(Number(scale)) || Number(scale) <= 0)) {
+    throw new Error('scale must be a positive number');
+  }
   const output = options.output || options.out || null;
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'remotion-rattle-tsx-still-'));
   let staged;
   try {
-    const mp4 = path.join(tmpBase, 'frame.mp4');
+    const source = path.join(tmpBase, preview ? 'frame.png' : 'frame.mp4');
     const result = await tsxBridge.renderMediaBridge({
       entry: src.entryPoint,
-      id: compId,
+      id: comp.id,
       inputProps: options.inputProps || {},
-      outMp4: mp4,
+      ...(preview ? {previewOutput: source, still: true} : {outMp4: source}),
+      cancelSignal,
       frameRange: [frame, frame + 1],
       codec: 'h264',
       crf: options.crf !== undefined && options.crf !== null ? options.crf : 18,
       muted: true,
       concurrency: 1,
     });
-    if (!fs.existsSync(mp4) || fs.statSync(mp4).size === 0) {
-      throw new Error('TSX bridge did not produce a frame MP4');
+    if (!fs.existsSync(source) || fs.statSync(source).size === 0) {
+      throw new Error('TSX bridge did not produce a frame');
     }
     const width = Number(result.width || (comp && comp.width) || 640);
     const height = Number(result.height || (comp && comp.height) || 360);
@@ -540,11 +569,17 @@ async function renderStillTsx(options, src) {
     const ext = extMap[imageFormat] || 'png';
     if (output) staged = new RenderOutput(String(output));
     const outTarget = staged ? staged.media : path.join(tmpBase, `still.${ext}`);
-    await extractFrameFromVideo(mp4, outTarget, imageFormat, scale, width, height, options.quality);
+    if (preview && imageFormat === 'png' && (scale == null || Number(scale) === 1)) {
+      fs.copyFileSync(source, outTarget);
+    } else {
+      await extractFrameFromVideo(source, outTarget, imageFormat, scale, width, height, options.quality);
+    }
+    if (cancelSignal?.aborted) throw abortError();
     const buf = fs.readFileSync(outTarget);
     const res = { width: outW, height: outH, bytes: buf.length };
+    if (preview) Object.assign(res, {engine: result.engine, warnings: result.warnings});
     if (options.gl) res.gl = String(options.gl);
-    // The one-frame video lives in a temporary directory. Preserve its files
+    // The source frame lives in a temporary directory. Preserve its files
     // next to the final still, or return their bytes for an in-memory render.
     const read = (a) => fs.readFileSync(path.join(result.artifactsDir, a.filename));
     if (staged) {
@@ -562,46 +597,59 @@ async function renderStillTsx(options, src) {
   }
 }
 
+async function renderPreviewExport(request, outputPath) {
+  // The parent owns the final rename. A forced abort can kill the worker at
+  // any point without leaving a partial movie or sidecar directory behind.
+  const staged = new RenderOutput(outputPath);
+  try {
+    const result = await tsxBridge.renderMediaBridge({
+      ...request,
+      previewOutput: staged.media,
+      onProgress: request.onProgress && (p => {
+        if (p.progress < 1) request.onProgress(p);
+      }),
+    });
+    if (request.cancelSignal?.aborted) throw abortError();
+    staged.writeArtifacts(result.artifacts, a => fs.readFileSync(path.join(result.artifactsDir, a.filename)));
+    const files = staged.publish({sequence:request.sequence,frames:result.frames});
+    const total = result.frames;
+    try {
+      request.onProgress?.({renderedFrames:total,encodedFrames:total,totalFrames:total,progress:1});
+    } catch { /* user callback errors never abort a render */ }
+    return {...result, ...files};
+  } finally {
+    staged.close();
+  }
+}
+
 async function renderMediaTsx(options, src) {
-  const outputPath = path.resolve(String(options.outputLocation || options.output || 'out.mp4'));
-  const codec = String(options.codec || 'h264').toLowerCase();
+  const preview = wantsPreview(options.engine);
+  const target = options.outputLocation || options.output;
+  const webm = preview && String(target).toLowerCase().endsWith('.webm');
+  const codec = String(options.codec || (webm ? 'vp9' : 'h264')).toLowerCase();
+  const outputPath = path.resolve(String(target || (preview && codec === 'vp9' ? 'out.webm' : 'out.mp4')));
   if (codec !== 'h264' && codec !== 'vp9') {
     throw new Error(`TSX renderMedia supports codecs: h264, vp9 (got ${options.codec})`);
   }
   const cancelSignal = options.cancelSignal || options.signal || null;
   if (cancelSignal && cancelSignal.aborted) throw abortError();
-  const comps = src.compositions || [];
-  let comp = null;
-  if (options.composition && typeof options.composition === 'object') {
-    comp = options.composition.id
-      ? (comps.find((c) => c.id === String(options.composition.id)) || options.composition)
-      : options.composition;
-  } else if (options.composition !== undefined && options.composition !== null && typeof options.composition === 'string') {
-    comp = comps.find((c) => c.id === String(options.composition)) || null;
-  }
-  const wantedId = options.compositionId !== undefined && options.compositionId !== null
-    ? String(options.compositionId)
-    : (options.comp !== undefined && options.comp !== null ? String(options.comp) : (comp && comp.id ? String(comp.id) : null));
-  if (wantedId !== null) {
-    if (comps.length && !comps.some((c) => c.id === wantedId)) {
-      throw new Error(`Could not find composition with id "${wantedId}" (available: ${comps.map((c) => c.id).join(', ')})`);
-    }
-    if (!comp) comp = comps.find((c) => c.id === wantedId) || { id: wantedId };
-  }
-  if (!comp) comp = comps[0];
-  if (!comp || !comp.id) throw new Error('TSX renderMedia requires a composition id');
+  const comp = tsxComposition(options, src);
   const duration = Number((comp && comp.durationInFrames) || (src.config && src.config.duration) || 120);
   let frameRange = null;
   if (options.frameRange !== undefined && options.frameRange !== null) {
     frameRange = normalizeFrameRange(options.frameRange, duration);
   }
+  if (preview && options.concurrency != null && Number(options.concurrency) !== 1) {
+    throw new Error('Skia previews use a single rendering worker');
+  }
+  if (preview && options.crf != null && (!Number.isFinite(Number(options.crf)) || Number(options.crf)<0 || Number(options.crf)>51)) {
+    throw new Error('crf must be a number from 0 to 51');
+  }
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  // The bridge owns staging and publishes only completed renders.
-  const result = await tsxBridge.renderMediaBridge({
+  const request = {
     entry: src.entryPoint,
     id: String(comp.id),
     inputProps: options.inputProps || {},
-    outMp4: outputPath,
     frameRange,
     codec,
     crf: options.crf !== undefined && options.crf !== null ? options.crf : null,
@@ -609,9 +657,12 @@ async function renderMediaTsx(options, src) {
     concurrency: options.concurrency || 1,
     onProgress: typeof options.onProgress === 'function' ? options.onProgress : undefined,
     cancelSignal,
-  });
+  };
+  const result = preview
+    ? await renderPreviewExport(request, outputPath)
+    : await tsxBridge.renderMediaBridge({...request, outMp4: outputPath});
   if (!fs.existsSync(outputPath) || fs.statSync(outputPath).size === 0) {
-    throw new Error('TSX bridge reported success but output MP4 is missing or empty');
+    throw new Error('TSX bridge reported success but output movie is missing or empty');
   }
   const sizeInBytes = fs.statSync(outputPath).size;
   const out = {
@@ -625,6 +676,7 @@ async function renderMediaTsx(options, src) {
     fps: Number(result.fps || comp.fps || (src.config && src.config.fps) || 30),
     codec,
     sha256: result.sha256 || null,
+    ...(preview ? {engine: result.engine, warnings: result.warnings, audio: result.audio} : {}),
     ...(result.artifacts ? { artifactsDir: result.artifactsDir, artifacts: result.artifacts } : {}),
   };
   if (options.gl) out.gl = String(options.gl);
@@ -636,15 +688,14 @@ async function renderStill(options) {
     throw new Error('renderStill requires an options object');
   }
   let sceneText = typeof options.scene === 'string' ? options.scene : null;
+  const preview = wantsPreview(options.engine);
+  if ((options.cancelSignal || options.signal)?.aborted) throw abortError();
   let scenePath = null;
   let assetRoot = options.assetRoot;
   if (!sceneText) {
     const input = options.input || options.serveUrl || options.scenePath || options.entryPoint;
     if (!input) throw new Error('renderStill requires input/serveUrl, scenePath, or scene');
-    const src = await resolveSceneSource(input, {
-      assetRoot,
-      inputProps: options.inputProps,
-    });
+    const src = await resolveSceneSource(input, { ...renderSourceOptions(options), assetRoot });
     if (src.kind === 'tsx') {
       return renderStillTsx(options, src);
     }
@@ -658,6 +709,7 @@ async function renderStill(options) {
     scenePath = src.scenePath;
     if (assetRoot === undefined) assetRoot = src.assetRoot;
   }
+  if (preview) throw new Error('Skia previews require a TSX entry or bundle');
   if (assetRoot === undefined && scenePath) assetRoot = path.dirname(scenePath);
 
   const frame = options.frame !== undefined ? Number(options.frame) : 0;
@@ -703,10 +755,11 @@ async function renderMedia(options) {
   }
   const earlyCancel = options.cancelSignal || options.signal || null;
   if (earlyCancel && earlyCancel.aborted) throw abortError();
+  const preview = wantsPreview(options.engine);
   const input = options.serveUrl || options.input || options.inputPath || options.entryPoint;
   let src;
   if (input) {
-    src = await resolveSceneSource(input, { assetRoot: options.assetRoot });
+    src = await resolveSceneSource(input, renderSourceOptions(options));
   } else if (typeof options.scene === 'string') {
     src = {
       kind: 'rscene',
@@ -722,6 +775,7 @@ async function renderMedia(options) {
   if (src.kind === 'tsx') {
     return renderMediaTsx(options, src);
   }
+  if (preview) throw new Error('Skia previews require a TSX entry or bundle');
   let sceneText = src.sceneText;
   if (src.kind === 'json') {
     if (src.jsonData && typeof src.jsonData.scene === 'string') sceneText = src.jsonData.scene;
@@ -962,13 +1016,41 @@ async function streamScene({ options, sceneText, assetRoot, width, height, fps, 
   });
 }
 
+async function renderFramesTsx(options, src) {
+  if (String(options.imageFormat || 'png').toLowerCase()!=='png') {
+    throw new Error('renderFrames currently supports imageFormat="png"');
+  }
+  if (options.concurrency != null && Number(options.concurrency)!==1) {
+    throw new Error('Skia previews use a single rendering worker');
+  }
+  const comp = tsxComposition(options,src);
+  const frameRange = options.frameRange == null ? [0,comp.durationInFrames]
+    : normalizeFrameRange(options.frameRange,comp.durationInFrames);
+  const outputDir = path.resolve(String(options.outputDir || options.output || 'frames'));
+  const result = await renderPreviewExport({
+    entry:src.entryPoint,id:comp.id,inputProps:options.inputProps,frameRange,
+    sequence:true,muted:true,cancelSignal:options.cancelSignal || options.signal,
+    onProgress:typeof options.onProgress==='function' ? options.onProgress : undefined,
+  },outputDir);
+  const frames = Array.from({length:result.frames},(_,index)=>{
+    const file = path.join(outputDir,'frame-'+String(index).padStart(5,'0')+'.png');
+    try { options.onFrame?.({frame:frameRange[0]+index,index,output:file}); } catch { /* ignore callback errors */ }
+    return file;
+  });
+  return {frames,outputDir,frameRange,width:result.width,height:result.height,fps:result.fps,
+    engine:result.engine,warnings:result.warnings,
+    ...(result.artifacts ? {artifactsDir:result.artifactsDir,artifacts:result.artifacts} : {})};
+}
+
 async function renderFrames(options) {
   if (!options || typeof options !== 'object') {
     throw new Error('renderFrames requires an options object');
   }
   const input = options.serveUrl || options.input || options.scenePath || options.entryPoint;
   let src;
-  if (input) src = await resolveSceneSource(input, { assetRoot: options.assetRoot });
+  const preview = wantsPreview(options.engine);
+  if ((options.cancelSignal || options.signal)?.aborted) throw abortError();
+  if (input) src = await resolveSceneSource(input, renderSourceOptions(options));
   else if (typeof options.scene === 'string') {
     src = {
       kind: 'rscene', sceneText: options.scene, scenePath: null,
@@ -979,8 +1061,12 @@ async function renderFrames(options) {
   } else {
     throw new Error('renderFrames requires input/serveUrl or scene');
   }
+  if (preview) {
+    if (src.kind !== 'tsx') throw new Error('Skia previews require a TSX entry or bundle');
+    return renderFramesTsx(options,src);
+  }
   if (src.kind === 'tsx') {
-    throw new Error('renderFrames does not support TSX inputs; use renderMedia() or renderStill() for .tsx compositions');
+    throw new Error('TSX renderFrames requires engine: "skia-preview" and the optional preview package');
   }
   const sceneText = src.sceneText;
   const cfg = parseRsceneConfig(sceneText);
@@ -1110,20 +1196,27 @@ async function stitchFramesToVideo(options) {
     throw new Error('stitchFramesToVideo requires an options object');
   }
   const framesDir = path.resolve(String(options.framesDir || options.input || 'frames'));
+  const signal = options.cancelSignal || options.signal;
+  if (signal?.aborted) throw abortError();
   if (!fs.existsSync(framesDir)) throw new Error(`framesDir does not exist: ${framesDir}`);
   const fileNames = fs.readdirSync(framesDir).filter((f) => /^frame-\d+\.png$/.test(f)).sort();
   if (fileNames.length === 0) throw new Error(`No frame-*.png files found in ${framesDir}`);
   const nums = fileNames.map((f) => Number(/^frame-(\d+)\.png$/.exec(f)[1]));
-  const startNumber = Math.min(...nums);
+  const startNumber = nums.reduce((first,n)=>Math.min(first,n),Infinity);
+  const names = new Set(fileNames);
+  for (let i=0;i<fileNames.length;i++) {
+    const expected = 'frame-'+String(startNumber+i).padStart(5,'0')+'.png';
+    if (!names.has(expected)) throw new Error('Missing frame in the PNG sequence: '+expected);
+  }
   const fps = Number(options.fps || 30);
   const outputLocation = path.resolve(String(options.outputLocation || options.output || 'out.mp4'));
   fs.mkdirSync(path.dirname(outputLocation), { recursive: true });
   const codec = options.codec || 'h264';
   const args = [
     '-nostdin', '-y', '-loglevel', 'error',
-    '-framerate', String(fps),
+    '-xerror', '-nostats', '-progress', 'pipe:1', '-framerate', String(fps),
     '-start_number', String(startNumber),
-    '-i', path.join(framesDir, 'frame-%05d.png'),
+    '-i', path.join(framesDir.replaceAll('%','%%'), 'frame-%05d.png'),
   ];
   args.push(...videoOutputArgs({
     codec,
@@ -1135,21 +1228,35 @@ async function stitchFramesToVideo(options) {
     width: options.width || 0,
     height: options.height || 0,
   }));
-  args.push('-an');
-  args.push(outputLocation);
-
-  await new Promise((resolve, reject) => {
-    const ff = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
-    let stderr = '';
-    ff.stderr.on('data', (d) => { stderr += d.toString(); });
-    ff.on('error', reject);
-    ff.on('close', (code) => {
-      if (code !== 0) reject(new Error(`ffmpeg stitch failed (${code}): ${stderr.trim()}`));
-      else resolve();
+  const staged = new RenderOutput(outputLocation);
+  try {
+    args.push('-an',staged.media);
+    await new Promise((resolve, reject) => {
+      const ff = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      let stderr = '';
+      let progress = '';
+      const abort = () => ff.kill('SIGKILL');
+      signal?.addEventListener?.('abort',abort,{once:true});
+      if (signal?.aborted) abort();
+      ff.stdout.on('data', d => { progress = (progress+d).slice(-8192); });
+      ff.stderr.on('data', d => { stderr = (stderr+d).slice(-4096); });
+      ff.on('error', reject);
+      ff.on('close', code => {
+        signal?.removeEventListener?.('abort',abort);
+        if (signal?.aborted) return reject(abortError());
+        if (code !== 0) return reject(new Error(`ffmpeg stitch failed (${code}): ${stderr.trim()}`));
+        const count = [...progress.matchAll(/^frame=\s*(\d+)/gm)].at(-1)?.[1];
+        if (Number(count)!==fileNames.length) return reject(new Error('Incomplete stitched sequence'));
+        resolve();
+      });
     });
-  });
-  const sizeInBytes = fs.statSync(outputLocation).size;
-  return { outputLocation, outputPath: outputLocation, sizeInBytes, frames: fileNames.length };
+    if (signal?.aborted) throw abortError();
+    const sizeInBytes = fs.statSync(staged.media).size;
+    staged.publish();
+    return { outputLocation, outputPath: outputLocation, sizeInBytes, frames: fileNames.length };
+  } finally {
+    staged.close();
+  }
 }
 
 module.exports = {

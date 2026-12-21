@@ -71,6 +71,35 @@ async function check(name, fn) {
 }
 
 async function main() {
+  await check('native_tsx_preserves_legacy_converter_without_compiler_bridge', async () => {
+    const dir = path.join(tmpDir, 'minimal');
+    for (const file of ['packages/renderer/index.js', 'packages/renderer/tsx_bridge.js',
+      'packages/renderer/render_output.js', 'packages/bundler/index.js', 'tools/tsx2rscene.py']) {
+      const dest = path.join(dir, file);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(path.join(ROOT, file), dest);
+    }
+    const entry = path.join(dir, 'Legacy.tsx');
+    fs.writeFileSync(entry, '<Composition id="Legacy" width={64} height={48} fps={12} durationInFrames={2} />');
+    const bin = process.env.REMOTION_RATTLE_BIN;
+    delete process.env.REMOTION_TSX_BRIDGE_CLI;
+    process.env.REMOTION_RATTLE_BIN = path.join(ROOT, 'tests/p0/scripts/mock-remotion-rattle');
+    try {
+      const minimal = require(path.join(dir, 'packages/renderer/index.js'));
+      const output = path.join(dir, 'legacy.mp4');
+      const { width, height } = await minimal.selectComposition({ serveUrl: entry });
+      assert.deepStrictEqual([width, height], [64, 48]);
+      await minimal.renderMedia({ serveUrl: entry, output, muted: true });
+      assert.strictEqual(ffprobe(output).nb_read_frames, '2');
+      await assert.rejects(minimal.renderMedia({ serveUrl: entry, engine: 'skia-preview', output }),
+        { code: 'ERR_TSX_BRIDGE_MISSING' });
+    } finally {
+      process.env.REMOTION_TSX_BRIDGE_CLI = MOCK_BRIDGE;
+      if (bin === undefined) delete process.env.REMOTION_RATTLE_BIN;
+      else process.env.REMOTION_RATTLE_BIN = bin;
+    }
+  });
+
   await check('compositions_bridge_parses_and_normalizes', async () => {
     const r = await tsxBridge.compositionsBridge({ entry: entryPath, inputProps: {} });
     assert.strictEqual(r.compositions.length, 2);
