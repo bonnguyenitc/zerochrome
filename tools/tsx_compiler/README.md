@@ -140,18 +140,20 @@ npm test --prefix preview
 and audio windows. It draws the resulting frames on a CPU Skia canvas with
 `@napi-rs/canvas`. This package has a separate lockfile. Previews and 3D
 transitions require a platform supported by its native bindings.
-Use FFmpeg with libx264 and AAC for MP4, or libvpx-vp9 and libopus for WebM.
+Movies require FFmpeg and FFprobe. Skia can encode stills directly.
 
 From the repository root, the unified CLI accepts the output path as its second
 positional argument. It needs Python 3 in addition to the dependencies above.
 
 ```sh
 packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Signal.tsx build/clip.mp4 --comp Signal --frames 10-50
+packages/cli/bin/remotion-rattle render tools/tsx_compiler/fixtures/Signal.tsx build/clip-hevc.mp4 --comp Signal --engine skia-preview --codec h265 --crf 20
+packages/cli/bin/remotion-rattle still tools/tsx_compiler/fixtures/Signal.tsx build/cover.webp --comp Signal --engine skia-preview --frame 30 --quality 90
 ```
 
 Ranges are end-exclusive. Audio starts relative to the selected range, including
 trimmed clips and delayed tracks. Video is streamed to FFmpeg, then checked for
-size, frame count and audio before replacing an existing output. The JSON result
+dimensions, codec, pixel format, packet count and audio before replacing an existing output. The JSON result
 identifies this backend as `skia-preview`. PNG results include both the file
 digest (`png_sha256`) and a digest of the uncompressed, straight RGBA pixels
 (`raw_sha256`). A `<Still>` can be sampled at any nonnegative safe frame index
@@ -163,7 +165,9 @@ looks for Arial and Courier New in the system's supplemental fonts. Use
 `--font-sans`, `--font-sans-bold`, `--font-mono` or `--font-mono-bold` to
 select matching TTF files across machines.
 The preview rejects native `noise` and `mesh3d` operations and decoded images
-larger than 256 MiB. Native `still` and `render` commands require the Linux engine.
+larger than 256 MiB. The unified CLI defaults to native Rattle for `render`
+and `still`. Pass `--engine skia-preview` for a TSX entry on macOS. This
+uses one CPU worker. Native binary, GPU and motion blur flags are incompatible.
 
 [Aperture.tsx](fixtures/Aperture.tsx) animates three dials. At frame 54 a
 clock wipe starts. At frame 108 an iris opens. Each reveal takes 18 frames.
@@ -177,6 +181,34 @@ nine points per transition, allowing two levels per color channel and excluding
 partially covered clip edges. Each frame must include at least 97% of its pixels.
 These two-color scenes isolate coverage and timing. They do not establish
 pixel equality for arbitrary overlapping layers, text or native rendering.
+
+### Export formats
+
+Skia infers H.264 for `.mp4`, VP9 for `.webm` and ProRes 422 HQ for `.mov`.
+Use `--codec` to choose another codec in the same container. Each encoder
+must be present in the local FFmpeg build. Audio is included when the
+selected frames contain tracks and `--muted` is absent.
+
+| File | Codec | FFmpeg video encoder | Audio | CRF range (default) |
+|---|---|---|---|---|
+| MP4 | `h264` | libx264 | AAC | 0–51 (16) |
+| MP4 | `h265` | libx265, tagged hvc1 | AAC | 0–51 (20) |
+| MP4 | `av1` | libsvtav1 at 64×64 or larger, or libaom-av1 | AAC | 0–63 (28) |
+| WebM | `vp8` | libvpx | Opus | 4–63 (10) |
+| WebM | `vp9` | libvpx-vp9 | Opus | 0–63 (24) |
+| MOV | `prores` | prores_ks | 16-bit PCM | None |
+
+- H.264 and HEVC require even dimensions with `--pixel-format yuv420p`.
+  They and VP9 use `yuv444p` automatically for odd dimensions.
+  ProRes defaults to `yuv422p10le`. For ProRes 4444, select
+  `yuv444p10le` or `yuva444p10le`. FFprobe may report 12-bit decoded
+  planes. The preview compositor draws an opaque background.
+- Use `--frame` with `.png`, `.jpg`, `.jpeg` or `.webp`. Set `--quality`
+  from 0 to 100 for JPEG (default 90) or WebP (default 85). Stills do
+  not need FFmpeg image encoders. Media in the input may still need decoding.
+- `--scale 0.5` halves both output dimensions after drawing the frame.
+  The logical dimensions and thumbnail artifacts stay unchanged.
+  Source and output canvases are limited to 33,554,432 pixels each.
 
 ### Shader transitions
 
@@ -310,7 +342,7 @@ as metadata only. There is no serverless upload in this workflow.
 node tools/tsx_compiler/cli.mjs compositions <entry.tsx> [--props JSON] [--json]
 node tools/tsx_compiler/cli.mjs validate    <entry.tsx> [--json]
 node tools/tsx_compiler/cli.mjs markers     <entry.tsx> --comp <id> [--props JSON]
-node tools/tsx_compiler/cli.mjs preview     <entry.tsx> --comp <id> --out <file.png|file.mp4|file.webm>
+node tools/tsx_compiler/cli.mjs preview     <entry.tsx> --comp <id> --out <image-or-movie> [--scale N] [--codec NAME]
                                             [--frame N | --frames A-B] [--muted] [--props JSON]
 node tools/tsx_compiler/cli.mjs still       <entry.tsx> --comp <id> --out still.png [--frame N] [--props JSON]
 node tools/tsx_compiler/cli.mjs render      <entry.tsx> --comp <id> --out out.mp4 [--props JSON]
@@ -464,8 +496,8 @@ The default layout forwards dimensions and style to the child. With
 `layout: 'absolute-fill'` the sequence owns the box and its dimensions
 appear in `useVideoConfig()`. The legacy `Interactive.withSchema()`
 adds timing only with `wrapInSequence: true`. Crop props become a CSS
-inset on the forwarded style. For cropping, install the preview bindings,
-use an axis-aligned box and apply the style to a Tier A layout element.
+inset on the forwarded style. Apply that style to a Tier A layout element.
+The native clip follows rotation and reflection without the preview bindings.
 SVG descendants share the surrounding SVG viewport.
 
 The parity suite compares the hooks and visibility of 3,000 seeded nested
@@ -776,16 +808,19 @@ console.log(batch.frames[9]); // frame 63
 - The default engine remains native Rattle. Select `skia-preview` explicitly
   for each call, including `getCompositions` and `selectComposition` when host
   fonts affect metadata. Only trusted TSX inputs should be executed.
-- `renderStill` returns a PNG buffer in `data` when `output` is absent. Scaled
-  stills, JPEG and WebP use FFmpeg. In-memory renders include artifact bytes.
-- `renderMedia` uses one rendering worker. Choose H.264/AAC with `.mp4` or
-  VP9/Opus with `.webm`. A matching explicit `codec`, `crf` from 0 to 51,
-  `muted`, `signal` or `cancelSignal`, and `onProgress` are supported.
+- `renderStill` infers the image format from `output`. Without a path it
+  returns a buffer in `data` and any artifact bytes. Set `imageFormat` to
+  `png` (default in memory), `jpeg` or `webp`, with optional lossy `quality`.
+- `renderMedia` uses one rendering worker. Pass `codec`, `crf`, `pixelFormat`
+  and `scale` as described in [export formats](#export-formats). It supports
+  `muted`, `signal` or `cancelSignal`, and `onProgress`.
 - `renderFrames` numbers PNGs relative to the start of the half-open range.
   On success, `onFrame({frame, index, output})` reports each published file in
   order with its absolute composition frame and relative index. Use
   `stitchFramesToVideo({framesDir: batch.outputDir, fps: batch.fps, outputLocation: 'build/turn.mp4'})`
-  from the same module to create a silent clip. Use a fresh directory when
+  from the same module to create a silent clip. Both functions accept
+  `scale`. Stitching reads the first PNG's dimensions and accepts the
+  same video codecs as the preview. Use a fresh directory when
   shortening a sequence to keep stale frames out of the clip.
 - Preview exports are staged until the complete render succeeds. Extra files
   from `Artifact` go in the returned `artifactsDir`. Sequences and stills have
@@ -820,7 +855,7 @@ Metadata honours `calculateMetadata` with `inputProps`; Zod validation errors re
 
 The SDK uses a separate subcommand for previews. Supply `out` in place of
 `outMp4` in the request below. Use `still: true` with a single-frame range
-for a PNG, or `sequence: true` with a directory to export numbered PNGs.
+for a PNG, JPEG or WebP, or `sequence: true` with a directory to export numbered PNGs.
 The result includes the engine, dimensions, start frame, frame count, byte
 count, warnings and any artifacts. Movies and stills include a SHA-256 digest.
 The SDK sends its final progress event after publishing the completed files.

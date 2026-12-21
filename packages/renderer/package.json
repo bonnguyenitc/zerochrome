@@ -6,6 +6,7 @@
   "license": "MIT",
   "files": [
     "index.js",
+    "preview_formats.js",
     "render_output.js",
     "tsx_bridge.js",
     "tsx_cli.js",

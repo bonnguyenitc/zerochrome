@@ -22,6 +22,7 @@ function parseArgs(argv) {
   const flags = {};
   const takesValue = new Set([
     'props', 'comp', 'out', 'frame', 'frames', 'codec', 'concurrency',
+    'scale', 'quality', 'pixel-format',
     'rattle-bin', 'asset-root', 'public-dir', 'scene-out', 'cache-dir', 'fps', 'width', 'height', 'crf', 'progress-file', 'cancel-file', 'delay-timeout',
     'font-sans', 'font-sans-bold', 'font-mono', 'font-mono-bold',
   ]);
@@ -122,7 +123,8 @@ async function main() {
         '  cli.mjs compositions <entry.tsx> [--props JSON] [--json]',
         '  cli.mjs validate <entry.tsx> [--json]',
         '  cli.mjs markers <entry.tsx> --comp <id> [--props JSON]',
-        '  cli.mjs preview <entry.tsx> --comp <id> --out <file.png|file.mp4|file.webm> [--frame N | --frames A-B] [--muted] [--props JSON]',
+        '  cli.mjs preview <entry.tsx> --comp <id> --out <image.png|.jpg|.webp or video.mp4|.webm|.mov> [--frame N | --frames A-B] [--scale N] [--muted] [--props JSON]',
+        '    Video: --codec h264|h265|av1|vp8|vp9|prores [--crf N] [--pixel-format FORMAT]. JPEG/WebP: --quality 0..100',
         '  cli.mjs still <entry.tsx> --comp <id> --out <file.png> [--frame N] [--props JSON] [--scene-out file.rscene]',
         '  cli.mjs render <entry.tsx> --comp <id> --out <file.mp4> [--frames A-B] [--codec h264|vp9] [--concurrency N] [--props JSON]',
         '  cli.mjs ir <entry.tsx> --comp <id> [--frame N] [--props JSON] [--rscene]',
@@ -200,11 +202,15 @@ async function main() {
 
   if (cmd === 'preview') {
     if (typeof flags.comp!=='string' || typeof flags.out!=='string') {
-      throw new Error('Preview requires --comp <id> and --out <file.png|file.mp4|file.webm>');
+      throw new Error('Preview requires --comp <id> and --out <image or movie>');
     }
-    const still = /\.png$/i.test(flags.out);
+    const {default:formats} = await import('../../packages/renderer/preview_formats.js');
+    const still = !!formats.imageType(flags.out);
+    for (const flag of ['codec','crf','scale','pixel-format','quality']) {
+      if (flags[flag]===true) throw new Error('--'+flag+' requires a value');
+    }
     if ((still && flags.frames!==undefined) || (!still && flags.frame!==undefined)) {
-      throw new Error('Use --frame for a PNG or --frames for video');
+      throw new Error('Use --frame for an image or --frames for video');
     }
     if (still && flags.frame!==undefined && !/^\d+$/.test(String(flags.frame))) {
       throw new Error('--frame must be a non-negative integer');
@@ -216,6 +222,7 @@ async function main() {
     const frame = Number(flags.frame ?? 0);
     const range = still ? {start:frame,end:frame+1} : parseFrameRange(flags.frames,comp);
     const report = await renderPreview({session,comp,props,out:flags.out,...range,muted:!!flags.muted,
+      codec:flags.codec,crf:flags.crf,scale:flags.scale,pixelFormat:flags['pixel-format'],quality:flags.quality,
       delayRenderTimeoutMs: flags['delay-timeout']!==undefined ? Number(flags['delay-timeout']) : undefined});
     console.log(JSON.stringify(report));
     return 0;

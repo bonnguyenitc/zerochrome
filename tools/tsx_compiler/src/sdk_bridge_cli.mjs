@@ -15,7 +15,7 @@
 //             (sourceSha256 = sha256 of the entry file itself is also included).
 //   render-preview
 //     Like render-media, with out in place of outMp4. A single worker writes
-//     a movie, a PNG (still: true) or a directory of PNGs (sequence: true).
+//     a movie, an image (still: true) or a directory of PNGs (sequence: true).
 //     The caller publishes the staged output before reporting completion.
 //   render-media
 //     stdin:  { entry, id, inputProps?, outMp4, frameRange:[start,end]|null,
@@ -169,11 +169,11 @@ async function cmdRenderMedia(input, preview = false) {
     }
   }
   const codec = codecRaw === undefined || codecRaw === null ? 'h264' : codecRaw;
-  if (!['h264', 'vp9'].includes(codec)) {
+  if (!preview && !['h264', 'vp9'].includes(codec)) {
     return emit({ ok: false, error: `codec must be "h264" or "vp9", got ${JSON.stringify(codec)}` }, 1);
   }
   let crf;
-  if (crfRaw !== undefined && crfRaw !== null) {
+  if (!preview && crfRaw !== undefined && crfRaw !== null) {
     crf = Number(crfRaw);
     if (!Number.isFinite(crf) || crf < 0 || crf > 51) {
       return emit({ ok: false, error: `crf must be a number 0..51 or null, got ${JSON.stringify(crfRaw)}` }, 1);
@@ -193,15 +193,12 @@ async function cmdRenderMedia(input, preview = false) {
   const cancelFile = progressFile ? `${progressFile}.cancel` : null;
 
   if (preview) {
-    const extension = still ? '.png' : codec === 'vp9' ? '.webm' : '.mp4';
-    if (!sequence && path.extname(outAbs).toLowerCase() !== extension) {
-      throw new Error('Expected a ' + extension + ' preview output');
-    }
     if (concurrency !== 1) throw new Error('Skia previews use a single rendering worker');
     if (progressFile) fs.mkdirSync(path.dirname(progressFile), { recursive: true });
     const step = Math.max(1, Math.floor((end - start) / 20));
     const res = await renderPreview({
-      session, comp, props: inputProps || {}, out: outAbs, start, end, muted, crf, sequence,
+      session, comp, props: inputProps || {}, out: outAbs, start, end, muted, still, sequence,
+      codec:codecRaw, crf:crfRaw, scale:input.scale, pixelFormat:input.pixelFormat, quality:input.quality,
       checkCancelled() {
         if (cancelFile && fs.existsSync(cancelFile)) {
           throw Object.assign(new Error('render cancelled'), {code: 'ERR_CANCELLED'});

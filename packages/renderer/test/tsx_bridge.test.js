@@ -74,6 +74,7 @@ async function main() {
   await check('native_tsx_preserves_legacy_converter_without_compiler_bridge', async () => {
     const dir = path.join(tmpDir, 'minimal');
     for (const file of ['packages/renderer/index.js', 'packages/renderer/tsx_bridge.js',
+      'packages/renderer/preview_formats.js',
       'packages/renderer/render_output.js', 'packages/bundler/index.js', 'tools/tsx2rscene.py']) {
       const dest = path.join(dir, file);
       fs.mkdirSync(path.dirname(dest), { recursive: true });

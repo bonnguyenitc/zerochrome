@@ -3,7 +3,7 @@
 
 Subcommands:
   studio        Launch Remotion Studio server
-  preview       Preview TSX as PNG, MP4 or WebM using the optional Skia package
+  preview       Export TSX images and video using the optional Skia package
   render        Render a .rscene/.json/.tsx composition to video
   still         Render a single frame to PNG/JPEG/WebP via the C bridge
   compositions  List composition descriptors as JSON
@@ -283,6 +283,7 @@ def cmd_preview(args: argparse.Namespace) -> int:
         _die("preview requires Node.js 20+ on PATH")
     argv = [node, str(helper), "preview", args.input, "--out", args.output, "--comp", args.comp]
     for key in ("frame", "frames", "props", "cache_dir", "public_dir", "delay_timeout",
+                "scale", "quality", "codec", "crf", "pixel_format",
                 "font_sans", "font_sans_bold", "font_mono", "font_mono_bold"):
         value = getattr(args, key)
         if value is not None:
@@ -294,10 +295,29 @@ def cmd_preview(args: argparse.Namespace) -> int:
     return subprocess.run(argv).returncode
 
 
+def _skia_requested(args: argparse.Namespace) -> bool:
+    if args.engine != "skia-preview":
+        if getattr(args, "quality", None) is not None:
+            _die("--quality requires --engine skia-preview", 2)
+        return False
+    if not _is_tsx_input(args.input) or not _tsx_bridge_available():
+        _die("--engine skia-preview requires a TSX, JSX or TS entry and the TSX compiler", 2)
+    if (args.gpu or args.backend != "cpu" or args.engine_bin or args.o3 or args.gl
+            or args.asset_root or args.shutter_angle or args.motion_blur_samples != 4
+            or args.motion_blur_filter != "box"):
+        _die("--engine skia-preview cannot use native engine, GPU, asset root or motion blur options", 2)
+    if getattr(args, "concurrency", 1) != 1:
+        _die("Skia previews use a single rendering worker", 2)
+    return True
+
+
 def cmd_render(args: argparse.Namespace) -> int:
     inp = Path(args.input)
     if not inp.exists():
         _die(f"input not found: {args.input}")
+    skia = _skia_requested(args)
+    if not skia and args.codec is None:
+        args.codec = "h264"
     eff_backend = rr._resolve_backend(
         gpu=bool(getattr(args, "gpu", False)),
         backend=str(getattr(args, "backend", "cpu") or "cpu"),
@@ -306,6 +326,12 @@ def cmd_render(args: argparse.Namespace) -> int:
     if _is_tsx_input(inp) and _tsx_bridge_available() and not use_gpu:
         _gl_note(args.gl)
         tcmd = ["render", str(inp.resolve()), str(Path(args.output).resolve())]
+        if skia:
+            tcmd += ["--engine", args.engine]
+            if args.scale is not None:
+                tcmd += ["--scale", str(args.scale)]
+            if args.pixel_format is not None:
+                tcmd += ["--pixel-format", args.pixel_format]
         if args.comp:
             tcmd += ["--comp", args.comp]
         if args.frames:
@@ -433,6 +459,9 @@ def cmd_still(args: argparse.Namespace) -> int:
     inp = Path(args.input)
     if not inp.exists():
         _die(f"input not found: {args.input}")
+    skia = _skia_requested(args)
+    if not skia and args.image_format is None:
+        args.image_format = "png"
     eff_backend = rr._resolve_backend(
         gpu=bool(getattr(args, "gpu", False)),
         backend=str(getattr(args, "backend", "cpu") or "cpu"),
@@ -441,6 +470,10 @@ def cmd_still(args: argparse.Namespace) -> int:
     if _is_tsx_input(inp) and _tsx_bridge_available() and not use_gpu:
         _gl_note(args.gl)
         tcmd = ["still", str(inp.resolve()), str(Path(args.output).resolve())]
+        if skia:
+            tcmd += ["--engine", args.engine]
+            if args.quality is not None:
+                tcmd += ["--quality", str(args.quality)]
         if args.comp:
             tcmd += ["--comp", args.comp]
         if args.frame is not None:
@@ -948,11 +981,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("preview", help="Render a browser-free TSX preview without native Rattle",
                        epilog="Install with npm ci --prefix tools/tsx_compiler and npm ci --prefix tools/tsx_compiler/preview")
     p.add_argument("input", help="Input .tsx, .jsx or .ts")
-    p.add_argument("output", help="Output .png, .mp4 or .webm")
+    p.add_argument("output", help="Output .png, .jpg, .webp, .mp4, .webm or .mov")
     p.add_argument("--comp", "--composition", required=True, help="Composition id")
     frames = p.add_mutually_exclusive_group()
-    frames.add_argument("--frame", type=int, help="Frame index for PNG (default 0)")
+    frames.add_argument("--frame", type=int, help="Frame index for stills (default 0)")
     frames.add_argument("--frames", metavar="START-END", help="Video range [start, end)")
+    codecs = ["h264", "h265", "vp9", "vp8", "prores", "av1"]
+    p.add_argument("--codec", choices=codecs, help="Video codec (inferred from output by default)")
+    p.add_argument("--crf", type=int, help="Video quality, except for ProRes")
+    p.add_argument("--pixel-format", help="Video pixel format")
+    p.add_argument("--quality", type=int, help="JPEG or WebP quality, 0 through 100")
+    p.add_argument("--scale", type=float, help="Output scale factor")
     p.add_argument("--props", help="JSON input props")
     p.add_argument("--muted", action="store_true", help="Skip audio")
     p.add_argument("--cache-dir", help="Directory for decoded assets")
@@ -966,8 +1005,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("render", help="Render a .rscene/.json/.tsx composition to video")
     p.add_argument("input", help="Input .rscene, .json, or .tsx")
     p.add_argument("output", help="Output video path (e.g. out.mp4)")
-    p.add_argument("--codec", default="h264", choices=["h264", "h265", "vp9", "vp8", "prores", "av1"],
-                   help="Output codec (default h264)")
+    p.add_argument("--engine", default="rattle", choices=["rattle", "skia-preview"],
+                   help="Use skia-preview for TSX on macOS without a native Rattle build")
+    p.add_argument("--codec", choices=codecs, help="Output codec (Skia infers from filename, native default h264)")
     p.add_argument("--crf", type=int, default=None, help="Constant rate factor / quality")
     p.add_argument("--frames", default=None, metavar="START-END", help="Frame range [start, end)")
     p.add_argument("--scale", type=float, default=None, help="Output scale factor")
@@ -996,14 +1036,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Remotion-compatible GL backend hint (angle, swangle, egl, ...); accepted, native engine renders without OpenGL")
     p.set_defaults(func=cmd_render)
 
-    p = sub.add_parser("still", help="Render a single frame via the C bridge")
+    p = sub.add_parser("still", help="Render a single frame")
     p.add_argument("input", help="Input .rscene/.json/.tsx")
     p.add_argument("output", help="Output image path")
     p.add_argument("--frame", type=int, default=0, help="Frame index (default 0)")
     p.add_argument("--props", default=None, help="JSON input props")
     p.add_argument("--asset-root", default=None, help="Asset root directory")
-    p.add_argument("--image-format", default="png", choices=["png", "jpeg", "jpg", "webp"],
-                   help="Output image format (default png)")
+    p.add_argument("--engine", default="rattle", choices=["rattle", "skia-preview"],
+                   help="Use skia-preview for TSX on macOS without a native Rattle build")
+    p.add_argument("--image-format", choices=["png", "jpeg", "jpg", "webp"],
+                   help="Image format (Skia infers from filename, native default png)")
+    p.add_argument("--quality", type=int, help="JPEG or WebP quality with skia-preview, 0 through 100")
     p.add_argument("--scale", type=float, default=None, help="Output scale factor")
     p.add_argument("--engine-bin", default=None, metavar="PATH",
                    help="Explicit native remotion-rattle engine binary path")

@@ -2,7 +2,7 @@
 
 > [!WARNING]
 > **Experimental prototype.** The native Rattle renderer requires Linux x86-64.
-> An [optional Skia preview](tools/tsx_compiler/README.md#browser-free-previews) can render TSX on other supported platforms.
+> On macOS, use the [Skia engine](tools/tsx_compiler/README.md#browser-free-previews) for TSX images, video and PNG sequences.
 > Arbitrary DOM and CSS outside the Tier A subset remain incomplete.
 
 **Remotion rewritten from scratch in Rattle — zero Chromium, zero Node.js runtime, formally verified.**
@@ -60,6 +60,18 @@ packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Signal.tsx 
 Pass `--props '{"exportFiles":true}'` to the first preview command to also save
 [WebVTT captions and a poster](tools/tsx_compiler/README.md#export-files-with-a-render)
 alongside the movie.
+
+On macOS, the same install supports `render` and `still` with
+`--engine skia-preview`. Export a ProRes 422 HQ master and a half-size
+WebP poster with the commands below. ProRes requires FFmpeg with `prores_ks`.
+
+```bash
+packages/cli/bin/remotion-rattle render tools/tsx_compiler/fixtures/Signal.tsx build/signal.mov --comp Signal --engine skia-preview
+packages/cli/bin/remotion-rattle still tools/tsx_compiler/fixtures/Signal.tsx build/reply.webp --comp Signal --engine skia-preview --frame 30 --scale 0.5 --quality 90
+```
+
+See [export formats](tools/tsx_compiler/README.md#export-formats) for HEVC,
+AV1 and WebM. The default for `render` and `still` remains native Rattle.
 
 Try the six-second [Aperture demo](tools/tsx_compiler/fixtures/Aperture.tsx) to see
 the dials rotate through a cube transition and a flip on macOS or Linux.

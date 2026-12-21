@@ -7,7 +7,7 @@
  *
  *   node tsx_cli.js compositions <entry.tsx> [--props JSON]
  *   node tsx_cli.js render <entry.tsx> <out.mp4> [--comp ID] [--frames S-E]
- *        [--codec h264|vp9] [--crf N] [--muted] [--props JSON] [--gl VAL]
+ *        [--engine rattle|skia-preview] [--codec CODEC] [--crf N] [--muted] [--props JSON] [--gl VAL]
  *   node tsx_cli.js still <entry.tsx> <out.png> [--comp ID] [--frame N]
  *        [--image-format png|jpeg|webp] [--scale F] [--props JSON] [--gl VAL]
  */
@@ -23,6 +23,9 @@ function parseFlags(argv) {
     const a = argv[i];
     if (a === '--muted') {
       out.muted = true;
+    } else if (a === '--engine') {
+      out.engine = argv[++i];
+      if (!out.engine) throw new Error('--engine requires a value');
     } else if (a === '--comp' || a === '--composition') {
       out.comp = argv[++i];
     } else if (a === '--frames') {
@@ -97,11 +100,14 @@ async function main() {
       outputLocation: out,
       compositionId: flags.comp,
       frameRange: flags.frames,
-      codec: flags.codec || 'h264',
+      engine: flags.engine,
+      codec: flags.codec,
+      pixelFormat: flags.pixelFormat,
+      scale: flags.scale,
       crf: flags.crf,
       muted: flags.muted === true,
       inputProps: flags.props || {},
-      concurrency: flags.concurrency || 1,
+      concurrency: flags.concurrency ?? 1,
       gl: flags.gl,
       onProgress: (ev) => {
         const rf = Number(ev.renderedFrames);
@@ -113,7 +119,9 @@ async function main() {
       },
     });
     const glPart = res.gl ? `, gl=${res.gl}` : '';
-    process.stdout.write(`Rendered ${res.frames} frames to ${res.outputPath} (${res.sizeInBytes} bytes, codec=${res.codec}${glPart})\n`);
+    const details = res.engine ? `, engine=${res.engine}, ${res.width}x${res.height}, ${res.pixelFormat}` : '';
+    process.stdout.write(`Rendered ${res.frames} frames to ${res.outputPath} (${res.sizeInBytes} bytes, codec=${res.codec}${details}${glPart})\n`);
+    for (const warning of res.warnings || []) console.warn(warning);
     if (res.artifactsDir) process.stdout.write(`Saved ${res.artifacts.length} artifacts in ${res.artifactsDir}\n`);
     return;
   }
@@ -127,7 +135,8 @@ async function main() {
       output: out,
       frame: flags.frame !== undefined ? flags.frame : 0,
       compositionId: flags.comp,
-      imageFormat: flags.imageFormat || 'png',
+      engine: flags.engine,
+      imageFormat: flags.imageFormat,
       scale: flags.scale,
       inputProps: flags.props || {},
       crf: flags.crf,
@@ -135,7 +144,9 @@ async function main() {
       gl: flags.gl,
     });
     const glPart = res.gl ? `, gl=${res.gl}` : '';
-    process.stdout.write(`Wrote ${res.output} (${res.width}x${res.height}, ${res.bytes} bytes${glPart})\n`);
+    const details = res.engine ? `, engine=${res.engine}, ${res.imageFormat}` : '';
+    process.stdout.write(`Wrote ${res.output} (${res.width}x${res.height}, ${res.bytes} bytes${details}${glPart})\n`);
+    for (const warning of res.warnings || []) console.warn(warning);
     if (res.artifactsDir) process.stdout.write(`Saved ${res.artifacts.length} artifacts in ${res.artifactsDir}\n`);
     return;
   }
