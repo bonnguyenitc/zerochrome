@@ -233,6 +233,24 @@ test('root paint styles cascade, zero strokes disappear and odd dash arrays repe
   assert.equal(byColor(ir, 255).length, 0);
 });
 
+test('SVG overflow applies inline style, class, presentation attribute and default in order', t => {
+  const s = project(t, `return <svg width={50} height={40} {...R.getInputProps()}>
+    <rect x={-10} y={-10} width={70} height={60} fill="#cd5399"/></svg>`);
+  for (const [props, clipped] of [
+    [{}, true],
+    [{overflow:'visible'}, false],
+    [{className:'overflow-visible'}, false],
+    [{className:'overflow-visible', overflow:'hidden'}, false],
+    [{className:'overflow-hidden', overflow:'visible'}, true],
+    [{className:'overflow-hidden', style:{overflow:'visible'}}, false],
+    [{className:'overflow-visible', style:{overflow:'clip'}}, true],
+  ]) {
+    const ops = s.renderSceneIR(0, 'Scene', props).ops;
+    assert.equal(ops.some(op => op.type === 'clip'), clipped, JSON.stringify(props));
+    assert.equal(ops.some(op => op.type === 'unclip'), clipped);
+  }
+});
+
 test('viewBox scaling honors nonzero origin, alignment, slice clipping and none', t => {
   const s = project(t, `return <svg width={120} height={80} viewBox="10 20 40 40"
     preserveAspectRatio={R.getInputProps().mode}>

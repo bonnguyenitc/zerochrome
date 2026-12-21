@@ -357,7 +357,7 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
   if (tag === 'svg') {
     const vb = parseViewBox(props.viewBox);
     const st = { ...style };
-    if ((props.style?.overflow ?? props.overflow) !== 'visible') st.overflow = 'hidden';
+    st.overflow ??= props.overflow === 'visible' ? 'visible' : 'hidden';
     if (st.width === undefined && props.width !== undefined) st.width = parseLength(props.width);
     if (st.height === undefined && props.height !== undefined) st.height = parseLength(props.height);
     if (vb && st.width === undefined) st.width = vb.w;
