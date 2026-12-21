@@ -281,6 +281,7 @@ export function createSession(entryPath, options = {}) {
       inputProps: inputProps || {},
       ops: layout.ops,
       audioOps: layout.audioOps,
+      ...(treeOut.markers?.length ? { markers: treeOut.markers } : {}),
       fonts: fonts.declarations(),
       warnings,
       barrierWaitMs: Number(treeOut.barrierWaitMs) || 0,
@@ -449,12 +450,25 @@ export function createSession(entryPath, options = {}) {
     return resolveCompositionMetadata(getComposition(id), inputProps);
   }
 
+  // Markers may be conditional or inside a Sequence. Walk the active trees
+  // without invoking Yoga, reading video frames or starting an encoder.
+  async function collectMarkers(id, inputProps = {}) {
+    const comp = await getResolvedComposition(id, inputProps);
+    const unique = new Map();
+    for (let f = 0; f < comp.durationInFrames; f++) {
+      const tree = await renderCompositionTreeAsync(loader.runtime, comp, f, inputProps);
+      for (const marker of tree.markers) unique.set(JSON.stringify(marker), marker);
+    }
+    return [...unique.values()].sort((a, b) => a.from - b.from);
+  }
+
   return {
     ...compiled,
     assets,
     getComposition,
     resolveCompositions,
     getResolvedComposition,
+    collectMarkers,
     renderSceneIR,
     renderSceneIRAsync,
     buildFrameRscene,

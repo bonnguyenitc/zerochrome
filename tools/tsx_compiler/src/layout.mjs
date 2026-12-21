@@ -357,6 +357,7 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
   if (tag === 'svg') {
     const vb = parseViewBox(props.viewBox);
     const st = { ...style };
+    if ((props.style?.overflow ?? props.overflow) !== 'visible') st.overflow = 'hidden';
     if (st.width === undefined && props.width !== undefined) st.width = parseLength(props.width);
     if (st.height === undefined && props.height !== undefined) st.height = parseLength(props.height);
     if (vb && st.width === undefined) st.width = vb.w;
@@ -780,7 +781,8 @@ export function layoutHostTree(hostNodes, opts) {
       else if (s.backgroundGradient && s.backgroundGradient.avg) childBg = [s.backgroundGradient.avg[0], s.backgroundGradient.avg[1], s.backgroundGradient.avg[2]];
     }
 
-    const shouldClip = style.overflow === 'hidden' && geom.axisAligned && node.w > 0 && node.h > 0 && node.children.length > 0;
+    const shouldClip = style.overflow === 'hidden' && geom.axisAligned && node.w > 0 && node.h > 0 &&
+      (node.children.length > 0 || node.kind === 'svg');
     if (shouldClip) {
       const box = {
         x: Math.round(geom.bbox.x),
@@ -796,7 +798,7 @@ export function layoutHostTree(hostNodes, opts) {
     if (node.kind === 'text') emitText(node, geom, alphaMul, childBg);
     else if (node.kind === 'img') emitImage(node, geom, alphaMul);
     else if (node.kind === 'video') emitVideo(node, geom, alphaMul);
-    else if (node.kind === 'svg') emitSvg(node, geom, alphaMul);
+    else if (node.kind === 'svg') emitSvg(node, M, alphaMul);
     else if (node.kind === 'native') emitNative(node, geom, alphaMul);
 
     const kids = node.children
@@ -1467,23 +1469,30 @@ export function layoutHostTree(hostNodes, opts) {
     return c || fallback;
   };
 
-  const emitSvg = (node, geom, alphaMul) => {
+  const emitSvg = (node, world, alphaMul) => {
     const props = node.props || {};
     const vb = node.viewBox;
-    const box = geom.axisAligned
-      ? geom.bbox
-      : { x: geom.cx - (node.w * geom.sx) / 2, y: geom.cy - (node.h * geom.sy) / 2, w: node.w * geom.sx, h: node.h * geom.sy };
-    if (box.w <= 0 || box.h <= 0) return;
-    let s = 1;
-    let ox = box.x;
-    let oy = box.y;
-    if (vb && vb.w > 0 && vb.h > 0) {
-      s = Math.min(box.w / vb.w, box.h / vb.h);
-      ox = box.x + (box.w - vb.w * s) / 2 - vb.x * s;
-      oy = box.y + (box.h - vb.h * s) / 2 - vb.y * s;
+    if (node.w <= 0 || node.h <= 0 || (vb && (vb.w <= 0 || vb.h <= 0))) return;
+    // Fit the viewBox in local coordinates before applying ancestor and CSS
+    // transforms. Fitting into the transformed bounding box loses rotation.
+    const viewport = { ...IDENTITY, e: node.x, f: node.y };
+    if (vb) {
+      const [align, fit] = String(props.preserveAspectRatio || 'xMidYMid meet').trim().split(/\s+/);
+      viewport.a = node.w / vb.w;
+      viewport.d = node.h / vb.h;
+      if (align !== 'none') {
+        const match = /^x(Min|Mid|Max)Y(Min|Mid|Max)$/.exec(align);
+        const fraction = { Min: 0, Mid: 0.5, Max: 1 };
+        const scale = (fit === 'slice' ? Math.max : Math.min)(viewport.a, viewport.d);
+        viewport.a = viewport.d = scale;
+        viewport.e += (node.w - vb.w * scale) * fraction[match?.[1] ?? 'Mid'];
+        viewport.f += (node.h - vb.h * scale) * fraction[match?.[2] ?? 'Mid'];
+      }
+      viewport.e -= vb.x * viewport.a;
+      viewport.f -= vb.y * viewport.d;
     }
     const currentCol = (node.textStyle && node.textStyle.color) || [255, 255, 255, 255];
-    const baseM = { a: s, b: 0, c: 0, d: s, e: ox, f: oy };
+    const baseM = matMul(world, viewport);
 
     const toColor = (v, opacity) => {
       const c = SvgColor(v, null, currentCol);
@@ -1546,13 +1555,16 @@ export function layoutHostTree(hostNodes, opts) {
       }
     };
 
+    const rootStyle = props.style ?? {};
     const rootState = {
-      fill: props.fill,
-      stroke: props.stroke,
-      strokeWidth: props.strokeWidth,
-      fillOpacity: props.fillOpacity !== undefined ? parseFloat(props.fillOpacity) : 1,
-      strokeOpacity: props.strokeOpacity !== undefined ? parseFloat(props.strokeOpacity) : 1,
-      fillRule: props.fillRule || 'nonzero',
+      fill: rootStyle.fill ?? props.fill ?? '#000',
+      stroke: rootStyle.stroke ?? props.stroke,
+      strokeWidth: rootStyle.strokeWidth ?? props.strokeWidth,
+      strokeDasharray: rootStyle.strokeDasharray ?? props.strokeDasharray,
+      strokeDashoffset: rootStyle.strokeDashoffset ?? props.strokeDashoffset,
+      fillOpacity: parseFloat(rootStyle.fillOpacity ?? props.fillOpacity ?? 1),
+      strokeOpacity: parseFloat(rootStyle.strokeOpacity ?? props.strokeOpacity ?? 1),
+      fillRule: rootStyle.fillRule ?? props.fillRule ?? 'nonzero',
       opacity: props.opacity !== undefined ? parseFloat(props.opacity) : 1,
       fontSize: props.fontSize ?? (node.textStyle && node.textStyle.fontSize) ?? 16,
       fontWeight: props.fontWeight ?? (node.textStyle && node.textStyle.fontWeight) ?? 400,
@@ -1579,46 +1591,50 @@ export function layoutHostTree(hostNodes, opts) {
       return Number.isFinite(n) ? n : 400;
     };
 
-    const emitDashedLine = (x1, y1, x2, y2, sw, color, dashStr, dashOffRaw) => {
-      const parts = String(dashStr).trim().split(/[\s,]+/).map(Number).filter((v) => Number.isFinite(v) && v > 0);
-      if (parts.length === 0) {
-        emitDotLine(x1, y1, x2, y2, sw, color);
-        return;
-      }
-      const pattern = parts.length % 2 === 1 ? [...parts, ...parts] : parts;
+    // Carry dash phase across corners and tessellated curves. Each subpath
+    // starts a new pattern. The closing segment continues that pattern.
+    const strokePoints = (points, closed, sw, color, state, scale) => {
+      if (points.length < 2 || !color?.[3] || !Number.isFinite(sw) || sw <= 0) return;
+      const parts = String(state.strokeDasharray ?? 'none').trim().split(/[\s,]+/).map(n => parseFloat(n) * scale);
+      const pattern = parts.length % 2 ? [...parts, ...parts] : parts;
       const period = pattern.reduce((a, b) => a + b, 0);
-      const dx = x2 - x1;
-      const dy = y2 - y1;
-      const totalLen = Math.hypot(dx, dy);
-      if (totalLen < 0.5 || period <= 0) return;
-      const ux = dx / totalLen;
-      const uy = dy / totalLen;
-      const off = (((parseFloat(dashOffRaw) || 0) % period) + period) % period;
-      let dist = -off;
-      let idx = 0;
-      while (dist < totalLen) {
-        const segLen = pattern[idx % pattern.length];
-        const a = Math.max(0, dist);
-        const b = Math.min(totalLen, dist + segLen);
-        if (idx % 2 === 0 && b > a + 0.5) {
-          emitDotLine(x1 + ux * a, y1 + uy * a, x1 + ux * b, y1 + uy * b, sw, color);
+      const dashed = Number.isFinite(period) && period >= 0.5 && pattern.every(n => n >= 0);
+      const offset = (parseFloat(state.strokeDashoffset) || 0) * scale;
+      let distance = 0;
+      for (let i = 1; i < points.length + Number(closed); i++) {
+        const [x, y] = points[i - 1];
+        const [x2, y2] = points[i % points.length];
+        const dx = x2 - x, dy = y2 - y;
+        const len = Math.hypot(dx, dy);
+        if (!len || !Number.isFinite(len)) continue;
+        if (!dashed) {
+          emitDotLine(x, y, x2, y2, sw, color, i > 1);
+          continue;
         }
-        dist += segLen;
-        idx++;
+        let pos = -(((offset + distance) % period + period) % period);
+        for (let j = 0; pos < len; j = (j + 1) % pattern.length) {
+          const end = pos + pattern[j];
+          const a = Math.max(0, pos), b = Math.min(len, end);
+          if (j % 2 === 0 && b - a > 0.5) {
+            emitDotLine(x + dx * a / len, y + dy * a / len, x + dx * b / len, y + dy * b / len, sw, color);
+          }
+          pos = end;
+        }
+        distance += len;
       }
     };
 
     const walk = (el, inherited) => {
-      const tag = el.tag;
-      const p = el.props || {};
+      let tag = el.tag;
+      let p = el.props || {};
       const stInline = p.style && typeof p.style === 'object' ? p.style : {};
-      const op = inherited.opacity * (p.opacity !== undefined ? parseFloat(p.opacity) : stInline.opacity !== undefined ? parseFloat(stInline.opacity) : 1);
-      const fillVal = p.fill !== undefined ? p.fill : stInline.fill !== undefined ? stInline.fill : inherited.fill;
-      const strokeVal = p.stroke !== undefined ? p.stroke : stInline.stroke !== undefined ? stInline.stroke : inherited.stroke;
-      const strokeWidthVal = p.strokeWidth !== undefined ? p.strokeWidth : stInline.strokeWidth !== undefined ? stInline.strokeWidth : inherited.strokeWidth;
-      const fillOp = p.fillOpacity !== undefined ? parseFloat(p.fillOpacity) : inherited.fillOpacity;
-      const strokeOp = p.strokeOpacity !== undefined ? parseFloat(p.strokeOpacity) : inherited.strokeOpacity;
-      const fillRule = p.fillRule || inherited.fillRule || 'nonzero';
+      const op = inherited.opacity * parseFloat(stInline.opacity ?? p.opacity ?? 1);
+      const fillVal = stInline.fill ?? p.fill ?? inherited.fill;
+      const strokeVal = stInline.stroke ?? p.stroke ?? inherited.stroke;
+      const strokeWidthVal = stInline.strokeWidth ?? p.strokeWidth ?? inherited.strokeWidth;
+      const fillOp = parseFloat(stInline.fillOpacity ?? p.fillOpacity ?? inherited.fillOpacity);
+      const strokeOp = parseFloat(stInline.strokeOpacity ?? p.strokeOpacity ?? inherited.strokeOpacity);
+      const fillRule = stInline.fillRule ?? p.fillRule ?? inherited.fillRule;
       const fontSizeVal = p.fontSize ?? stInline.fontSize ?? inherited.fontSize;
       const fontWeightVal = p.fontWeight ?? stInline.fontWeight ?? inherited.fontWeight;
       const fontFamilyVal = p.fontFamily ?? stInline.fontFamily ?? inherited.fontFamily;
@@ -1626,12 +1642,15 @@ export function layoutHostTree(hostNodes, opts) {
       const dominantBaselineVal = p.dominantBaseline ?? stInline.dominantBaseline ?? inherited.dominantBaseline;
       const localM = p.transform ? parseSvgTransform(p.transform) : IDENTITY;
       const curM = p.transform ? matMul(inherited.M, localM) : inherited.M;
-      const curScale = Math.hypot(curM.a, curM.b) || s;
+      const curScale = Math.hypot(curM.a, curM.b);
+      if (!curScale || !Number.isFinite(curScale)) return;
 
       const nextState = {
         fill: fillVal,
         stroke: strokeVal,
         strokeWidth: strokeWidthVal,
+        strokeDasharray: stInline.strokeDasharray ?? p.strokeDasharray ?? inherited.strokeDasharray,
+        strokeDashoffset: stInline.strokeDashoffset ?? p.strokeDashoffset ?? inherited.strokeDashoffset,
         fillOpacity: fillOp,
         strokeOpacity: strokeOp,
         fillRule,
@@ -1651,6 +1670,32 @@ export function layoutHostTree(hostNodes, opts) {
 
       if (tag === 'defs' || tag === 'linearGradient' || tag === 'radialGradient' || tag === 'clipPath' || tag === 'title') {
         return;
+      }
+
+      // Two diagonal corners are insufficient for a rotated rectangle.
+      // Reuse the path tessellator for non-axis-aligned primitive outlines.
+      if (Math.abs(curM.b) > 1e-6 || Math.abs(curM.c) > 1e-6 || nextState.strokeDasharray) {
+        if (tag === 'rect') {
+          const x = parseFloat(p.x) || 0, y = parseFloat(p.y) || 0;
+          const w = parseFloat(p.width), h = parseFloat(p.height);
+          if (!(w > 0 && h > 0)) return;
+          const rx = clamp(parseFloat(p.rx ?? p.ry) || 0, 0, w / 2);
+          const ry = clamp(parseFloat(p.ry ?? p.rx) || 0, 0, h / 2);
+          const arc = `A${rx} ${ry} 0 0 1`;
+          const d = rx && ry
+            ? `M${x+rx} ${y} H${x+w-rx} ${arc} ${x+w} ${y+ry} V${y+h-ry} ${arc} ${x+w-rx} ${y+h} H${x+rx} ${arc} ${x} ${y+h-ry} V${y+ry} ${arc} ${x+rx} ${y} Z`
+            : `M${x} ${y} h${w} v${h} h${-w} Z`;
+          p = { ...p, d };
+          tag = 'path';
+        } else if (tag === 'circle' || tag === 'ellipse') {
+          const x = parseFloat(p.cx) || 0, y = parseFloat(p.cy) || 0;
+          const rx = parseFloat(tag === 'circle' ? p.r : p.rx);
+          const ry = parseFloat(tag === 'circle' ? p.r : p.ry);
+          if (!(rx > 0 && ry > 0)) return;
+          const arc = `A${rx} ${ry} 0 0 1`;
+          p = { ...p, d: `M${x+rx} ${y} ${arc} ${x-rx} ${y} ${arc} ${x+rx} ${y} Z` };
+          tag = 'path';
+        }
       }
 
       if (tag === 'rect') {
@@ -1675,8 +1720,8 @@ export function layoutHostTree(hostNodes, opts) {
           }
         }
         const stroke = toColor(strokeVal, op * strokeOp);
-        if (stroke && stroke[3] > 0) {
-          const sw = Math.max(1, Math.round((parseFloat(strokeWidthVal) || 1) * curScale));
+        if (stroke && stroke[3] > 0 && parseFloat(strokeWidthVal ?? 1) > 0) {
+          const sw = Math.max(1, Math.round(parseFloat(strokeWidthVal ?? 1) * curScale));
           ops.push({ type: 'rect', x: Math.round(left), y: Math.round(top), w: Math.max(1, Math.round(rw)), h: sw, radius: 0, color: stroke });
           ops.push({ type: 'rect', x: Math.round(left), y: Math.round(top + rh - sw), w: Math.max(1, Math.round(rw)), h: sw, radius: 0, color: stroke });
           ops.push({ type: 'rect', x: Math.round(left), y: Math.round(top), w: sw, h: Math.max(1, Math.round(rh)), radius: 0, color: stroke });
@@ -1698,8 +1743,8 @@ export function layoutHostTree(hostNodes, opts) {
           emitEllipseFill(cx, cy, rx, ry, fill);
         }
         const stroke = toColor(strokeVal, op * strokeOp);
-        if (stroke && stroke[3] > 0 && rx > 0 && ry > 0) {
-          const sw = Math.max(1, (parseFloat(strokeWidthVal) || 1) * curScale);
+        if (stroke && stroke[3] > 0 && rx > 0 && ry > 0 && parseFloat(strokeWidthVal ?? 1) > 0) {
+          const sw = Math.max(1, parseFloat(strokeWidthVal ?? 1) * curScale);
           if (Math.abs(rx - ry) <= 1.2) {
             const outerR = Math.max(1, Math.round((rx + ry) * 0.5 + sw * 0.5));
             const innerR = Math.max(0, Math.round((rx + ry) * 0.5 - sw * 0.5));
@@ -1719,18 +1764,8 @@ export function layoutHostTree(hostNodes, opts) {
       if (tag === 'line') {
         const [x1, y1] = matApply(curM, parseFloat(p.x1) || 0, parseFloat(p.y1) || 0);
         const [x2, y2] = matApply(curM, parseFloat(p.x2) || 0, parseFloat(p.y2) || 0);
-        const stroke = toColor(strokeVal || '#000', op * strokeOp) || [0, 0, 0, clampByte(255 * op * alphaMul)];
-        const sw = Math.max(1, (parseFloat(strokeWidthVal) || 1) * curScale);
-        if (p.strokeDasharray) {
-          const scaledDash = String(p.strokeDasharray)
-            .trim()
-            .split(/[\s,]+/)
-            .map((n) => (parseFloat(n) || 0) * curScale)
-            .join(' ');
-          emitDashedLine(x1, y1, x2, y2, sw, stroke, scaledDash, (parseFloat(p.strokeDashoffset) || 0) * curScale);
-        } else {
-          emitDotLine(x1, y1, x2, y2, sw, stroke);
-        }
+        const stroke = toColor(strokeVal, op * strokeOp);
+        strokePoints([[x1, y1], [x2, y2]], false, parseFloat(strokeWidthVal ?? 1) * curScale, stroke, nextState, curScale);
         return;
       }
 
@@ -1744,21 +1779,14 @@ export function layoutHostTree(hostNodes, opts) {
         }
         const stroke = toColor(strokeVal, op * strokeOp);
         const fill = toColor(fillVal, op * fillOp);
-        const sw = Math.max(1, (parseFloat(strokeWidthVal) || 1) * curScale);
-        if (fill && fill[3] > 0 && tag === 'polygon' && pts.length >= 3) {
+        const sw = parseFloat(strokeWidthVal ?? 1) * curScale;
+        if (fill && fill[3] > 0 && pts.length >= 3) {
           const spans = scanlineFillSubpaths([{ points: pts, closed: true }], fillRule);
           for (const sp of spans) {
             ops.push({ type: 'rect', x: sp.x, y: sp.y, w: sp.w, h: sp.h, radius: 0, color: fill });
           }
         }
-        if (stroke && stroke[3] > 0 && pts.length >= 2) {
-          const segs = tag === 'polygon' ? pts.length : pts.length - 1;
-          for (let i = 0; i < segs; i++) {
-            const a = pts[i];
-            const b = pts[(i + 1) % pts.length];
-            emitDotLine(a[0], a[1], b[0], b[1], sw, stroke, i > 0);
-          }
-        }
+        strokePoints(pts, tag === 'polygon', sw, stroke, nextState, curScale);
         return;
       }
 
@@ -1780,20 +1808,9 @@ export function layoutHostTree(hostNodes, opts) {
         }
         const stroke = toColor(strokeVal, op * strokeOp);
         if (stroke && stroke[3] > 0) {
-          const sw = Math.max(1, (parseFloat(strokeWidthVal) || 1) * curScale);
+          const sw = parseFloat(strokeWidthVal ?? 1) * curScale;
           for (const sub of subpaths) {
-            const pts = sub.points;
-            if (pts.length < 2) continue;
-            for (let i = 0; i < pts.length - 1; i++) {
-              emitDotLine(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], sw, stroke, i > 0);
-            }
-            if (sub.closed) {
-              const last = pts[pts.length - 1];
-              const first = pts[0];
-              if (Math.hypot(last[0] - first[0], last[1] - first[1]) > 0.5) {
-                emitDotLine(last[0], last[1], first[0], first[1], sw, stroke, true);
-              }
-            }
+            strokePoints(sub.points, sub.closed, sw, stroke, nextState, curScale);
           }
         }
         return;

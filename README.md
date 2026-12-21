@@ -33,6 +33,7 @@ See the [recorded results](docs/benchmarks/results.json) or watch the [19-second
 
 - **Pure-Rattle Core (`crates/`, `specs/`)**: Deterministic fixed-point math (`spring`, `bezier`, `interpolate`), SVG paths, RGBA compositor & transitions, drift-free DSP/FFT/WSOLA, PNG/GIF/JPEG codecs, SFNT fonts/layout, and Z-buffered 3D PBR — all verified with `502/502` AnTT proofs.
 - **Zero-Chromium TSX Compiler (`tools/tsx_compiler/`)**: Compiles Remotion `.tsx` directly (Tailwind CSS, 2D CSS Grid, `backdrop-blur`, gradients, `boxShadow`, SVG paths, beat-locked audio hooks) with zero browser processes.
+  See the [Remotion compatibility checks](tools/tsx_compiler/README.md#remotion-compatibility) for tested features, known limits and a two-second example with captions, markers and animated SVG.
 - **Vulkan WGSL GPU & AVX2 Tooling (`tools/skia_gpu/`, `tools/motion_blur/`, `tools/av_sync/`)**: 10 Vulkan compute pipelines (`--gpu`), 180° linear-light AVX2 shutter motion blur, and `8 ms` AVX2 BPM/LUFS audio analysis.
 - **WASM `<Player>`, Studio v6 & AI Director (`packages/player-wasm/`, `studio/`, `tools/director/`, `tools/mcp/`)**: `15.7 KB` WASM32 `<Player>` (`300+ fps`), live GPU preview studio, 5-pillar broadcast QA + self-healing MCP server, OpenTimelineIO export, and Lambda/Cloud Run control planes.
 

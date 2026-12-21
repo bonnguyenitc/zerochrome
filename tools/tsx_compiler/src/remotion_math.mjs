@@ -162,6 +162,7 @@ try {
   official = null;
 }
 
+export const remotionVersion = official?.version;
 export const mathSource = official ? `remotion@${official.version} (official dist/cjs pure JS modules)` : 'internal fallback port';
 
 export const random = official ? official.random : fallbackRandom;
