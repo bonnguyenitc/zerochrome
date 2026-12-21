@@ -89,6 +89,18 @@ test('Solid paints above its CSS background and obeys loop and speed', t => {
   }
 });
 
+test('rounded Solid clips its paint and keeps a partial background off the canvas', t => {
+  const s = project(t, `return <R.Solid width={100} height={100} color="#9a0000"
+    style={{borderRadius:50,backgroundColor:'#510000'}}/>`);
+  const ir = s.renderSceneIR(0,'Scene');
+  assert.deepEqual(ir.ops[0].top,[0,0,0]);
+  for (const red of [81,154]) {
+    const [layer] = byColor(ir,red);
+    assert.equal(layer.type,'circle');
+    assert.equal(layer.r,50);
+  }
+});
+
 test('nested rate changes, trims, loops and freeze share the composition clock', async t => {
   const session = project(t, `const Clock=()=> <div>{String(R.useCurrentFrame())}</div>;
     return <R.Sequence from={2} playbackRate={2} durationInFrames={8} loop>
@@ -239,6 +251,23 @@ test('nested sequence, loop, series and freeze markers have composition-relative
     <R.Marker from={18}>outside</R.Marker>
   </R.Sequence>;`);
   assert.deepEqual((await s.collectMarkers('Scene')).map(m => [m.from, m.note]), [[3,'tick'],[5,'cut'],[8,'tick']]);
+});
+
+test('marker endpoints use the full parent clock, even beyond the root duration in source frames', async t => {
+  const s = project(t, `return <>
+    <R.Sequence playbackRate={2}><R.Marker from={4} durationInFrames={6}>fast</R.Marker></R.Sequence>
+    <R.Sequence playbackRate={10}>
+      <R.Sequence playbackRate={()=>1}><R.Marker from={154} durationInFrames={4}>late</R.Marker></R.Sequence>
+    </R.Sequence>
+    <R.Sequence from={2} playbackRate={f=>f===0?1:2}>
+      <R.Marker from={0} durationInFrames={5}>ramp</R.Marker>
+    </R.Sequence>
+  </>`);
+  const markers = await s.collectMarkers('Scene');
+  assert.deepEqual(markers.map(m=>m.note),['fast','ramp','late']);
+  assert.deepEqual(markers.slice(0,2).map(m=>[m.from,m.durationInFrames]),[[2,3],[2,3]]);
+  assert.equal(markers[2].from,15.4);
+  assert.ok(Math.abs(markers[2].durationInFrames-0.4)<1e-12);
 });
 
 test('invalid marker and unsupported solid effects fail explicitly', t => {
