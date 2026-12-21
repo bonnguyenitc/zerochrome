@@ -11,6 +11,7 @@ import { parseGridTracks, parseGridPlacement, resolveTrackSizes, placeGridItems 
 import { parseSvgPath, parseSvgTransform, scanlineFillSubpaths } from './svg_path.mjs';
 import {
   measureVtextWidth,
+  measureTextWidth,
   wrapText,
   measureTextBlock,
   defaultLineHeight,
@@ -200,11 +201,14 @@ function setDimension(y, setter, percentSetter, value) {
   }
 }
 
-function applyYogaStyle(y, style) {
-  // Flex direction: plain HTML elements are block-like (column stack) unless
-  // CSS `display:flex` is requested, in which case row is the CSS default.
-  const isFlex = style.display === 'flex';
-  const fd = style.flexDirection || (isFlex ? 'row' : 'column');
+function applyYogaStyle(y, style, tag) {
+  // Flex direction: plain HTML blocks stack vertically; flex and inline spans flow horizontally.
+  const isFlex = style.display === 'flex' || style.display === 'inline-flex';
+  const isInline =
+    style.display === 'inline' ||
+    style.display === 'inline-block' ||
+    ((tag === 'span' || tag === 'code') && (!style.display || style.display === 'inline'));
+  const fd = style.flexDirection || (isFlex || isInline ? 'row' : 'column');
   y.setFlexDirection(mapFlexDirection(fd));
   if (style.flexWrap) y.setFlexWrap(style.flexWrap === 'wrap' ? Y.WRAP_WRAP : Y.WRAP_NO_WRAP);
   if (style.justifyContent) y.setJustifyContent(mapJustify(style.justifyContent));
@@ -273,12 +277,13 @@ function applyYogaStyle(y, style) {
 // ---------------------------------------------------------------------------
 // Build layout tree
 // ---------------------------------------------------------------------------
-function makeTextLeaf(text, textStyle, style) {
-  const size = Math.max(1, Math.round(textStyle.fontSize));
+function makeTextLeaf(text, textStyle, style, fonts = null) {
+  const font = fonts && fonts.enabled ? fonts.resolveFont(textStyle) : null;
   return {
     kind: 'text',
     text: applyTextTransform(String(text), textStyle.textTransform),
     textStyle,
+    font,
     style: style || {},
     children: [],
     yoga: null,
@@ -286,14 +291,16 @@ function makeTextLeaf(text, textStyle, style) {
 }
 
 function buildLayoutNode(hostEl, inheritedText, ctx) {
-  const { assets, warn, canvasWidth, canvasHeight } = ctx;
+  const { assets, fonts, warn, canvasWidth, canvasHeight } = ctx;
   const tag = hostEl.tag;
   const props = hostEl.props || {};
 
   if (tag === '#text') {
     const t = String(hostEl.text ?? '');
-    if (t.trim() === '') return null;
-    return makeTextLeaf(t, inheritedText, {});
+    const pre = inheritedText && (inheritedText.whiteSpace === 'pre' || inheritedText.whiteSpace === 'pre-wrap');
+    if (!pre && t.trim() === '') return null;
+    if (t.length === 0) return null;
+    return makeTextLeaf(t, inheritedText, {}, fonts);
   }
   if (tag === '#audio') {
     ctx.audioProps.push(props);
@@ -363,7 +370,9 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
   const elemChildren = [];
   for (const ch of rawChildren) {
     if (ch.tag === '#text') {
-      if (String(ch.text ?? '').trim() !== '') textBits.push(String(ch.text));
+      const rawCh = String(ch.text ?? '');
+      const pre = textStyle.whiteSpace === 'pre' || textStyle.whiteSpace === 'pre-wrap';
+      if (pre ? rawCh.length > 0 : rawCh.trim() !== '') textBits.push(rawCh);
     } else if (ch.tag !== '#audio') {
       elemChildren.push(ch);
     } else {
@@ -373,10 +382,11 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
 
   if (elemChildren.length === 0 && textBits.length > 0) {
     const rawText = textBits.join('');
-    if (rawText.trim() === '') {
+    const pre = textStyle.whiteSpace === 'pre' || textStyle.whiteSpace === 'pre-wrap';
+    if (!pre && rawText.trim() === '') {
       return { kind: 'element', tag, props, style, children: [], yoga: null };
     }
-    return makeTextLeaf(rawText, textStyle, style);
+    return makeTextLeaf(rawText, textStyle, style, fonts);
   }
 
   const node = { kind: 'element', tag, props, style, children: [], yoga: null };
@@ -518,16 +528,18 @@ function createYogaTree(node) {
   const y = Y.Node.create();
   node.yoga = y;
   const st = node.style || {};
-  applyYogaStyle(y, st);
+  applyYogaStyle(y, st, node.tag);
 
   if (node.kind === 'text') {
     const ts = node.textStyle;
     const size = Math.max(1, Math.round(ts.fontSize));
     const lh = resolveLineHeight(ts.lineHeight, size);
     const text = node.text;
+    const font = node.font || null;
     y.setMeasureFunc((width, widthMode, height, heightMode) => {
       const maxW = widthMode === Y.MEASURE_MODE_UNDEFINED ? Infinity : Math.max(0, width);
-      const m = measureTextBlock(text, size, maxW, lh);
+      const noWrap = ts.whiteSpace === 'pre' || ts.whiteSpace === 'nowrap';
+      const m = measureTextBlock(text, size, noWrap ? Infinity : maxW, lh, font);
       let outW;
       if (widthMode === Y.MEASURE_MODE_EXACTLY) outW = width;
       else if (widthMode === Y.MEASURE_MODE_AT_MOST) outW = Math.min(m.width, Math.max(0, width));
@@ -583,7 +595,8 @@ export function layoutHostTree(hostNodes, opts) {
     }
   };
 
-  const ctx = { assets, warn, canvasWidth: width, canvasHeight: height, audioProps: [] };
+  const fonts = opts.fonts || null;
+  const ctx = { assets, fonts, warn, canvasWidth: width, canvasHeight: height, audioProps: [] };
 
   const rootYoga = Y.Node.create();
   rootYoga.setWidth(width);
@@ -725,6 +738,15 @@ export function layoutHostTree(hostNodes, opts) {
     ];
   };
 
+  const clipStack = [];
+  const intersectRect = (a, b) => {
+    const x1 = Math.max(a.x, b.x);
+    const y1 = Math.max(a.y, b.y);
+    const x2 = Math.min(a.x + a.w, b.x + b.w);
+    const y2 = Math.min(a.y + a.h, b.y + b.h);
+    return { x: x1, y: y1, w: Math.max(0, x2 - x1), h: Math.max(0, y2 - y1) };
+  };
+
   const emitNode = (node, parentM, inheritedAlpha, bgCtx) => {
     const style = node.style || {};
     const alphaMul = clamp(inheritedAlpha * (style.opacity ?? 1), 0, 1);
@@ -758,6 +780,19 @@ export function layoutHostTree(hostNodes, opts) {
       else if (s.backgroundGradient && s.backgroundGradient.avg) childBg = [s.backgroundGradient.avg[0], s.backgroundGradient.avg[1], s.backgroundGradient.avg[2]];
     }
 
+    const shouldClip = style.overflow === 'hidden' && geom.axisAligned && node.w > 0 && node.h > 0 && node.children.length > 0;
+    if (shouldClip) {
+      const box = {
+        x: Math.round(geom.bbox.x),
+        y: Math.round(geom.bbox.y),
+        w: Math.max(0, Math.round(geom.bbox.w)),
+        h: Math.max(0, Math.round(geom.bbox.h)),
+      };
+      const active = clipStack.length > 0 ? intersectRect(clipStack[clipStack.length - 1], box) : box;
+      clipStack.push(active);
+      ops.push({ type: 'clip', x: active.x, y: active.y, w: active.w, h: active.h });
+    }
+
     if (node.kind === 'text') emitText(node, geom, alphaMul, childBg);
     else if (node.kind === 'img') emitImage(node, geom, alphaMul);
     else if (node.kind === 'video') emitVideo(node, geom, alphaMul);
@@ -772,6 +807,16 @@ export function layoutHostTree(hostNodes, opts) {
         return za - zb || a.i - b.i;
       });
     for (const { c } of kids) emitNode(c, M, alphaMul, childBg);
+
+    if (shouldClip) {
+      clipStack.pop();
+      if (clipStack.length > 0) {
+        const prev = clipStack[clipStack.length - 1];
+        ops.push({ type: 'clip', x: prev.x, y: prev.y, w: prev.w, h: prev.h });
+      } else {
+        ops.push({ type: 'unclip' });
+      }
+    }
   };
 
   const emitBoxDecor = (node, geom, alphaMul, bgCtx) => {
@@ -1247,6 +1292,7 @@ export function layoutHostTree(hostNodes, opts) {
     const text = node.text;
     if (!text || text.trim() === '' || alphaMul <= 0) return;
     const ts = node.textStyle;
+    const font = node.font || null;
     const baseSize = Math.max(1, Math.round(ts.fontSize));
     const sizeScale = geom.sy || 1;
     const sizePx = Math.max(1, Math.round(baseSize * sizeScale));
@@ -1257,7 +1303,9 @@ export function layoutHostTree(hostNodes, opts) {
     const padT = node.padT || 0;
     const padB = node.padB || 0;
     const innerW = Math.max(1, node.w - padL - padR);
-    const lines = wrapText(text, baseSize, innerW);
+    const preserveSpace = ts.whiteSpace === 'pre' || ts.whiteSpace === 'pre-wrap';
+    const noWrap = ts.whiteSpace === 'pre' || ts.whiteSpace === 'nowrap';
+    const lines = noWrap ? String(text).split('\n') : wrapText(text, baseSize, innerW, font);
     const col = ts.color || [0, 0, 0, 255];
     const a = clampByte(col[3] * alphaMul);
     if (a <= 0) return;
@@ -1273,6 +1321,51 @@ export function layoutHostTree(hostNodes, opts) {
       w: Math.max(1, outerBox.w - (padL + padR) * sx),
       h: Math.max(1, outerBox.h - (padT + padB) * sy),
     };
+    const st = node.style || {};
+    const flexCenterH = st.display === 'flex' && st.justifyContent === 'center';
+    const flexEndH = st.display === 'flex' && st.justifyContent === 'flex-end';
+    const effAlign =
+      ts.textAlign && ts.textAlign !== 'left'
+        ? ts.textAlign
+        : flexCenterH
+          ? 'center'
+          : flexEndH
+            ? 'right'
+            : 'left';
+    const totalTextH = lines.length * scaledLh;
+    const flexVertOff =
+      st.display === 'flex' && st.alignItems === 'center'
+        ? (box.h - totalTextH) / 2
+        : st.display === 'flex' && st.alignItems === 'flex-end'
+          ? box.h - totalTextH
+          : 0;
+
+    if (font) {
+      const alignCode = effAlign === 'center' ? 1 : effAlign === 'right' ? 2 : 0;
+      const glyphSpan = font.ascentPx(sizePx) + font.descentPx(sizePx);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line) continue;
+        let anchorX;
+        if (alignCode === 1) anchorX = box.x + box.w / 2;
+        else if (alignCode === 2) anchorX = box.x + box.w;
+        else anchorX = box.x;
+        const yTop = box.y + flexVertOff + i * scaledLh + (scaledLh - glyphSpan) / 2;
+        ops.push({
+          type: 'ttftext',
+          fontId: font.id,
+          align: alignCode,
+          text: line,
+          preserveSpace,
+          x: Math.round(anchorX),
+          y: Math.round(yTop),
+          sizePx,
+          color: [col[0], col[1], col[2], a],
+        });
+      }
+      return;
+    }
+
     // VTEXT has no alpha channel in the DSL: approximate translucency by
     // blending the glyph colour toward the effective background behind it.
     let drawColor = [col[0], col[1], col[2]];
@@ -1290,13 +1383,14 @@ export function layoutHostTree(hostNodes, opts) {
       if (!line) continue;
       const lineW = measureVtextWidth(line, sizePx);
       let cx;
-      if (ts.textAlign === 'center') cx = box.x + box.w / 2;
-      else if (ts.textAlign === 'right') cx = box.x + box.w - lineW / 2;
+      if (effAlign === 'center') cx = box.x + box.w / 2;
+      else if (effAlign === 'right') cx = box.x + box.w - lineW / 2;
       else cx = box.x + lineW / 2;
-      const yTop = box.y + i * scaledLh + (scaledLh - sizePx) / 2;
+      const yTop = box.y + flexVertOff + i * scaledLh + (scaledLh - sizePx) / 2;
       ops.push({
         type: 'text',
         text: line,
+        preserveSpace,
         cx: Math.round(cx),
         y: Math.round(yTop),
         sizePx,
@@ -1460,19 +1554,76 @@ export function layoutHostTree(hostNodes, opts) {
       strokeOpacity: props.strokeOpacity !== undefined ? parseFloat(props.strokeOpacity) : 1,
       fillRule: props.fillRule || 'nonzero',
       opacity: props.opacity !== undefined ? parseFloat(props.opacity) : 1,
+      fontSize: props.fontSize ?? (node.textStyle && node.textStyle.fontSize) ?? 16,
+      fontWeight: props.fontWeight ?? (node.textStyle && node.textStyle.fontWeight) ?? 400,
+      fontFamily: props.fontFamily ?? (node.textStyle && node.textStyle.fontFamily) ?? 'sans-serif',
+      textAnchor: props.textAnchor ?? 'start',
+      dominantBaseline: props.dominantBaseline ?? 'alphabetic',
       M: baseM,
+    };
+
+    const collectSvgText = (el) => {
+      if (!el) return '';
+      if (el.tag === '#text') return String(el.text ?? '');
+      let sOut = '';
+      for (const ch of el.children || []) sOut += collectSvgText(ch);
+      return sOut;
+    };
+
+    const parseSvgWeight = (w) => {
+      if (typeof w === 'number') return w;
+      const s0 = String(w ?? '').trim().toLowerCase();
+      if (s0 === 'bold' || s0 === 'bolder') return 700;
+      if (s0 === 'normal' || s0 === 'lighter') return 400;
+      const n = parseInt(s0, 10);
+      return Number.isFinite(n) ? n : 400;
+    };
+
+    const emitDashedLine = (x1, y1, x2, y2, sw, color, dashStr, dashOffRaw) => {
+      const parts = String(dashStr).trim().split(/[\s,]+/).map(Number).filter((v) => Number.isFinite(v) && v > 0);
+      if (parts.length === 0) {
+        emitDotLine(x1, y1, x2, y2, sw, color);
+        return;
+      }
+      const pattern = parts.length % 2 === 1 ? [...parts, ...parts] : parts;
+      const period = pattern.reduce((a, b) => a + b, 0);
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const totalLen = Math.hypot(dx, dy);
+      if (totalLen < 0.5 || period <= 0) return;
+      const ux = dx / totalLen;
+      const uy = dy / totalLen;
+      const off = (((parseFloat(dashOffRaw) || 0) % period) + period) % period;
+      let dist = -off;
+      let idx = 0;
+      while (dist < totalLen) {
+        const segLen = pattern[idx % pattern.length];
+        const a = Math.max(0, dist);
+        const b = Math.min(totalLen, dist + segLen);
+        if (idx % 2 === 0 && b > a + 0.5) {
+          emitDotLine(x1 + ux * a, y1 + uy * a, x1 + ux * b, y1 + uy * b, sw, color);
+        }
+        dist += segLen;
+        idx++;
+      }
     };
 
     const walk = (el, inherited) => {
       const tag = el.tag;
       const p = el.props || {};
-      const op = inherited.opacity * (p.opacity !== undefined ? parseFloat(p.opacity) : 1);
-      const fillVal = p.fill !== undefined ? p.fill : inherited.fill;
-      const strokeVal = p.stroke !== undefined ? p.stroke : inherited.stroke;
-      const strokeWidthVal = p.strokeWidth !== undefined ? p.strokeWidth : inherited.strokeWidth;
+      const stInline = p.style && typeof p.style === 'object' ? p.style : {};
+      const op = inherited.opacity * (p.opacity !== undefined ? parseFloat(p.opacity) : stInline.opacity !== undefined ? parseFloat(stInline.opacity) : 1);
+      const fillVal = p.fill !== undefined ? p.fill : stInline.fill !== undefined ? stInline.fill : inherited.fill;
+      const strokeVal = p.stroke !== undefined ? p.stroke : stInline.stroke !== undefined ? stInline.stroke : inherited.stroke;
+      const strokeWidthVal = p.strokeWidth !== undefined ? p.strokeWidth : stInline.strokeWidth !== undefined ? stInline.strokeWidth : inherited.strokeWidth;
       const fillOp = p.fillOpacity !== undefined ? parseFloat(p.fillOpacity) : inherited.fillOpacity;
       const strokeOp = p.strokeOpacity !== undefined ? parseFloat(p.strokeOpacity) : inherited.strokeOpacity;
       const fillRule = p.fillRule || inherited.fillRule || 'nonzero';
+      const fontSizeVal = p.fontSize ?? stInline.fontSize ?? inherited.fontSize;
+      const fontWeightVal = p.fontWeight ?? stInline.fontWeight ?? inherited.fontWeight;
+      const fontFamilyVal = p.fontFamily ?? stInline.fontFamily ?? inherited.fontFamily;
+      const textAnchorVal = p.textAnchor ?? stInline.textAnchor ?? inherited.textAnchor;
+      const dominantBaselineVal = p.dominantBaseline ?? stInline.dominantBaseline ?? inherited.dominantBaseline;
       const localM = p.transform ? parseSvgTransform(p.transform) : IDENTITY;
       const curM = p.transform ? matMul(inherited.M, localM) : inherited.M;
       const curScale = Math.hypot(curM.a, curM.b) || s;
@@ -1485,6 +1636,11 @@ export function layoutHostTree(hostNodes, opts) {
         strokeOpacity: strokeOp,
         fillRule,
         opacity: op,
+        fontSize: fontSizeVal,
+        fontWeight: fontWeightVal,
+        fontFamily: fontFamilyVal,
+        textAnchor: textAnchorVal,
+        dominantBaseline: dominantBaselineVal,
         M: curM,
       };
 
@@ -1565,7 +1721,16 @@ export function layoutHostTree(hostNodes, opts) {
         const [x2, y2] = matApply(curM, parseFloat(p.x2) || 0, parseFloat(p.y2) || 0);
         const stroke = toColor(strokeVal || '#000', op * strokeOp) || [0, 0, 0, clampByte(255 * op * alphaMul)];
         const sw = Math.max(1, (parseFloat(strokeWidthVal) || 1) * curScale);
-        emitDotLine(x1, y1, x2, y2, sw, stroke);
+        if (p.strokeDasharray) {
+          const scaledDash = String(p.strokeDasharray)
+            .trim()
+            .split(/[\s,]+/)
+            .map((n) => (parseFloat(n) || 0) * curScale)
+            .join(' ');
+          emitDashedLine(x1, y1, x2, y2, sw, stroke, scaledDash, (parseFloat(p.strokeDashoffset) || 0) * curScale);
+        } else {
+          emitDotLine(x1, y1, x2, y2, sw, stroke);
+        }
         return;
       }
 
@@ -1635,7 +1800,56 @@ export function layoutHostTree(hostNodes, opts) {
       }
 
       if (tag === 'text') {
-        warn('<text> inside <svg> is not supported by Tier A; use a positioned <div> or <span>');
+        const txt = collectSvgText(el).replace(/\s+/g, ' ').trim();
+        if (!txt) return;
+        const [tx, ty] = matApply(curM, parseFloat(p.x) || 0, parseFloat(p.y) || 0);
+        const sizePx = Math.max(1, Math.round((parseFloat(fontSizeVal) || 16) * curScale));
+        const fillCol = toColor(fillVal !== undefined ? fillVal : 'currentColor', op * fillOp);
+        if (!fillCol || fillCol[3] <= 0) return;
+        const anchor = String(textAnchorVal || 'start').toLowerCase();
+        const baseline = String(dominantBaselineVal || 'alphabetic').toLowerCase();
+        const svgFont =
+          fonts && fonts.enabled
+            ? fonts.resolveFont({ fontFamily: fontFamilyVal, fontWeight: parseSvgWeight(fontWeightVal) })
+            : null;
+        if (svgFont) {
+          const alignCode = anchor === 'middle' ? 1 : anchor === 'end' ? 2 : 0;
+          const asc = svgFont.ascentPx(sizePx);
+          const desc = svgFont.descentPx(sizePx);
+          let yTop;
+          if (baseline === 'hanging' || baseline === 'text-before-edge') yTop = ty;
+          else if (baseline === 'middle' || baseline === 'central') yTop = ty - (asc + desc) / 2;
+          else yTop = ty - asc;
+          ops.push({
+            type: 'ttftext',
+            fontId: svgFont.id,
+            align: alignCode,
+            text: txt,
+            preserveSpace: false,
+            x: Math.round(tx),
+            y: Math.round(yTop),
+            sizePx,
+            color: fillCol,
+          });
+        } else {
+          const lineW = measureVtextWidth(txt, sizePx);
+          let cx = tx + lineW / 2;
+          if (anchor === 'middle') cx = tx;
+          else if (anchor === 'end') cx = tx - lineW / 2;
+          let yTop = ty - sizePx * 0.82;
+          if (baseline === 'hanging' || baseline === 'text-before-edge') yTop = ty;
+          else if (baseline === 'middle' || baseline === 'central') yTop = ty - sizePx * 0.5;
+          ops.push({
+            type: 'text',
+            text: txt,
+            preserveSpace: false,
+            cx: Math.round(cx),
+            y: Math.round(yTop),
+            sizePx,
+            color: [fillCol[0], fillCol[1], fillCol[2], 255],
+          });
+        }
+        return;
       }
     };
 

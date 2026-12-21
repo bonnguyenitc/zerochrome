@@ -68,7 +68,8 @@ remotion_render $ROOT_DIR/crates/remotion_render/src/lib.rt remotion_core remoti
 remotion_media $ROOT_DIR/crates/remotion_media/src/lib.rt remotion_core remotion_animate remotion_render
 remotion_3d $ROOT_DIR/crates/remotion_3d/src/lib.rt remotion_core remotion_animate remotion_render
 remotion_fx $ROOT_DIR/crates/remotion_fx/src/lib.rt remotion_core remotion_animate remotion_render
-remotion_cli $ROOT_DIR/crates/remotion_cli/src/main.rt std remotion_core remotion_animate remotion_render remotion_media remotion_3d remotion_fx
+remotion_fonts $ROOT_DIR/crates/remotion_fonts/src/lib.rt
+remotion_cli $ROOT_DIR/crates/remotion_cli/src/main.rt std remotion_core remotion_animate remotion_render remotion_media remotion_3d remotion_fx remotion_fonts
 EOF
 
 # Compute fingerprint of remotion_* sources so edits invalidate only remotion_* steps,
@@ -173,7 +174,7 @@ echo "    OUTPUT: $OUTPUT"
 # Enforce ZERO skipped or uncompiled items in any remotion_* crate.
 FAIL=0
 if [[ -f "$WORK/skipped" ]]; then
-  remotion_skipped="$(grep -E '(^| )remotion_(core|animate|render|media|3d|fx|cli)(::|:| |$)' "$WORK/skipped" || true)"
+  remotion_skipped="$(grep -E '(^| )remotion_(core|animate|render|media|3d|fx|fonts|cli)(::|:| |$)' "$WORK/skipped" || true)"
   if [[ -n "$remotion_skipped" ]]; then
     echo "error: stage0 skipped items in remotion_* crates:" >&2
     printf '%s\n' "$remotion_skipped" >&2
@@ -182,7 +183,7 @@ if [[ -f "$WORK/skipped" ]]; then
 fi
 
 if [[ -f "$WORK/uncompiled" ]]; then
-  remotion_uncompiled="$(grep -E '^remotion_(core|animate|render|media|3d|fx|cli)(::|$)' "$WORK/uncompiled" || true)"
+  remotion_uncompiled="$(grep -E '^remotion_(core|animate|render|media|3d|fx|fonts|cli)(::|$)' "$WORK/uncompiled" || true)"
   if [[ -n "$remotion_uncompiled" ]]; then
     echo "error: stage0 left functions uncompiled in remotion_* crates:" >&2
     printf '%s\n' "$remotion_uncompiled" >&2

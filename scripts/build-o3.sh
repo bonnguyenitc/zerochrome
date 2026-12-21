@@ -19,9 +19,11 @@ CRATE_ARGS=(
   "remotion_media=$ROOT_DIR/crates/remotion_media/src/lib.rt,core,remotion_core,remotion_animate,remotion_render"
   "remotion_3d=$ROOT_DIR/crates/remotion_3d/src/lib.rt,core,remotion_core,remotion_animate,remotion_render"
   "remotion_fx=$ROOT_DIR/crates/remotion_fx/src/lib.rt,core,remotion_core,remotion_animate,remotion_render"
-  "remotion_cli=$ROOT_DIR/crates/remotion_cli/src/main.rt,core,std,remotion_core,remotion_animate,remotion_render,remotion_media,remotion_3d,remotion_fx"
+  "remotion_fonts=$ROOT_DIR/crates/remotion_fonts/src/lib.rt,core"
+  "remotion_cli=$ROOT_DIR/crates/remotion_cli/src/main.rt,core,std,remotion_core,remotion_animate,remotion_render,remotion_media,remotion_3d,remotion_fx,remotion_fonts"
 )
 
+mkdir -p "$(dirname "$OUT_BIN")"
 echo "==> Building $OUT_BIN with self-hosted Rattle (-O3 --whole-program)"
 time "$RATTLE_BIN" build --unproved -O3 --whole-program \
   --crate-name remotion_cli --output "$OUT_BIN" \
