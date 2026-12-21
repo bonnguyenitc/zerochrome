@@ -254,10 +254,16 @@ def main():
             return
         emit_error(3, "ERR_PARSE", f"unsupported showcase mode: {mode}", 1, 1)
 
-    if b"\n" in payload:
-        first, rest = payload.split(b"\n", 1)
-    else:
-        first, rest = payload, b""
+    # Keep the shell scripts' leading command authoritative. The SDK appends
+    # RENDER to the scene and the TSX compiler places it just after CONFIG.
+    first, _, rest = payload.partition(b"\n")
+    if not first.startswith(b"RENDER "):
+        lines = payload.splitlines(keepends=True)
+        for i in reversed(range(len(lines))):
+            if lines[i].startswith(b"RENDER "):
+                first = lines.pop(i)
+                rest = b"".join(lines)
+                break
     tokens = first.strip().split()
 
     if len(tokens) >= 1 and tokens[0] == b"RENDER" and len(tokens) >= 2 and tokens[1] == b"audio":

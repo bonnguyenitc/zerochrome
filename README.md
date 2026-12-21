@@ -43,15 +43,22 @@ For full architecture, per-gate test results, and known limitations, see [`docs/
 ## Quick Start
 
 ```bash
-# Build 337 KB self-hosted -O3 engine (requires bootstrapped rattle/build/rattle)
+# Run from the repository root. Inspect a scene with Python 3 before building.
+packages/cli/bin/remotion-rattle compositions examples/product_launch.rscene
+
+# Linux x86-64 with a bootstrapped Rattle checkout containing build/rattle
+export RATTLE_DIR=/path/to/rattle
 ./scripts/build-o3.sh
 
-# Render .rscene or .tsx to H.264/AAC MP4 (zero Chromium)
-packages/cli/bin/remotion-rattle render examples/product_launch.rscene out.mp4 --o3 --concurrency 4
-packages/cli/bin/remotion-rattle render composition.tsx out.mp4 --comp MyComp --o3 --concurrency 4
+# FFmpeg with libx264 and AAC. This scene references examples/assets/logo.ppm.
+packages/cli/bin/remotion-rattle render examples/product_launch.rscene out.mp4 --asset-root . --o3 --concurrency 4
+
+# TSX also requires Node.js and the compiler dependencies
+npm ci --prefix tools/tsx_compiler
+packages/cli/bin/remotion-rattle render examples/flagship/ChromiumKillerShowcase.tsx showcase.mp4 --comp ChromiumKillerShowcase --o3 --concurrency 4 --muted
 
 # Render with Vulkan WGSL GPU compositor or launch Studio v6
-packages/cli/bin/remotion-rattle render composition.tsx out_gpu.mp4 --comp MyComp --gpu
+packages/cli/bin/remotion-rattle render examples/flagship/ChromiumKillerShowcase.tsx out_gpu.mp4 --comp ChromiumKillerShowcase --gpu
 ./studio/server.py --port 8765
 
 # Run live benchmarks & regenerate charts

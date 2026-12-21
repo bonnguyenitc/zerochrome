@@ -36,13 +36,12 @@ def _find_root() -> Path:
         cands.append(Path(env).resolve())
     here = Path(__file__).resolve()
     cands.extend(here.parents)
-    cands.append(Path("/home/antigravity/remotion-rattle"))
+    # Help and composition discovery work before any build. Render commands
+    # select their own binary (including --o3 and --engine-bin) via the SDK.
     for c in cands:
-        if (c / "sdk" / "python" / "remotion_rattle" / "__init__.py").exists() and (
-            c / "build" / "remotion-rattle"
-        ).exists():
+        if (c / "sdk" / "python" / "remotion_rattle" / "__init__.py").is_file():
             return c
-    return Path("/home/antigravity/remotion-rattle")
+    raise SystemExit("error: cannot locate sdk/python/remotion_rattle. Set REMOTION_RATTLE_ROOT to the checkout.")
 
 
 ROOT = _find_root()
