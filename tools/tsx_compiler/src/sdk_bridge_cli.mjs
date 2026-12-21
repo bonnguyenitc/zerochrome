@@ -17,7 +17,7 @@
 //     stdin:  { entry, id, inputProps?, outMp4, frameRange:[start,end]|null,
 //               codec?:"h264"|"vp9", crf?:number|null, muted?:boolean,
 //               concurrency?:number, progressFile?:string|null }
-//     stdout: { ok:true, outMp4, width, height, fps, frames, sha256 }
+//     stdout: { ok:true, outMp4, width, height, fps, frames, sha256, artifactsDir?, artifacts? }
 //     progressFile (optional): NDJSON lines {"renderedFrames", "totalFrames"}
 //       written as frames complete, final line {"renderedFrames":N,
 //       "totalFrames":N,"done":true}. If "${progressFile}.cancel" appears on
@@ -28,7 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { createSession } from './compiler.mjs';
-import { renderVideo, probeVideo } from './render.mjs';
+import { renderVideo } from './render.mjs';
 
 // Keep stdout pure JSON: route any stray console.log to stderr.
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
@@ -38,8 +38,8 @@ let emitted = false;
 function emit(obj, code = 0) {
   if (emitted) return;
   emitted = true;
-  rawStdoutWrite(JSON.stringify(obj) + '\n');
-  process.exit(code);
+  // A large artifact manifest can exceed the OS pipe buffer.
+  rawStdoutWrite(JSON.stringify(obj) + '\n', () => process.exit(code));
 }
 
 function sha256(buf) {
@@ -190,21 +190,15 @@ async function cmdRenderMedia(input) {
   });
 
   const buf = fs.readFileSync(outAbs);
-  let frames = res.frames;
-  try {
-    const probe = probeVideo(outAbs);
-    if (probe && Number.isFinite(probe.nbFrames) && probe.nbFrames > 0) frames = probe.nbFrames;
-  } catch {
-    /* fall back to encoder-side frame count */
-  }
   emit({
     ok: true,
     outMp4: outAbs,
     width: comp.width,
     height: comp.height,
     fps: comp.fps,
-    frames,
+    frames: res.probe.nbFrames,
     sha256: sha256(buf),
+    ...(res.artifacts ? {artifactsDir:res.artifactsDir,artifacts:res.artifacts} : {}),
   });
 }
 

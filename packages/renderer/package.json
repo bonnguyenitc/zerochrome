@@ -6,6 +6,9 @@
   "license": "MIT",
   "files": [
     "index.js",
+    "render_output.js",
+    "tsx_bridge.js",
+    "tsx_cli.js",
     "native/remotion_rattle.node",
     "build/libremotion_rattle.so"
   ],

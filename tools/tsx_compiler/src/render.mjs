@@ -7,7 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { RenderOutput, artifactBytes } from './artifacts.mjs';
 import { fileURLToPath } from 'node:url';
 import { assembleAudio, validatePcm } from './audio_timeline.mjs';
 
@@ -115,6 +116,30 @@ export function runRattleSync(sceneText, opts = {}) {
   return { stdout: res.stdout, stderr, status: res.status };
 }
 
+function encodePoster(format,raw,{width,height}) {
+  if (format==='png') return encodePngRgb(raw,width,height);
+  const codec = format==='jpeg' ? ['-c:v','mjpeg','-q:v','2'] : ['-c:v','libwebp','-quality','92'];
+  return execFileSync('ffmpeg',['-nostdin','-v','error','-f','rawvideo','-pix_fmt','rgb24',
+    '-s',width+'x'+height,'-i','pipe:0','-frames:v','1',...codec,'-f','image2pipe','pipe:1'],
+    {input:raw,maxBuffer:raw.length*2+1024*1024});
+}
+
+function chunkPoster(file,index,format,composition) {
+  const raw = Buffer.allocUnsafe(composition.width*composition.height*3);
+  const fd = fs.openSync(file,'r');
+  try {
+    let bytes = 0;
+    while (bytes<raw.length) {
+      const read = fs.readSync(fd,raw,bytes,raw.length-bytes,index*raw.length+bytes);
+      if (!read) throw new Error('Incomplete thumbnail frame');
+      bytes += read;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return encodePoster(format,raw,composition);
+}
+
 export async function renderStill({ session, comp, frame = 0, outPng, props = {}, bin, assetRoot, sceneOut, delayRenderTimeoutMs }) {
   const composition = typeof comp === 'string' ? session.getComposition(comp) : comp;
   if (!Number.isInteger(frame) || frame < 0) throw new Error(`Invalid frame ${frame}`);
@@ -132,11 +157,22 @@ export async function renderStill({ session, comp, frame = 0, outPng, props = {}
     throw new Error(`Rattle returned ${raw.length} bytes, expected ${frameBytes} for ${composition.width}x${composition.height}`);
   }
   const png = encodePngRgb(raw, composition.width, composition.height);
+  const poster = format=>format==='png' ? png : encodePoster(format,raw,composition);
+  let files = {};
   if (outPng) {
-    fs.mkdirSync(path.dirname(path.resolve(outPng)), { recursive: true });
-    fs.writeFileSync(outPng, png);
+    const output = new RenderOutput(outPng);
+    try {
+      output.writeArtifacts(built.artifacts,a=>artifactBytes(a,poster));
+      fs.writeFileSync(output.media,png);
+      files = output.publish();
+    } finally {
+      output.close();
+    }
+  } else if (built.artifacts) {
+    files.artifacts = built.artifacts.map(a=>({...a,content:artifactBytes(a,poster)}));
   }
   return {
+    ...files,
     png,
     outPng,
     raw,
@@ -334,6 +370,7 @@ export async function renderVideo({
   const conc = Math.max(1, Math.min(Number(concurrency) || 1, totalFrames));
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-tsx-render-'));
+  let output;
   const warnings = new Set();
 
   // ---- cancellation (filesystem marker) -----------------------------------
@@ -409,6 +446,7 @@ export async function renderVideo({
     if (checkCancel()) throw makeCancelError();
 
     // Split into contiguous chunks; each chunk is compiled + rendered by Rattle.
+    output = new RenderOutput(out);
     const chunkRanges = [];
     const per = Math.ceil(totalFrames / conc);
     for (let s = start; s < end; s += per) {
@@ -416,6 +454,7 @@ export async function renderVideo({
     }
     const chunkFiles = chunkRanges.map((_, i) => path.join(tmpDir, `chunk_${i}.rgb`));
     const sceneTexts = [];
+    const chunkArtifacts = [];
     const audioEvents = [];
     let barrierWaitMs = 0;
     for (const r of chunkRanges) {
@@ -426,6 +465,7 @@ export async function renderVideo({
       for (const w of built.warnings) warnings.add(w);
       barrierWaitMs += built.barrierWaitMs || 0;
       sceneTexts.push(built.text);
+      chunkArtifacts.push(built.artifacts);
       if (checkCancel()) throw makeCancelError();
     }
     if (sceneOut) {
@@ -476,6 +516,11 @@ export async function renderVideo({
       if (r.stderr && r.stderr.trim()) warnings.add(`rattle stderr: ${r.stderr.trim().slice(0, 300)}`);
     }
 
+    for (const [i,artifacts] of chunkArtifacts.entries()) {
+      if (checkCancel()) throw makeCancelError();
+      const poster = (format,frame)=>chunkPoster(chunkFiles[i],frame-chunkRanges[i].start,format,composition);
+      output.writeArtifacts(artifacts,a=>artifactBytes(a,poster));
+    }
     let audioWav = null;
     if (audioEvents.length > 0 && !muted) {
       const audioOps = assembleAudio(audioEvents, composition.fps, session.assets.cacheDir);
@@ -495,7 +540,7 @@ export async function renderVideo({
       ffArgs.push('-i', audioWav, '-af', `asetrate=${clock},aresample=44100,apad`,
         '-c:a', 'aac', '-b:a', '160k', '-shortest');
     }
-    ffArgs.push(...codecArgs, out);
+    ffArgs.push(...codecArgs, output.media);
 
     const ffRes = await spawnFfmpeg(
       ffArgs,
@@ -511,11 +556,21 @@ export async function renderVideo({
     if (checkCancel()) throw makeCancelError();
     if (ffRes.stderr && ffRes.stderr.trim()) warnings.add(`ffmpeg stderr: ${ffRes.stderr.trim().slice(0, 300)}`);
 
+    // Check the staged container before it can replace a working export.
+    const probe = probeVideo(output.media);
+    if (probe.nbFrames!==totalFrames || probe.width!==composition.width ||
+        probe.height!==composition.height || probe.codec!==codec || probe.audio!==!!audioWav) {
+      throw new Error('Incomplete video. Check the FFmpeg output and available disk space.');
+    }
+    if (checkCancel()) throw makeCancelError();
+    const files = output.publish();
     // Final progress marker.
     writeProgress({ renderedFrames: totalFrames, totalFrames, done: true });
 
     return {
       out,
+      ...files,
+      probe,
       frames: totalFrames,
       start,
       end,
@@ -530,16 +585,12 @@ export async function renderVideo({
     };
   } catch (e) {
     if (cancelled || (e && e.code === 'ERR_CANCELLED')) {
-      try {
-        if (out && fs.existsSync(out)) fs.unlinkSync(out);
-      } catch {
-        /* ignore */
-      }
       throw makeCancelError();
     }
     throw e;
   } finally {
     if (cancelPoll) clearInterval(cancelPoll);
+    output?.close();
     if (progressFd !== null) {
       try {
         fs.closeSync(progressFd);
@@ -558,13 +609,15 @@ export async function renderVideo({
 export function probeVideo(file) {
   const res = spawnSync(
     'ffprobe',
-    ['-v', 'error', '-select_streams', 'v:0', '-count_frames', '-show_entries', 'stream=width,height,nb_read_frames,codec_name,pix_fmt', '-show_entries', 'format=duration,size', '-of', 'json', file],
+    ['-v', 'error', '-count_frames', '-show_entries', 'stream=codec_type,width,height,nb_read_frames,codec_name,pix_fmt', '-show_entries', 'format=duration,size', '-of', 'json', file],
     { stdio: ['ignore', 'pipe', 'pipe'] },
   );
-  if (res.status !== 0) throw new Error(`ffprobe failed: ${String(res.stderr || '').trim()}`);
+  if (res.status !== 0 || res.stderr?.length) throw new Error(`ffprobe failed: ${res.error?.message || String(res.stderr || '').trim()}`);
   const j = JSON.parse(res.stdout.toString('utf8'));
-  const st = (j.streams && j.streams[0]) || {};
+  const streams = j.streams || [];
+  const st = streams.find(s=>s.codec_type==='video') || {};
   return {
+    audio: streams.some(s=>s.codec_type==='audio' && Number(s.nb_read_frames)>0),
     width: parseInt(st.width, 10),
     height: parseInt(st.height, 10),
     nbFrames: parseInt(st.nb_read_frames, 10),

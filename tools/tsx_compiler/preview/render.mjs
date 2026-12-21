@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {pipeline} from 'node:stream/promises';
 import {assembleAudio} from '../src/audio_timeline.mjs';
+import {RenderOutput,artifactBytes} from '../src/artifacts.mjs';
 
 // The Skia binding runs on the Node host. Keep Windows drive paths intact
 // instead of translating them to the Linux paths used by the Rattle binary.
@@ -83,17 +84,17 @@ export async function renderPreview({session,comp,props={},out,start=0,end,muted
     throw error;
   });
   const paint = createPainter(width,height);
+  const output = new RenderOutput(out);
   const warnings = new Set();
   const audioEvents = [];
   const draw = async f=>{
     const ir = await session.renderSceneIRAsync(f,comp,props,{muted:muted || still,delayRenderTimeoutMs,audioEvents});
     for (const w of ir.warnings) warnings.add(w);
-    return paint(ir);
+    const canvas = paint(ir);
+    output.writeArtifacts(ir.artifacts,artifact=>artifactBytes(artifact,format=>canvas.toBuffer('image/'+format)));
+    return canvas;
   };
-  const target = path.resolve(out);
-  fs.mkdirSync(path.dirname(target),{recursive:true});
-  const dir = fs.mkdtempSync(path.join(path.dirname(target),'.zerochrome-preview-'));
-  const staged = path.join(dir,'preview'+ext);
+  const {dir,media:staged} = output;
   let audio = false;
   try {
     if (still) {
@@ -119,9 +120,10 @@ export async function renderPreview({session,comp,props={},out,start=0,end,muted
     }
     const bytes = fs.statSync(staged).size;
     if (!bytes) throw new Error('Preview output is empty');
-    fs.renameSync(staged,target);
-    return {ok:true,engine:'skia-preview',comp:comp.id,out,width,height,fps,start,frames:end-start,audio,bytes,warnings:[...warnings]};
+    const files = output.publish();
+    return {ok:true,engine:'skia-preview',comp:comp.id,out,width,height,fps,start,frames:end-start,audio,bytes,
+      ...files,warnings:[...warnings]};
   } finally {
-    fs.rmSync(dir,{recursive:true,force:true});
+    output.close();
   }
 }

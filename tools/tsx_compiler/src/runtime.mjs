@@ -21,6 +21,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { audioClock } from './media.mjs';
 import { transitionChildren, transitionTimeline } from './transitions.mjs';
+import { describeArtifact, thumbnail } from './artifacts.mjs';
 import {
   remotionVersion,
   playbackState,
@@ -100,6 +101,7 @@ export function createRuntime(opts = {}) {
     toCompositionTime: (frame) => frame,
     freezeDepth: 0,
     markers: [],
+    artifacts: [],
     videoConfig: null,
     inputProps: {},
     hookOwner: null,
@@ -411,6 +413,11 @@ export function createRuntime(opts = {}) {
       from, durationInFrames, loop, loopBehavior, playbackRate, trimBefore, freeze, layout: 'none',
     }, box);
   }
+  function Artifact(props) {
+    state.artifacts.push(describeArtifact(props,state.frameStack.at(-1),state.frameStack[0]));
+    return null;
+  }
+  Artifact.Thumbnail = thumbnail;
   function Marker({ from, durationInFrames = 1, color = '#0b84f3', name, children }) {
     if (!Number.isFinite(from) || !Number.isInteger(durationInFrames) || durationInFrames <= 0) {
       throw new Error('<Marker> requires a finite from and positive integer durationInFrames');
@@ -488,6 +495,7 @@ export function createRuntime(opts = {}) {
 
   const Remotion = {
     VERSION: remotionVersion,
+    Artifact,
     Marker,
     Solid,
     AnimatedImage,
@@ -1088,6 +1096,7 @@ function expandForFrame(runtime, comp, frame, inputProps) {
   state.loopContext = null;
   state.freezeDepth = 0;
   state.markers = [];
+  state.artifacts = [];
   state.inputProps = mergedProps;
   state.delays.clear();
   state.contextStacks.clear();
@@ -1100,7 +1109,7 @@ function expandForFrame(runtime, comp, frame, inputProps) {
   const out = [];
   flattenInto(element, runtime, out);
   const nodes = out.filter((n) => !isWhitespaceText(n));
-  return { nodes, markers: state.markers, warnings: state.warnings.slice() };
+  return { nodes, markers: state.markers, artifacts: state.artifacts, warnings: state.warnings.slice() };
 }
 
 /**
@@ -1151,6 +1160,7 @@ export async function renderCompositionTreeAsync(runtime, comp, frame, inputProp
       return {
         nodes: out.nodes,
         markers: out.markers,
+        artifacts: out.artifacts,
         warnings: [...warnings],
         barrierWaitMs: Math.round(barrierWaitMs),
         attempts,

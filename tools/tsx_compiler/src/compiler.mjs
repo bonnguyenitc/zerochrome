@@ -19,6 +19,7 @@ import { createRuntime, discoverCompositions, renderCompositionTree, renderCompo
 import { layoutHostTree } from './layout.mjs';
 import { AssetManager } from './assets.mjs';
 import { assembleAudio } from './audio_timeline.mjs';
+import { validateArtifactNames } from './artifacts.mjs';
 import { createFontRegistry } from './ttf_metrics.mjs';
 import { compileTsx } from './compile_entry.mjs';
 import { zodToJsonSchema, formatZodIssues } from './zod_schema.mjs';
@@ -271,6 +272,7 @@ export function createSession(entryPath, options = {}) {
   }
 
   function finishIR(comp, frame, layout, treeOut, inputProps, events) {
+    if (treeOut.artifacts?.length > 1) validateArtifactNames(treeOut.artifacts);
     if (events) events.push(...layout.audioOps);
     const warnings = [...new Set([...(treeOut.warnings || []), ...layout.warnings, ...assets.warnings])];
     return {
@@ -284,6 +286,7 @@ export function createSession(entryPath, options = {}) {
       ops: layout.ops,
       audioOps: events ? [] : assembleAudio(layout.audioOps, comp.fps, assets.cacheDir),
       ...(treeOut.markers?.length ? { markers: treeOut.markers } : {}),
+      ...(treeOut.artifacts?.length ? { artifacts: treeOut.artifacts } : {}),
       fonts: fonts.declarations(),
       warnings,
       barrierWaitMs: Number(treeOut.barrierWaitMs) || 0,
@@ -374,9 +377,15 @@ export function createSession(entryPath, options = {}) {
       lines.push(`FONT ${num(fd.id, 0)} "${directivePath(fd.path)}"`);
     }
     const audioEvents = [];
+    const artifacts = [];
+    const names = new Set();
     const warnings = new Set();
     for (let f = start; f < end; f++) {
       const ir = renderSceneIR(f, comp, inputProps, { ...opts, audioEvents });
+      if (ir.artifacts) {
+        validateArtifactNames(ir.artifacts,names);
+        for (const artifact of ir.artifacts) artifacts.push(artifact);
+      }
       for (const w of ir.warnings) warnings.add(w);
       const text = irToRscene(ir, { withConfig: false });
       if (text) lines.push(text.replace(/\n$/, ''));
@@ -389,6 +398,7 @@ export function createSession(entryPath, options = {}) {
       end,
       frameCount: end - start,
       audioOps,
+      ...(artifacts.length ? {artifacts} : {}),
       warnings: [...warnings, ...assets.warnings],
       composition: comp,
     };
@@ -410,11 +420,17 @@ export function createSession(entryPath, options = {}) {
       lines.push(`FONT ${num(fd.id, 0)} "${directivePath(fd.path)}"`);
     }
     const audioEvents = [];
+    const artifacts = [];
+    const names = new Set();
     const warnings = new Set();
     let barrierWaitMs = 0;
     let attempts = 1;
     for (let f = start; f < end; f++) {
       const ir = await renderSceneIRAsync(f, comp, inputProps, { ...opts, audioEvents });
+      if (ir.artifacts) {
+        validateArtifactNames(ir.artifacts,names);
+        for (const artifact of ir.artifacts) artifacts.push(artifact);
+      }
       for (const w of ir.warnings) warnings.add(w);
       barrierWaitMs += ir.barrierWaitMs || 0;
       attempts = Math.max(attempts, ir.attempts || 1);
@@ -432,6 +448,7 @@ export function createSession(entryPath, options = {}) {
       end,
       frameCount: end - start,
       audioOps,
+      ...(artifacts.length ? {artifacts} : {}),
       warnings: [...warnings, ...assets.warnings],
       composition: comp,
       barrierWaitMs,

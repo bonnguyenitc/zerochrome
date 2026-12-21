@@ -114,6 +114,7 @@ async function main() {
     });
     const glPart = res.gl ? `, gl=${res.gl}` : '';
     process.stdout.write(`Rendered ${res.frames} frames to ${res.outputPath} (${res.sizeInBytes} bytes, codec=${res.codec}${glPart})\n`);
+    if (res.artifactsDir) process.stdout.write(`Saved ${res.artifacts.length} artifacts in ${res.artifactsDir}\n`);
     return;
   }
   if (sub === 'still') {
@@ -135,6 +136,7 @@ async function main() {
     });
     const glPart = res.gl ? `, gl=${res.gl}` : '';
     process.stdout.write(`Wrote ${res.output} (${res.width}x${res.height}, ${res.bytes} bytes${glPart})\n`);
+    if (res.artifactsDir) process.stdout.write(`Saved ${res.artifacts.length} artifacts in ${res.artifactsDir}\n`);
     return;
   }
   throw new Error(`unknown subcommand: ${sub}`);

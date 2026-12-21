@@ -9,7 +9,6 @@
  *     (zero raw RGB24 temp files).
  */
 
-const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -18,6 +17,7 @@ const { spawn, spawnSync } = require('child_process');
 const ROOT = path.resolve(__dirname, '..', '..');
 const BINARY = process.env.REMOTION_RATTLE_BIN || path.join(ROOT, 'build', 'remotion-rattle');
 const tsxBridge = require(path.join(__dirname, 'tsx_bridge.js'));
+const { RenderOutput, validateArtifactNames } = require('./render_output.js');
 
 let nativeModule = null;
 let nativeLoadError = null;
@@ -513,6 +513,7 @@ async function renderStillTsx(options, src) {
   const scale = options.scale;
   const output = options.output || options.out || null;
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'remotion-rattle-tsx-still-'));
+  let staged;
   try {
     const mp4 = path.join(tmpBase, 'frame.mp4');
     const result = await tsxBridge.renderMediaBridge({
@@ -535,25 +536,28 @@ async function renderStillTsx(options, src) {
       ? Math.max(1, Math.round(width * Number(scale))) : width;
     const outH = scale !== undefined && scale !== null && Number(scale) !== 1
       ? Math.max(1, Math.round(height * Number(scale))) : height;
-    let outTarget;
-    const wantData = !output;
     const extMap = { png: 'png', jpeg: 'jpg', jpg: 'jpg', webp: 'webp' };
     const ext = extMap[imageFormat] || 'png';
-    if (output) {
-      outTarget = path.resolve(String(output));
-      fs.mkdirSync(path.dirname(outTarget), { recursive: true });
-    } else {
-      outTarget = path.join(tmpBase, `still.${ext}`);
-    }
+    if (output) staged = new RenderOutput(String(output));
+    const outTarget = staged ? staged.media : path.join(tmpBase, `still.${ext}`);
     await extractFrameFromVideo(mp4, outTarget, imageFormat, scale, width, height, options.quality);
     const buf = fs.readFileSync(outTarget);
     const res = { width: outW, height: outH, bytes: buf.length };
     if (options.gl) res.gl = String(options.gl);
-    if (output) {
-      return { output: outTarget, ...res };
+    // The one-frame video lives in a temporary directory. Preserve its files
+    // next to the final still, or return their bytes for an in-memory render.
+    const read = (a) => fs.readFileSync(path.join(result.artifactsDir, a.filename));
+    if (staged) {
+      staged.writeArtifacts(result.artifacts, read);
+      return { output: staged.target, ...res, ...staged.publish() };
+    }
+    if (result.artifacts?.length) {
+      validateArtifactNames(result.artifacts);
+      res.artifacts = result.artifacts.map(a => ({ ...a, content: read(a) }));
     }
     return { data: buf, ...res };
   } finally {
+    staged?.close();
     try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch (e) { /* ignore */ }
   }
 }
@@ -592,27 +596,20 @@ async function renderMediaTsx(options, src) {
     frameRange = normalizeFrameRange(options.frameRange, duration);
   }
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  let result;
-  try {
-    result = await tsxBridge.renderMediaBridge({
-      entry: src.entryPoint,
-      id: String(comp.id),
-      inputProps: options.inputProps || {},
-      outMp4: outputPath,
-      frameRange,
-      codec,
-      crf: options.crf !== undefined && options.crf !== null ? options.crf : null,
-      muted: options.muted === true || options.muted === 'true',
-      concurrency: options.concurrency || 1,
-      onProgress: typeof options.onProgress === 'function' ? options.onProgress : undefined,
-      cancelSignal,
-    });
-  } catch (err) {
-    if (err && (err.name === 'AbortError' || err.cancelled || err.code === 'ERR_CANCELLED')) {
-      try { fs.unlinkSync(outputPath); } catch (e) { /* ignore */ }
-    }
-    throw err;
-  }
+  // The bridge owns staging and publishes only completed renders.
+  const result = await tsxBridge.renderMediaBridge({
+    entry: src.entryPoint,
+    id: String(comp.id),
+    inputProps: options.inputProps || {},
+    outMp4: outputPath,
+    frameRange,
+    codec,
+    crf: options.crf !== undefined && options.crf !== null ? options.crf : null,
+    muted: options.muted === true || options.muted === 'true',
+    concurrency: options.concurrency || 1,
+    onProgress: typeof options.onProgress === 'function' ? options.onProgress : undefined,
+    cancelSignal,
+  });
   if (!fs.existsSync(outputPath) || fs.statSync(outputPath).size === 0) {
     throw new Error('TSX bridge reported success but output MP4 is missing or empty');
   }
@@ -628,6 +625,7 @@ async function renderMediaTsx(options, src) {
     fps: Number(result.fps || comp.fps || (src.config && src.config.fps) || 30),
     codec,
     sha256: result.sha256 || null,
+    ...(result.artifacts ? { artifactsDir: result.artifactsDir, artifacts: result.artifacts } : {}),
   };
   if (options.gl) out.gl = String(options.gl);
   return out;
@@ -759,6 +757,17 @@ async function renderMedia(options) {
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   const assetRoot = src.assetRoot || options.assetRoot || null;
   const codec = options.codec || 'h264';
+  const staged = new RenderOutput(outputPath);
+  try {
+    return await streamScene({ options, sceneText, assetRoot, width, height, fps, start, end, codec, staged });
+  } finally {
+    staged.close();
+  }
+}
+
+async function streamScene({ options, sceneText, assetRoot, width, height, fps, start, end, codec, staged }) {
+  const outputPath = staged.target;
+  const totalFrames = end - start;
   const muted = options.muted === true || options.muted === 'true';
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
   const cancelSignal = options.cancelSignal || options.signal || null;
@@ -771,17 +780,9 @@ async function renderMedia(options) {
   let audioWavPath = null;
   if (!muted && hasAudioDirectives(sceneText)) {
     const wav = renderAudioWavSync(sceneText, assetRoot);
-    audioWavPath = path.join(os.tmpdir(), `remotion-rattle-audio-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.wav`);
+    audioWavPath = path.join(staged.dir, 'audio.wav');
     fs.writeFileSync(audioWavPath, wav);
   }
-
-  const args = [];
-  if (assetRoot) args.push('--asset-root', assetRoot);
-  const engine = spawn(BINARY, args, { stdio: ['pipe', 'pipe', 'pipe'] });
-  let engineStderr = '';
-  engine.stderr.on('data', (d) => { engineStderr += d.toString(); });
-  engine.stdin.on('error', () => {});
-  engine.stdin.end(buildSceneInput(sceneText, start, end));
 
   const ffArgs = [
     '-nostdin', '-y', '-loglevel', 'error',
@@ -803,8 +804,15 @@ async function renderMedia(options) {
   }));
   if (audioWavPath) ffArgs.push('-c:a', 'aac', '-b:a', '192k');
   else ffArgs.push('-an');
-  ffArgs.push(outputPath);
+  ffArgs.push(staged.media);
 
+  const args = [];
+  if (assetRoot) args.push('--asset-root', assetRoot);
+  const engine = spawn(BINARY, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  let engineStderr = '';
+  engine.stderr.on('data', (d) => { engineStderr += d.toString(); });
+  engine.stdin.on('error', () => {});
+  engine.stdin.end(buildSceneInput(sceneText, start, end));
   const ff = spawn('ffmpeg', ffArgs, { stdio: ['pipe', 'ignore', 'pipe'] });
   let ffStderr = '';
   ff.stderr.on('data', (d) => { ffStderr += d.toString(); });
@@ -819,10 +827,6 @@ async function renderMedia(options) {
     let lastReported = -1;
 
     const cleanup = () => {
-      if (audioWavPath) {
-        try { fs.unlinkSync(audioWavPath); } catch (e) { /* ignore */ }
-        audioWavPath = null;
-      }
       if (cancelSignal && typeof cancelSignal.removeEventListener === 'function') {
         cancelSignal.removeEventListener('abort', onAbort);
       }
@@ -857,15 +861,21 @@ async function renderMedia(options) {
 
     const onAbort = () => {
       finishError(abortError('renderMedia aborted by cancelSignal'));
-      try { fs.unlinkSync(outputPath); } catch (e) { /* ignore */ }
     };
 
     const finishSuccess = () => {
       if (finished) return;
+      let sizeInBytes;
+      try {
+        sizeInBytes = fs.statSync(staged.media).size;
+        staged.publish();
+      } catch (err) {
+        finishError(err);
+        return;
+      }
       finished = true;
       cleanup();
-      let sizeInBytes = 0;
-      try { sizeInBytes = fs.statSync(outputPath).size; } catch (e) { /* ignore */ }
+      report(true);
       resolve({
         outputPath,
         outputLocation: outputPath,
@@ -940,7 +950,6 @@ async function renderMedia(options) {
         finishError(new Error(`ffmpeg failed (${code}): ${ffStderr.trim()}`));
         return;
       }
-      report(true);
       finishSuccess();
     });
 

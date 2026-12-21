@@ -18,6 +18,9 @@ const MOCK_BRIDGE = path.join(__dirname, 'mock_tsx_bridge.js');
 process.env.REMOTION_TSX_BRIDGE_CLI = MOCK_BRIDGE;
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rr_tsx_node_test_'));
+// Scope leak checks to this test process and its children. Other bridge
+// clients can legitimately be mid-render when we inspect the directory.
+process.env.TMPDIR = process.env.TEMP = process.env.TMP = tmpDir;
 fs.mkdirSync(path.join(tmpDir, 'node_modules', '@remotion-rattle'), { recursive: true });
 fs.symlinkSync(path.join(ROOT, 'packages', 'renderer'), path.join(tmpDir, 'node_modules', '@remotion-rattle', 'renderer'), 'dir');
 fs.symlinkSync(path.join(ROOT, 'packages', 'bundler'), path.join(tmpDir, 'node_modules', '@remotion-rattle', 'bundler'), 'dir');
@@ -317,6 +320,18 @@ async function main() {
       if (prevDelay === undefined) delete process.env.MOCK_DELAY_MS; else process.env.MOCK_DELAY_MS = prevDelay;
       if (prevIgnore === undefined) delete process.env.MOCK_IGNORE_CANCEL; else process.env.MOCK_IGNORE_CANCEL = prevIgnore;
     }
+  });
+
+  await check('cancel_keeps_previous_movie', async () => {
+    const outputLocation = path.join(tmpDir, 'existing.mp4');
+    fs.writeFileSync(outputLocation, 'previous');
+    const controller = new AbortController();
+    await assert.rejects(renderer.renderMedia({
+      input: entryPath, compositionId: 'HelloSpring', outputLocation,
+      cancelSignal: controller.signal,
+      onProgress: () => controller.abort(),
+    }), {name: 'AbortError'});
+    assert.strictEqual(fs.readFileSync(outputLocation, 'utf8'), 'previous');
   });
 
   await check('abort_before_start_does_not_spawn', async () => {
