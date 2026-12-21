@@ -1,0 +1,128 @@
+import assert from 'node:assert/strict';
+import {execFileSync,spawnSync} from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {test} from 'node:test';
+import {fileURLToPath} from 'node:url';
+import {createPainter} from './paint.mjs';
+import {renderPreview} from './render.mjs';
+import {createSession} from '../src/compiler.mjs';
+import {encodeQoiRgba} from '../src/assets.mjs';
+
+const cli = fileURLToPath(new URL('../cli.mjs',import.meta.url));
+function project(t,body) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'zc-preview-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const file = path.join(dir,'preview.tsx');
+  fs.writeFileSync(file,`import React from 'react';
+    import * as R from 'remotion';
+    import {Video, Audio} from '@remotion/media';
+    ${body}
+    export const Root = ()=><R.Composition id="Preview" component={Scene}
+      durationInFrames={12} fps={12} width={64} height={48}/>;`);
+  const session = createSession(file,{ttf:false,cacheDir:path.join(dir,'cache')});
+  const comp = session.getComposition('Preview');
+  const preview = (filename,options)=>renderPreview({session,comp,out:path.join(dir,filename),...options});
+  const args = [cli,'preview',file,'--comp','Preview','--cache-dir',path.join(dir,'cache')];
+  return {dir,args,session,comp,preview};
+}
+const ffmpeg = args=>execFileSync('ffmpeg',['-nostdin','-v','error',...args]);
+function pixel(data,x,y) {
+  return Array.from(data.subarray(4*(64*y+x),4*(64*y+x)+4));
+}
+const solid = `const Scene=()=> <R.AbsoluteFill style={{backgroundColor:'#0c1824'}}>
+  <div style={{width:16,height:16,backgroundColor:'#f53a19',position:'absolute',left:R.useCurrentFrame()*4}}/>
+</R.AbsoluteFill>;`;
+
+test('CLI writes a real PNG at the requested frame with no Rattle dependency',t=>{
+  const {dir,args} = project(t,solid);
+  const out = path.join(dir,'still.png');
+  const report = JSON.parse(execFileSync(process.execPath,[...args,'--frame','5','--out',out],
+    {encoding:'utf8',env:{...process.env,REMOTION_RATTLE_BIN:'/does/not/exist'}}));
+  assert.equal(report.engine,'skia-preview');
+  assert.equal(report.start,5);
+  const rgba = ffmpeg(['-i',out,'-pix_fmt','rgba','-f','rawvideo','-']);
+  assert.deepEqual(pixel(rgba,0,1),[12,24,36,255]);
+  assert.deepEqual(pixel(rgba,21,1),[245,58,25,255]);
+  assert.equal(rgba.length,64*48*4);
+});
+
+test('a partial MP4 keeps frame order and delays audible samples relative to the requested start',async t=>{
+  const {dir,preview} = project(t,`const Scene=()=> <R.AbsoluteFill style={{backgroundColor:'#000'}}>
+    <div style={{width:12,height:48,backgroundColor:'#fff',position:'absolute',left:R.useCurrentFrame()*4}}/>
+    <Audio src="tone.wav" from={5} durationInFrames={3} volume={f=>f===1?0.5:1}/>
+    <Audio src="tone.wav" from={6} durationInFrames={1} volume={0.25}/>
+  </R.AbsoluteFill>;`);
+  ffmpeg(['-f','lavfi','-i','sine=frequency=440:duration=1','-ar','44100','-ac','2',path.join(dir,'tone.wav')]);
+  const report = await preview('test.mp4',{start:2,end:11});
+  assert.equal(report.frames,9);
+  assert.equal(report.audio,true);
+  const gray = ffmpeg(['-i',report.out,'-map','0:v','-pix_fmt','gray','-f','rawvideo','-']);
+  assert.equal(gray.length,9*64*48);
+  for (let f=0;f<9;f++) {
+    const first = gray.subarray(f*64*48+640,f*64*48+704).findIndex(v=>v>128);
+    assert.equal(first,(f+2)*4);
+  }
+  const samples = ffmpeg(['-i',report.out,'-map','0:a','-ar','44100','-ac','1','-f','s16le','-']);
+  const energy = frame=>{
+    let sum = 0;
+    for (let i=600;i<3000;i++) sum += Math.abs(samples.readInt16LE(2*(frame*3675+i)));
+    return sum/2400;
+  };
+  for (const frame of [0,1,2,6,7,8]) assert.ok(energy(frame)<20,'silence at '+frame);
+  for (const frame of [3,4,5]) assert.ok(energy(frame)>500,'tone at '+frame);
+  const ratio = energy(4)/energy(3);
+  // The second tone starts one frame later. At 440 Hz and 12 fps the
+  // amplitudes partially cancel because the sources are out of phase.
+  const phase = 2*Math.PI*440/12;
+  const expected = Math.sqrt(0.5**2+0.25**2+2*0.5*0.25*Math.cos(phase));
+  assert.ok(Math.abs(ratio-expected)<0.04,'mixed amplitude ratio '+ratio);
+});
+
+test('muted WebM preview decodes different video frames and overlays transparent pictures',async t=>{
+  const {dir,preview} = project(t,`const Scene=()=> <R.AbsoluteFill>
+    <Video src="colors.mkv" />
+    <R.Img src="panel.qoi" style={{position:'absolute',left:0,top:0,width:16,height:16}}/>
+  </R.AbsoluteFill>;`);
+  const normalized = ['red','blue'].flatMap(c=>['-f','lavfi','-i','color='+c+':size=64x48:rate=12:duration=0.5']);
+  ffmpeg([...normalized,'-filter_complex','[0:v][1:v]concat=n=2:v=1:a=0','-c:v','ffv1',path.join(dir,'colors.mkv')]);
+  fs.writeFileSync(path.join(dir,'panel.qoi'),encodeQoiRgba(1,1,Buffer.from([0,255,0,128])));
+  const report = await preview('test.webm',{start:5,end:7,muted:true});
+  assert.equal(report.audio,false);
+  const data = ffmpeg(['-i',report.out,'-pix_fmt','rgba','-f','rawvideo','-']);
+  assert.equal(data.length,2*64*48*4);
+  const second = data.subarray(64*48*4);
+  assert.ok(pixel(data,30,20)[0]>225);
+  assert.ok(pixel(second,30,20)[2]>225);
+  for (const page of [data,second]) assert.ok(Math.abs(pixel(page,6,8)[1]-128)<12);
+});
+
+test('clip replacement and restoration work across layers and frames',()=>{
+  const paint = createPainter(64,48);
+  const bg = {type:'bg',top:[20,0,0],bottom:[20,0,0]};
+  const rect = {type:'rect',x:0,y:0,w:64,h:48,radius:0,color:[0,40,0,255]};
+  const clip = {type:'clip',x:1,y:1,w:10,h:46};
+  const ir = {width:64,height:48,ops:[bg,clip,rect,{...clip,x:16},{...rect,color:[0,0,80,255]}]};
+  const data = paint(ir).data();
+  assert.deepEqual(pixel(data,4,4),[0,40,0,255]);
+  assert.deepEqual(pixel(data,17,4),[0,0,80,255]);
+  assert.deepEqual(pixel(data,50,4),[20,0,0,255]);
+  assert.deepEqual(pixel(paint({...ir,ops:[rect]}).data(),50,4),[0,40,0,255]);
+  assert.throws(()=>paint({...ir,ops:[{type:'mesh3d'}]}),/native renderer/);
+});
+
+test('a failure after encoding starts or an invalid range preserves the old file',async t=>{
+  const {dir,args,preview} = project(t,`const Scene=()=> {
+    if (R.useCurrentFrame()===4) throw new Error('failed while drawing');
+    return <div/>;
+  };`);
+  const out = path.join(dir,'kept.mp4');
+  fs.writeFileSync(out,'previous');
+  await assert.rejects(preview('kept.mp4'),/failed while drawing/);
+  const result = spawnSync(process.execPath,[...args,'--out',out,'--frames','0-15'],{encoding:'utf8'});
+  assert.notEqual(result.status,0);
+  assert.match(result.stderr,/frame range/);
+  assert.equal(fs.readFileSync(out,'utf8'),'previous');
+  assert.deepEqual(fs.readdirSync(dir).filter(name=>name.startsWith('.zerochrome-')),[]);
+});

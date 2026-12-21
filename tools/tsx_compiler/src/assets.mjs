@@ -100,7 +100,7 @@ function run(bin, args, opts = {}) {
   return res;
 }
 
-function probeImageSize(absPath) {
+export function probeImageSize(absPath) {
   const lower = absPath.toLowerCase();
   if (lower.endsWith('.qoi')) {
     const fd = fs.openSync(absPath, 'r');
