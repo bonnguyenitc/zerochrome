@@ -69,13 +69,14 @@ function parseFrameRange(str, comp) {
   return { start: parseInt(m[1], 10), end: parseInt(m[2], 10) };
 }
 
-function makeSession(flags, entry) {
-  const fonts = {};
+function makeSession(flags, entry, defaults = {}) {
+  const fonts = {...defaults.fonts};
   if (flags['font-sans']) fonts.sans = flags['font-sans'];
   if (flags['font-sans-bold']) fonts.sansBold = flags['font-sans-bold'];
   if (flags['font-mono']) fonts.mono = flags['font-mono'];
   if (flags['font-mono-bold']) fonts.monoBold = flags['font-mono-bold'];
   return createSession(entry, {
+    ...defaults,
     cacheDir: flags['cache-dir'] || undefined,
     publicDir: flags['public-dir'] || undefined,
     ttf: !flags['no-ttf'],
@@ -121,6 +122,7 @@ async function main() {
         '  cli.mjs compositions <entry.tsx> [--props JSON] [--json]',
         '  cli.mjs validate <entry.tsx> [--json]',
         '  cli.mjs markers <entry.tsx> --comp <id> [--props JSON]',
+        '  cli.mjs preview <entry.tsx> --comp <id> --out <file.png|file.mp4|file.webm> [--frame N | --frames A-B] [--muted] [--props JSON]',
         '  cli.mjs still <entry.tsx> --comp <id> --out <file.png> [--frame N] [--props JSON] [--scene-out file.rscene]',
         '  cli.mjs render <entry.tsx> --comp <id> --out <file.mp4> [--frames A-B] [--codec h264|vp9] [--concurrency N] [--props JSON]',
         '  cli.mjs ir <entry.tsx> --comp <id> [--frame N] [--props JSON] [--rscene]',
@@ -193,6 +195,28 @@ async function main() {
     const ir = await session.renderSceneIRAsync(frame, comp, props);
     if (flags.rscene) process.stdout.write(session.irToRscene(ir));
     else console.log(JSON.stringify(ir, null, 2));
+    return 0;
+  }
+
+  if (cmd === 'preview') {
+    if (typeof flags.comp!=='string' || typeof flags.out!=='string') {
+      throw new Error('Preview requires --comp <id> and --out <file.png|file.mp4|file.webm>');
+    }
+    const still = /\.png$/i.test(flags.out);
+    if ((still && flags.frames!==undefined) || (!still && flags.frame!==undefined)) {
+      throw new Error('Use --frame for a PNG or --frames for video');
+    }
+    if (still && flags.frame!==undefined && !/^\d+$/.test(String(flags.frame))) {
+      throw new Error('--frame must be a non-negative integer');
+    }
+    const {renderPreview,previewDefaults} = await import('./preview/render.mjs');
+    const props = parseJsonFlag(flags, 'props');
+    const session = makeSession(flags,entry,previewDefaults());
+    const comp = await session.getResolvedComposition(flags.comp,props);
+    const range = parseFrameRange(still ? String(flags.frame ?? 0) : flags.frames,comp);
+    const report = await renderPreview({session,comp,props,out:flags.out,...range,muted:!!flags.muted,
+      delayRenderTimeoutMs: flags['delay-timeout']!==undefined ? Number(flags['delay-timeout']) : undefined});
+    console.log(JSON.stringify(report));
     return 0;
   }
 

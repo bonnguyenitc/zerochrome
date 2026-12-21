@@ -86,8 +86,9 @@ node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
   against a mock Rattle executable. Tests for animated WebP, animated AVIF and
   transparent VP9 WebM require the corresponding FFmpeg codecs and report skips
   when unavailable.
-  These tests do not need the native executable. For pixel and encoding tests, run
-  the native suites described below on a machine with the Rattle build.
+  These tests work without a native executable. The optional preview suite below
+  checks rendered pixels against the upstream transition canvas and decodes real
+  video and audio. The Rattle suites still need a native Linux build.
 
 | Area | Tier A behavior and boundaries |
 |---|---|
@@ -103,12 +104,53 @@ node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
 Tier A does not emulate the browser, the Studio editor or the full effects API.
 The upstream packages retain their own licenses.
 
+## Browser-free previews
+
+To see a TSX composition before building Rattle, run the following inside
+`tools/tsx_compiler`. Install the compiler dependencies with `npm ci` first.
+
+```sh
+npm ci --prefix preview
+node cli.mjs preview fixtures/Signal.tsx --comp Signal --out out/trace.png --frame 30
+node cli.mjs preview fixtures/Signal.tsx --comp Signal --out out/signal.mp4
+node cli.mjs preview fixtures/Signal.tsx --comp Signal --out out/reply.webm --frames 30-60 --muted
+npm test --prefix preview
+```
+
+`preview` shares the compiler's TSX execution, layout, media clocks, image assets
+and audio windows. It draws the resulting frames on a CPU Skia canvas with
+`@napi-rs/canvas`. This package has a separate lockfile and is loaded only by
+the preview command. It requires a platform supported by its native bindings.
+Use FFmpeg with libx264 and AAC for MP4, or libvpx-vp9 and libopus for WebM.
+
+Ranges are end-exclusive. Audio starts relative to the selected range, including
+trimmed clips and delayed tracks. Video is streamed to FFmpeg, then checked for
+size, frame count and audio before replacing an existing output. The JSON result
+identifies this backend as `skia-preview`.
+
+Skia text metrics, sampling, blur, glow and antialiasing may differ from Rattle.
+Skia uses local font paths, including Windows drive paths. On macOS the CLI
+looks for Arial and Courier New in the system's supplemental fonts. Use
+`--font-sans`, `--font-sans-bold`, `--font-mono` or `--font-mono-bold` to
+select matching TTF files across machines.
+The preview rejects native `noise` and `mesh3d` operations and decoded images
+larger than 256 MiB. Native `still` and `render` commands remain unchanged.
+
+The preview tests compare Remotion's canvas presentations with compiled frames
+for fades, all four slide directions and all eight wipe directions. They check
+nine points per transition, allowing two levels per color channel and excluding
+partially covered wipe edges. Each frame must include at least 97% of its pixels.
+These two-color scenes isolate coverage and timing. They do not establish
+pixel equality for arbitrary overlapping layers, text or native rendering.
+
 ## 2. CLI
 
 ```bash
 node tools/tsx_compiler/cli.mjs compositions <entry.tsx> [--props JSON] [--json]
 node tools/tsx_compiler/cli.mjs validate    <entry.tsx> [--json]
 node tools/tsx_compiler/cli.mjs markers     <entry.tsx> --comp <id> [--props JSON]
+node tools/tsx_compiler/cli.mjs preview     <entry.tsx> --comp <id> --out <file.png|file.mp4|file.webm>
+                                            [--frame N | --frames A-B] [--muted] [--props JSON]
 node tools/tsx_compiler/cli.mjs still       <entry.tsx> --comp <id> --out still.png [--frame N] [--props JSON]
 node tools/tsx_compiler/cli.mjs render      <entry.tsx> --comp <id> --out out.mp4 [--props JSON]
                                             [--frames A-B] [--codec h264|vp9] [--concurrency N]

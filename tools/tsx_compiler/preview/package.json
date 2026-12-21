@@ -1,0 +1,13 @@
+{
+  "name": "zerochrome-tsx-preview",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Optional browser-free Skia previews of ZeroChrome Tier A frames",
+  "type": "module",
+  "scripts": {
+    "test": "node --test preview.test.mjs transitions.test.mjs"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "1.2.1"
+  }
+}
