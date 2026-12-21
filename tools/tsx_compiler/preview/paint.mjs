@@ -103,12 +103,6 @@ export function createPainter(width,height) {
   const fonts = new Map();
   return ir=>{
     if (ir.width!==width || ir.height!==height) throw new Error('Preview canvas size changed within a composition');
-    for (const fd of ir.fonts ?? []) {
-      if (fonts.has(fd.path)) continue;
-      const name = 'ZeroChrome'+createHash('sha256').update(fd.path).digest('hex').slice(0,16);
-      if (!GlobalFonts.registerFromPath(fd.path,name)) throw new Error('Cannot load font '+fd.path);
-      fonts.set(fd.path,name);
-    }
     ctx.clearRect(0,0,width,height);
     ctx.save();
     try {
@@ -169,8 +163,17 @@ export function createPainter(width,height) {
           case 'ttftext':
           case 'text': {
             const ttf = op.type==='ttftext';
-            const font = ttf ? fonts.get(ir.fonts.find(f=>f.id===op.fontId)?.path) : 'monospace';
-            if (!font) throw new Error('Missing preview font '+op.fontId);
+            let font = 'monospace';
+            if (ttf) {
+              const file = ir.fonts?.find(f=>f.id===op.fontId)?.path;
+              if (!file) throw new Error('Missing preview font '+op.fontId);
+              if (!fonts.has(file)) {
+                const name = 'ZeroChrome'+createHash('sha256').update(file).digest('hex').slice(0,16);
+                if (!GlobalFonts.registerFromPath(file,name)) throw new Error('Cannot load font '+file);
+                fonts.set(file,name);
+              }
+              font = fonts.get(file);
+            }
             ctx.font = op.sizePx+'px '+font;
             ctx.textAlign = ttf ? ['left','center','right'][op.align] : 'center';
             ctx.textBaseline = 'top';

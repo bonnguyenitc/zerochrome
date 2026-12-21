@@ -129,7 +129,10 @@ size, frame count and audio before replacing an existing output. The JSON result
 identifies this backend as `skia-preview`.
 
 Skia text metrics, sampling, blur, glow and antialiasing may differ from Rattle.
-Use `--font-sans` with a local TTF for reproducible typography across machines.
+Skia uses local font paths, including Windows drive paths. On macOS the CLI
+looks for Arial and Courier New in the system's supplemental fonts. Use
+`--font-sans`, `--font-sans-bold`, `--font-mono` or `--font-mono-bold` to
+select matching TTF files across machines.
 The preview rejects native `noise` and `mesh3d` operations and decoded images
 larger than 256 MiB. Native `still` and `render` commands remain unchanged.
 

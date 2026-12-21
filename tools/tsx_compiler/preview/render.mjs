@@ -4,6 +4,20 @@ import path from 'node:path';
 import {pipeline} from 'node:stream/promises';
 import {assembleAudio} from '../src/audio_timeline.mjs';
 
+// The Skia binding runs on the Node host. Keep Windows drive paths intact
+// instead of translating them to the Linux paths used by the Rattle binary.
+export function previewDefaults(platform=process.platform) {
+  const options = {wslPaths:false};
+  if (platform==='darwin') {
+    const dir = '/System/Library/Fonts/Supplemental';
+    options.fonts = {
+      sans: dir+'/Arial.ttf', sansBold: dir+'/Arial Bold.ttf',
+      mono: dir+'/Courier New.ttf', monoBold: dir+'/Courier New Bold.ttf',
+    };
+  }
+  return options;
+}
+
 async function encode(args,frames) {
   const proc = spawn('ffmpeg',['-nostdin','-v','error','-y',...args],{stdio:['pipe','ignore','pipe']});
   let stderr = '';

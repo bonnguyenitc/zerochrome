@@ -6,7 +6,7 @@ import path from 'node:path';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {createPainter} from './paint.mjs';
-import {renderPreview} from './render.mjs';
+import {renderPreview,previewDefaults} from './render.mjs';
 import {createSession} from '../src/compiler.mjs';
 import {encodeQoiRgba} from '../src/assets.mjs';
 
@@ -34,6 +34,25 @@ function pixel(data,x,y) {
 const solid = `const Scene=()=> <R.AbsoluteFill style={{backgroundColor:'#0c1824'}}>
   <div style={{width:16,height:16,backgroundColor:'#f53a19',position:'absolute',left:R.useCurrentFrame()*4}}/>
 </R.AbsoluteFill>;`;
+
+test('previews use host font paths and ignore unused font declarations',()=>{
+  assert.equal(previewDefaults('win32').wslPaths,false);
+  assert.equal(previewDefaults('darwin').fonts.sans,'/System/Library/Fonts/Supplemental/Arial.ttf');
+  const paint = createPainter(64,48);
+  const ir = {width:64,height:48,fonts:[{id:0,path:'/mnt/c/does-not-exist.ttf'}],
+    ops:[{type:'bg',top:[12,24,36],bottom:[12,24,36]}]};
+  assert.deepEqual(pixel(paint(ir).data(),0,0),[12,24,36,255]);
+});
+
+test('the CLI renders visible text with local font defaults',t=>{
+  const {dir,args} = project(t,`const Scene=()=> <R.AbsoluteFill style={{backgroundColor:'#000'}}>
+    <div style={{fontSize:24,color:'#fff'}}>Ab</div>
+  </R.AbsoluteFill>;`);
+  const out = path.join(dir,'text.png');
+  execFileSync(process.execPath,[...args,'--out',out]);
+  const gray = ffmpeg(['-i',out,'-pix_fmt','gray','-f','rawvideo','-']);
+  assert.ok(gray.filter(n=>n>120).length>30);
+});
 
 test('CLI writes a real PNG at the requested frame with no Rattle dependency',t=>{
   const {dir,args} = project(t,solid);

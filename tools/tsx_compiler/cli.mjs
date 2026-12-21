@@ -69,13 +69,14 @@ function parseFrameRange(str, comp) {
   return { start: parseInt(m[1], 10), end: parseInt(m[2], 10) };
 }
 
-function makeSession(flags, entry) {
-  const fonts = {};
+function makeSession(flags, entry, defaults = {}) {
+  const fonts = {...defaults.fonts};
   if (flags['font-sans']) fonts.sans = flags['font-sans'];
   if (flags['font-sans-bold']) fonts.sansBold = flags['font-sans-bold'];
   if (flags['font-mono']) fonts.mono = flags['font-mono'];
   if (flags['font-mono-bold']) fonts.monoBold = flags['font-mono-bold'];
   return createSession(entry, {
+    ...defaults,
     cacheDir: flags['cache-dir'] || undefined,
     publicDir: flags['public-dir'] || undefined,
     ttf: !flags['no-ttf'],
@@ -208,9 +209,9 @@ async function main() {
     if (still && flags.frame!==undefined && !/^\d+$/.test(String(flags.frame))) {
       throw new Error('--frame must be a non-negative integer');
     }
-    const {renderPreview} = await import('./preview/render.mjs');
+    const {renderPreview,previewDefaults} = await import('./preview/render.mjs');
     const props = parseJsonFlag(flags, 'props');
-    const session = makeSession(flags,entry);
+    const session = makeSession(flags,entry,previewDefaults());
     const comp = await session.getResolvedComposition(flags.comp,props);
     const range = parseFrameRange(still ? String(flags.frame ?? 0) : flags.frames,comp);
     const report = await renderPreview({session,comp,props,out:flags.out,...range,muted:!!flags.muted,
