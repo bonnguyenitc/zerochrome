@@ -13,6 +13,8 @@ import { clipConvexLayers, clipRadialLayers } from './svg_clip.mjs';
 import { wipePolygon } from './transitions.mjs';
 import { paintLayer, projectLayers } from './project.mjs';
 import { drawShader } from '../shaders/webgl.mjs';
+import { enabledEffects } from '../shaders/effects.mjs';
+import { effectLayer, needsEffectLayer } from './effect_layers.mjs';
 import { animatedImageIndex, mediaTime, videoIndex } from './media.mjs';
 import { audioFrame } from './audio_timeline.mjs';
 import {
@@ -319,6 +321,7 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
   }
   const style = resolveStyle(props, warn);
   if (style.display === 'none') return null;
+  if (props.effects!=null) enabledEffects(props.effects);
   const textStyle = getInheritedText(inheritedText, style);
 
   if (tag === '#star' || tag === '#noise' || tag === '#mesh3d' || tag === '#glow') {
@@ -367,7 +370,6 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
 
   if (tag === 'video') {
     if (props.hidden || props.__localFrame < (props.from ?? 0)) return null;
-    if (props.effects?.length) throw new Error('Tier A does not support Video effects');
     const src = props.src ?? '';
     const video = assets.resolveVideo(src, props.transparent ? {rgba:true} : {});
     if (!video) return null;
@@ -415,7 +417,7 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
     if (!pre && rawText.trim() === '') {
       return { kind: 'element', tag, props, style, children: [], yoga: null };
     }
-    if (tag === 'rattle-wipe' || tag === 'rattle-plane') {
+    if (tag === 'rattle-wipe' || tag === 'rattle-plane' || tag === 'rattle-capture') {
       // Keep the clipping layer when the presentation contains a raw string.
       return {kind:'element',tag,props,style,children:[makeTextLeaf(rawText,textStyle,{},fonts)],yoga:null};
     }
@@ -658,7 +660,8 @@ export function layoutHostTree(hostNodes, opts) {
   for (const n of topNodes) {
     const s = n.style || {};
     const y = n.yoga;
-    if (n !== topNodes[0] || s.borderRadius || s.transform?.length || (s.opacity ?? 1) !== 1 ||
+    if (n !== topNodes[0] || needsEffectLayer(n) ||
+        s.borderRadius || s.transform?.length || (s.opacity ?? 1) !== 1 ||
         y.getComputedLeft() !== 0 || y.getComputedTop() !== 0 ||
         y.getComputedWidth() !== width || y.getComputedHeight() !== height) break;
     if (s.backgroundGradient) {
@@ -804,6 +807,23 @@ export function layoutHostTree(hostNodes, opts) {
     }
     const M = matMul(parentM, localM);
     const geom = computeGeometry(node, M);
+
+    if (!node.captured && needsEffectLayer(node)) {
+      if (!(geom.bbox.w>0 && geom.bbox.h>0)) return;
+      const capture = (source,pad,density,w,h)=>{
+        if (!geom.axisAligned || M.a<0 || M.d<0) throw new Error('Canvas effects require an axis-aligned parent');
+        const first = ops.length;
+        const local = {...node,w,h,captured:true,style:{...style,opacity:1,transform:null,position:'static',left:0,top:0}};
+        emitNode(local,{a:density,b:0,c:0,d:density,e:(pad-node.x)*density,f:(pad-node.y)*density},1,bgCtx,source);
+        return ops.splice(first);
+      };
+      const layer = effectLayer(node,geom,{capture,frame,fonts,assets,inlinePlanes:opts.inlinePlanes,
+        alpha:clampByte(255*alphaMul)});
+      if (layer) {
+        ops.push(layer);
+        return;
+      }
+    }
 
     if (node.tag === 'rattle-shader') {
       const {transition} = node.props;

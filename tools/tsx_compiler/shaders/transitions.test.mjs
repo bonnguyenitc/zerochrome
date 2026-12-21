@@ -165,11 +165,11 @@ test('changing props, a missing side and a gap do not reuse stale pixels',()=>{
   assert.deepEqual(sample(pixels(13,{offset:8}),48,32),[0,255,0,255]);
 });
 
-test('missing optional dependencies and unsupported custom chains have specific diagnostics',()=>{
+test('missing optional dependencies and invalid effect descriptors have specific diagnostics',()=>{
   const {entry,ir}=setup(`const Scene=({chain=false})=> <T>
     {first}<T.Transition timing={timing} presentation={crosswarp(chain?{effects:[{}]}:{})}/>{second}
   </T>;`);
-  assert.throws(()=>ir(8,{chain:true}),/custom transition effect chains/);
+  assert.throws(()=>ir(8,{chain:true}),/Invalid effects/);
   const check=`import {createSession} from './src/compiler.mjs';
     try {
       createSession(process.argv[1],{ttf:false}).renderSceneIR(8,'Test');

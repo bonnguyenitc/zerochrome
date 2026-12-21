@@ -2,10 +2,21 @@
   "name": "zerochrome-tsx-shaders",
   "private": true,
   "version": "0.1.0",
-  "description": "Optional CPU WebGL2 transitions for ZeroChrome's Skia compositor",
+  "description": "Optional CPU WebGL2 transitions and effects for ZeroChrome's Skia compositor",
   "type": "module",
-  "engines": { "node": ">=22.13" },
-  "scripts": { "test": "node --test transitions.test.mjs" },
-  "dependencies": { "@drawcall/webgl": "0.1.0" },
-  "overrides": { "@drawcall/webgl": { "sharp": "0.35.6" } }
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "node --test transitions.test.mjs effects.test.mjs"
+  },
+  "dependencies": {
+    "@drawcall/webgl": "0.1.0",
+    "@remotion/effects": "4.0.551"
+  },
+  "overrides": {
+    "@drawcall/webgl": {
+      "sharp": "0.35.6"
+    }
+  }
 }

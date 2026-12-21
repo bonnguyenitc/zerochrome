@@ -49,6 +49,7 @@ still.png / out.mp4
 | `@remotion/animation-utils`, `@remotion/captions`, `@remotion/noise`, `@remotion/paths` | 4.0.551 | Transform helpers, caption processing, seeded noise and SVG path operations |
 | `@remotion/shapes` | 4.0.551 | Geometry factories for Tier A shape components |
 | `@remotion/transitions` | 4.0.551 | Linear and spring timing functions, validation and optional WebGL programs |
+| `@remotion/effects` | 4.0.551 | Optional effect factories and programs, installed by the shader package |
 | `zod` | 3.25.76 (optionalDependencies) | real Zod v3 for composition `schema` validation; loaded lazily only when a TSX module imports `"zod"` / `"@remotion/zod-types"` |
 
 If `remotion` cannot be resolved, `src/remotion_math.mjs` falls back to faithful internal
@@ -81,7 +82,9 @@ node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
   map with the actual TSX loader. It lists direct implementations, approximations
   and missing imports separately. Check `requiresSkia` for effects that use
   the optional preview bindings and `requiresWebGL` for the additional shader
-  package. Run the report in the environment you render in.
+  package. The `effects` section reports the installed version, runtime
+  availability and number of import paths and effect factories.
+  Run the report in the environment you render in.
   Add `-- --latest` to check the npm registry for a newer release without installing it.
   A matching export name alone says nothing about visual accuracy or supported props.
 * After installing `preview`, run `npm run check:remotion` for the compiler,
@@ -106,7 +109,8 @@ node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
 | [AnimatedImage](https://www.remotion.dev/docs/animatedimage) and [CanvasImage](https://www.remotion.dev/docs/canvasimage) | Local images support alpha, explicit dimensions and `fill`, `contain` and `cover`. The image decoders available in FFmpeg determine format support. |
 | [Captions](https://www.remotion.dev/docs/captions/serialize-vtt) | Import the official SRT and WebVTT parsers, serializers and page helpers. The composition controls cue layout and typography. |
 | [Shapes](https://www.remotion.dev/docs/shapes) and paths | The 11 shape components use upstream geometry and Tier A SVG paint. `pathStyle`, `hidden`, `from` and `durationInFrames` are supported. Use `evolvePath()` for dashed path animation. |
-| [Solid](https://www.remotion.dev/docs/solid) | A sized color layer with optional timing. Crop and effects on Solid, and effects on shapes, raise an error. |
+| [Solid](https://www.remotion.dev/docs/solid) | A sized color layer with optional timing. Install the preview package for cropping and custom 2D effects. |
+| [HtmlInCanvas](https://www.remotion.dev/docs/remotion/html-in-canvas) | Paint Tier A children as a group, apply [canvas effects](#canvas-effects) and composite the result back into the scene. |
 | [Marker](https://www.remotion.dev/docs/marker) | Metadata only. The `markers` command expands every frame to find conditional markers, combines identical records and sorts by composition frame. This does not create a Studio UI. |
 | [Artifact](https://www.remotion.dev/docs/artifact) | Emit text, bytes or a thumbnail from a specific frame. See [how to export files](#export-files-with-a-render). |
 | [TransitionSeries](https://www.remotion.dev/docs/transitions/transitionseries) | Overlaps, edge transitions, overlays and [progress hooks](https://www.remotion.dev/docs/transitions/use-transition-progress). Timing and local frame values are compared against Remotion in `test:parity`. |
@@ -202,15 +206,63 @@ Skia surface and passes both to the installed Remotion program. The same output
 is available to the preview in memory and to native scene files as QOI.
 Effects use one CPU WebGL context per process. Use axis-aligned parents, Skia
 layers and source surfaces up to 16,777,216 pixels. Earlier overlaps feed into
-later ones, using the incoming sequence clock. A lone visible side is drawn
-directly. Custom HTML-in-canvas callbacks, effect chains and motion blur are
-unsupported.
+later ones, using the incoming sequence clock. The optional `effects` array
+processes the blended frame once, or the visible side for single-sided holds.
+Custom transition callbacks and motion blur are unsupported.
 
 When the bindings load, `npm run check:remotion` includes the shader tests.
 The comparison runs 84 full 96×64 frames, including endpoints and repeated
 seeks. The reference process feeds independent asymmetric RGBA textures into
 Remotion directly. Both processes use the same software WebGL backend.
 Browser DOM capture and GPU differences are outside this comparison.
+
+### Canvas effects
+
+Install `preview` and `shaders` as above to use [Remotion effects](https://www.remotion.dev/docs/effects).
+The TSX loader accepts the package root and all 91 effect subpaths in 4.0.551.
+The tests render each of the 92 factories twice, seeking in opposite orders.
+They check that the frames are distinct and repeatable on the software backend.
+
+```tsx
+import {HtmlInCanvas, Solid} from 'remotion';
+import {duotone} from '@remotion/effects/duotone';
+import {vignette} from '@remotion/effects/vignette';
+
+export const Card = () => (
+  <HtmlInCanvas width={480} height={300} effects={[
+    duotone({darkColor: '#101f47', lightColor: '#ffd588'}),
+    vignette({amount: 0.38}),
+  ]}>
+    <Solid width={480} height={300} color="#f8a46e" />
+  </HtmlInCanvas>
+);
+```
+
+Try the animated [Cala postcard](fixtures/Cala.tsx) with and without the
+`print` prop to switch the duotone pass on and off.
+
+```sh
+node cli.mjs preview fixtures/Cala.tsx --comp Cala --out out/cala.mp4 --props '{"print":true}'
+```
+
+- Pass `effects` to `HtmlInCanvas`, `Solid`, shapes, `Img`, `CanvasImage`,
+  `AnimatedImage` or local `Video`. Enabled effects run in array order.
+  `effectsOutputSize={{width, height}}` sets the working resolution.
+  The result returns to the original display size.
+- `HtmlInCanvas` captures the supported Tier A layout and can nest. Use
+  `pixelDensity` for extra samples and `growBounds` for padding around the
+  content. Use axis-aligned parents and at most 16,777,216 pixels per surface.
+  Crop values such as `cropLeft={0.2}` clear a fraction of the output on that side.
+- With just the preview bindings, you can use synchronous 2D
+  `createEffect` and `createEffectImplementation` callbacks. For each frame
+  the renderer calls `onInit` (which must return a cleanup function), then
+  `onPaint` and cleanup, then applies the effects. Draw the captured pixels
+  with `canvas.getContext('2d').drawElementImage(element, 0, 0)` or use
+  `elementImage` as a canvas source. The element exposes dimensions and a
+  style object. Browser feature probes still report no native DOM support.
+- Arbitrary DOM elements, asynchronous paint callbacks, custom WebGL programs
+  and WebGPU are outside this implementation. The tests do not establish
+  pixel equality with a browser or a hardware GPU.
 
 ## Export files with a render
 
@@ -336,8 +388,8 @@ Remotion components (nested frame stack):
   source duration even when it falls between output frames. Both components call `onError`
   for failed asset loads and throw if no handler is supplied. Set the
   `width` and `height` props to change the canvas size, and use `style` to
-  place or scale it. Canvas effects, crop props and DOM callbacks such as
-  `onCanvasUpdated` are unsupported.
+  place or scale it. With the preview bindings you can crop the canvas and
+  use synchronous `onCanvasUpdated` callbacks. See [canvas effects](#canvas-effects).
 * `<Video>`, `<Html5Video>` and `<OffthreadVideo>` use the source presentation
   timestamps, including variable frame rates. Set `transparent` to keep alpha
   in lossless QOI frames. For VP8/VP9 WebM with alpha, install FFmpeg with
@@ -355,7 +407,7 @@ Remotion components (nested frame stack):
   of that end and `trimAfter` wins. Legacy `startFrom` and `endAt` are also
   accepted. Numeric and callback `playbackRate` work with `loop`. A looping
   callback restarts by default, or use `loopBehavior="extend"` to keep counting.
-* Local files only. Streams, video effects, pitch preservation at changed speeds
+* Local files only. Streams, pitch preservation at changed speeds
   and custom pitch are unsupported. Large clips require
   enough free space in the cache for all decoded frames.
 * `staticFile(name)` resolves `<entryDir>/public/<name>`; `getInputProps()` returns

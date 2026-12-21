@@ -22,6 +22,7 @@ import { createMediaUtilsShim } from './audio_reactive.mjs';
 import { parseColor } from './color.mjs';
 import { canvasAvailable } from '../preview/binding.mjs';
 import { shaderAvailable, shaderNames } from '../shaders/webgl.mjs';
+import { effectModule } from '../shaders/effects.mjs';
 
 const nodeRequire = createRequire(import.meta.url);
 // Keep the package allowlist explicit. Only these modules can be consumed
@@ -38,10 +39,9 @@ function shapeModule({ React, Remotion }) {
     api[key] = make;
     // The package's React components depend on Studio context. Use the
     // same geometry factories and let Tier A paint the resulting SVG.
-    api[key.slice(4)] = ({ style, className, pathStyle, from, durationInFrames, hidden, effects,
+    api[key.slice(4)] = ({ style, className, pathStyle, from, durationInFrames, hidden, effects, effectsOutputSize,
       playbackRate, loop, loopBehavior, trimBefore, freeze, ...props }) => {
       if (hidden) return null;
-      if (effects?.length) throw new Error('Tier A does not support shape effects');
       const { width, height, path, transformOrigin } = make(props);
       if (![width, height].every(Number.isFinite)) throw new Error(`Invalid ${key} dimensions`);
       const paint = { d: path, transformOrigin, style: pathStyle };
@@ -51,7 +51,7 @@ function shapeModule({ React, Remotion }) {
         if (props[attr] !== undefined) paint[attr] = props[attr];
       }
       const svg = React.createElement('svg', {
-        width, height, viewBox: `0 0 ${width} ${height}`, className,
+        width, height, viewBox: `0 0 ${width} ${height}`, className, effects, effectsOutputSize,
         style: { overflow: 'visible', ...style },
       }, React.createElement('path', paint));
       if (from == null && durationInFrames == null) return svg;
@@ -305,6 +305,9 @@ export function createLoader(opts = {}) {
       if (PURE_MODULES.has(spec)) return nodeRequire(spec);
       if (spec === '@remotion/shapes') return shapes ??= shapeModule(runtime);
       if (spec === '@remotion/media') return media;
+      if (spec === '@remotion/effects' || spec.startsWith('@remotion/effects/')) {
+        return effectModule(spec.replace(/\.js$/,''));
+      }
       if (spec === 'zod') return getZod();
       if (spec === '@remotion/zod-types') return getZodTypesShim();
       if (spec === '@remotion/layout-utils') return layoutUtilsShim;

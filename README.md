@@ -71,15 +71,18 @@ packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Aperture.ts
 In JavaScript, pass `engine: 'skia-preview'` to the [renderer SDK](tools/tsx_compiler/README.md#javascript-sdk-previews)
 to export TSX stills, movies and PNG sequences without a native Linux build.
 
-For the 12 [shader transitions](tools/tsx_compiler/README.md#shader-transitions),
-add the optional CPU WebGL2 package on Node.js 22.13+ with supported native
-bindings. [Relief](tools/tsx_compiler/fixtures/Relief.tsx) shows each effect in
-an 18-second loop.
+For 12 [shader transitions](tools/tsx_compiler/README.md#shader-transitions)
+and 92 [canvas effects](tools/tsx_compiler/README.md#canvas-effects), add the
+optional CPU WebGL2 package on Node.js 22.13+ with supported native bindings.
+[Relief](tools/tsx_compiler/fixtures/Relief.tsx) shows the transitions in
+an 18-second loop. [Cala](tools/tsx_compiler/fixtures/Cala.tsx) adds a duotone,
+vignette and animated grain to a sailing postcard.
 
 ```bash
 npm ci --prefix tools/tsx_compiler/shaders
 npm test --prefix tools/tsx_compiler/shaders
 packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Relief.tsx build/relief.mp4 --comp Relief
+packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Cala.tsx build/cala.mp4 --comp Cala --props '{"print":true}'
 ```
 
 ### Render with native Rattle
