@@ -20,7 +20,6 @@ import { createRuntime, TRANSITION_MARKERS } from './runtime.mjs';
 import { createLayoutUtilsShim } from './layout_utils.mjs';
 import { createMediaUtilsShim } from './audio_reactive.mjs';
 import { parseColor } from './color.mjs';
-import { interpolate, spring, measureSpring } from './remotion_math.mjs';
 
 const nodeRequire = createRequire(import.meta.url);
 // Keep the package allowlist explicit. Only these modules can be consumed
@@ -202,45 +201,11 @@ export function createLoader(opts = {}) {
   });
 
   // "@remotion/transitions"
-  const linearTiming = (options = {}) => {
-    const durationInFrames = options.durationInFrames;
-    return {
-      getDurationInFrames: () => durationInFrames,
-      getProgress: ({ frame }) =>
-        interpolate(frame, [0, durationInFrames], [0, 1], {
-          easing: options.easing,
-          extrapolateLeft: 'clamp',
-          extrapolateRight: 'clamp',
-        }),
-    };
-  };
-  const springTiming = (options = {}) => ({
-    getDurationInFrames: ({ fps }) => {
-      if (options.durationInFrames) return options.durationInFrames;
-      return measureSpring({
-        config: options.config,
-        threshold: options.durationRestThreshold,
-        fps,
-      });
-    },
-    getProgress: ({ fps, frame }) => {
-      const to = options.reverse ? 0 : 1;
-      const from = options.reverse ? 1 : 0;
-      return spring({
-        fps,
-        frame,
-        to,
-        from,
-        config: options.config,
-        durationInFrames: options.durationInFrames,
-        durationRestThreshold: options.durationRestThreshold,
-        reverse: options.reverse,
-      });
-    },
-  });
+  const {linearTiming, springTiming} = nodeRequire('@remotion/transitions');
   const makePresentation = (kind, props = {}, approximatedWith) => ({
     __presentation: true,
     kind,
+    props,
     direction: props.direction,
     ...(approximatedWith ? { approximatedWith } : {}),
   });
@@ -261,7 +226,12 @@ export function createLoader(opts = {}) {
     none,
     flip,
     clockWipe,
-    useTransitionProgress: () => ({ progress: 0 }),
+    useTransitionProgress: () => {
+      const entering = runtime.React.useContext(runtime.transitionContexts.entering);
+      const exiting = runtime.React.useContext(runtime.transitionContexts.exiting);
+      return {isInTransitionSeries:entering != null || exiting != null,
+        entering:entering ?? 1, exiting:exiting ?? 0};
+    },
     default: { TransitionSeries, linearTiming, springTiming, fade, slide, wipe, none, flip, clockWipe },
     __esModule: true,
   };

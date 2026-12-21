@@ -48,6 +48,7 @@ still.png / out.mp4
 | `remotion` | 4.0.551 | Official animation math loaded from `dist/cjs/` |
 | `@remotion/animation-utils`, `@remotion/captions`, `@remotion/noise`, `@remotion/paths` | 4.0.551 | Transform helpers, caption processing, seeded noise and SVG path operations |
 | `@remotion/shapes` | 4.0.551 | Geometry factories for Tier A shape components |
+| `@remotion/transitions` | 4.0.551 | Official linear and spring timing functions |
 | `zod` | 3.25.76 (optionalDependencies) | real Zod v3 for composition `schema` validation; loaded lazily only when a TSX module imports `"zod"` / `"@remotion/zod-types"` |
 
 If `remotion` cannot be resolved, `src/remotion_math.mjs` falls back to faithful internal
@@ -96,6 +97,7 @@ node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
 | [Shapes](https://www.remotion.dev/docs/shapes) and paths | The 11 shape components use upstream geometry and Tier A SVG paint. `pathStyle`, `hidden`, `from` and `durationInFrames` are supported. Use `evolvePath()` for dashed path animation. |
 | [Solid](https://www.remotion.dev/docs/solid) | A sized color layer with optional timing. Crop and effects on Solid, and effects on shapes, raise an error. |
 | [Marker](https://www.remotion.dev/docs/marker) | Metadata only. The `markers` command expands every frame to find conditional markers, combines identical records and sorts by composition frame. This does not create a Studio UI. |
+| [TransitionSeries](https://www.remotion.dev/docs/transitions/transitionseries) | Overlaps, edge transitions, overlays and [progress hooks](https://www.remotion.dev/docs/transitions/use-transition-progress). Timing and local frame values are compared against Remotion in `test:parity`. |
 | Rendering context | `getStaticFiles()` snapshots local files once per session. `getRemotionEnvironment()` and `useRemotionEnvironment()` report rendering. `useDelayRender()` uses the compiler barrier. `useCurrentScale()` and `usePixelDensity()` return 1 at logical resolution. |
 
 Tier A does not emulate the browser, the Studio editor or the full effects API.
@@ -160,10 +162,13 @@ Remotion components (nested frame stack):
   the source clock, `durationInFrames` limits the source range, `trimBefore` offsets
   the local frame, `loop` repeats the selected range and `freeze` pins child time.
   Negative `from` works (`local = frame - from`), so a sequence can start pre-rolled.
-  Default wrapper is an `AbsoluteFill` (style/className merged). `Series` implemented with
-  `<Series.Sequence durationInFrames offset>` (non-overlapping cumulative starts).
-* `<Loop durationInFrames times>` — hides when `frame >= durationInFrames * times` and
-  exposes `frame % durationInFrames` to children.
+  The default wrapper is an `AbsoluteFill`. `useVideoConfig()` reflects the local
+  duration and any width and height overrides. `<Track>` defaults to no wrapper.
+* `<Series.Sequence durationInFrames offset>` starts after the preceding clip's
+  playback duration plus the offset. A negative offset can overlap two clips.
+* `<Loop durationInFrames times>` repeats the source clock for the requested number
+  of passes. `Loop.useLoop()` returns the innermost loop's zero-based iteration
+  and duration, or `null` outside a loop.
 * `<Freeze frame active={true|fn}>` — pushes exactly `frame` as the current frame for its
   children (independent of an enclosing Sequence, matching Remotion's context math).
 * `<AbsoluteFill>` — absolute-fill flex column div with style/className merge.
@@ -239,29 +244,22 @@ Extended Remotion ecosystem surface (resolved by the loader, zero browser):
 * **`interpolateColors()`** is the official Remotion implementation
   (`remotion/dist/cjs/interpolate-colors.js`), verified in Node for hex and CSS named
   colors; it returns `rgba(r, g, b, a)` strings which `color.mjs` parses directly.
-* **`<TransitionSeries>`** (from the `"@remotion/transitions"` shim):
-  `TransitionSeries.Sequence` (`durationInFrames`, `offset`), `TransitionSeries.Transition`
-  (`presentation`, `timing`). Timeline recurrence = sequences end-to-end with each
-  transition overlapping the tail/head by its duration (total = Σ durations − Σ transitions).
-  At frame `f`: outside overlap only the active sequence renders (local frame = `f - start`);
-  inside overlap window `[start_{i+1}, start_i + dur_i)` both outgoing (local `f - start_i`)
-  and incoming (local `f - start_{i+1}`) are rendered with `progress = timing.getProgress({ frame: t * duration, fps })`,
-  `t = (f - ovStart) / duration` clamped `[0, 1]`:
-  - `fade()` — source-over crossfade: outgoing drawn normally, incoming wrapper opacity =
-    `progress` (Rattle `RECT`/`CIRCLE`/`IMG` alpha params support translucent blending).
-  - `slide({direction})` — parallel slide: outgoing and incoming wrappers translated by
-    `±progress * W/H` around the frame (`from-left`: outgoing `+pW`, incoming `(p-1)W`;
-    `from-right`: outgoing `-pW`, incoming `(1-p)W`; analogous for top/bottom) using the
-    layout affine transform, so every op in each subtree shifts exactly.
-  - `wipe({direction})` — hard-edge directional reveal over solid backgrounds: both scenes
-    are drawn, then a full-canvas cover `RECT` in the outgoing scene's dominant background
-    colour hides the unrevealed portion (`from-left` reveals left→right, `from-right` right→left,
-    `from-top`/`from-bottom` vertical).
-  - `none()` draws both without effect; `flip()` → fade fallback and `clockWipe()` → wipe
-    fallback (warn once, `approximatedWith`).
-  `linearTiming({durationInFrames, easing})` and `springTiming({config, durationInFrames,
-  durationRestThreshold, reverse})` use the exact official formulas backed by the official
-  `interpolate`/`spring`/`measureSpring`.
+* **`<TransitionSeries>`** from `@remotion/transitions` places sequences in
+  playback order. A `TransitionSeries.Transition` overlaps its neighbors by
+  the timing duration. A `TransitionSeries.Overlay` centers its children on
+  the cut, adjusted by `offset`, without shortening the series. Use
+  `useTransitionProgress()` to read entering and exiting progress inside a clip.
+  - `linearTiming()` and `springTiming()` come from the pinned upstream package.
+    Custom TSX presentations can wrap children and use direction, progress,
+    duration and passed props. Browser canvas callbacks and motion blur are unsupported.
+  - `fade()` blends the incoming layer and optionally fades the outgoing layer
+    with `shouldFadeOutExitingScene`. Enter and exit styles are independent.
+  - `slide()` translates both layers. The default presentation slides from the left.
+  - `wipe()` clips the two scenes to complementary regions in all eight directions.
+    Diagonals use pixel-center coverage and cached alpha masks for pictures. Edges
+    can differ from a browser's antialiasing.
+  - `none()` draws both layers. `flip()` falls back to a fade and `clockWipe()`
+    to a horizontal wipe, with warnings.
 
 JSX elements: `div span p h1..h6 button label section header footer main ul ol li` etc. are
 layout containers; an element whose children are only text becomes a measured text leaf.

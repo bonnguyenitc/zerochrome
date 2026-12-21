@@ -9,7 +9,8 @@ import { resolveStyle, getInheritedText, DEFAULT_INHERITED_TEXT, parseLength } f
 import { parseColor, parseLinearGradient, sampleGradientStops, mixColor } from './color.mjs';
 import { parseGridTracks, parseGridPlacement, resolveTrackSizes, placeGridItems } from './grid.mjs';
 import { parseSvgPath, parseSvgTransform, scanlineFillSubpaths } from './svg_path.mjs';
-import { clipRotatedSvg } from './svg_clip.mjs';
+import { clipConvexLayers } from './svg_clip.mjs';
+import { wipePolygon } from './transitions.mjs';
 import { animatedImageIndex, mediaTime, videoIndex } from './media.mjs';
 import { audioFrame } from './audio_timeline.mjs';
 import {
@@ -313,16 +314,6 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
     ctx.audioProps.push(props);
     return null;
   }
-  if (tag === '#wipe-cover') {
-    // TransitionSeries wipe helper: emits a cover rect at its position in paint order.
-    return {
-      kind: 'wipecover',
-      props,
-      style: { position: 'absolute', top: 0, left: 0, width: 0, height: 0 },
-      children: [],
-      yoga: null,
-    };
-  }
   const style = resolveStyle(props, warn);
   if (style.display === 'none') return null;
   const textStyle = getInheritedText(inheritedText, style);
@@ -420,6 +411,10 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
     const pre = textStyle.whiteSpace === 'pre' || textStyle.whiteSpace === 'pre-wrap';
     if (!pre && rawText.trim() === '') {
       return { kind: 'element', tag, props, style, children: [], yoga: null };
+    }
+    if (tag === 'rattle-wipe') {
+      // Keep the clipping layer when the presentation contains a raw string.
+      return {kind:'element',tag,props,style,children:[makeTextLeaf(rawText,textStyle,{},fonts)],yoga:null};
     }
     return makeTextLeaf(rawText, textStyle, style, fonts);
   }
@@ -806,9 +801,23 @@ export function layoutHostTree(hostNodes, opts) {
     const M = matMul(parentM, localM);
     const geom = computeGeometry(node, M);
 
-    if (node.kind === 'wipecover') {
-      emitWipeCover(node.props || {});
-      return;
+    const wipe = node.tag === 'rattle-wipe';
+    const firstLayer = ops.length;
+    let polygon;
+    if (wipe) {
+      polygon = wipePolygon(node.props).map(([u,v])=>matApply(M,node.x+node.w*u,node.y+node.h*v));
+      if (!polygon.length) return;
+      if (geom.axisAligned && polygon.length===4) {
+        const xs = polygon.map(p=>p[0]), ys = polygon.map(p=>p[1]);
+        const pixel = n=>Math.ceil(n-0.5);
+        const x = pixel(Math.min(...xs)), y = pixel(Math.min(...ys));
+        const box = {x,y,w:pixel(Math.max(...xs))-x,h:pixel(Math.max(...ys))-y};
+        const active = clipStack.length ? intersectRect(clipStack.at(-1),box) : box;
+        if (active.w<=0 || active.h<=0) return;
+        clipStack.push(active);
+        ops.push({type:'clip',...active});
+        polygon = null;
+      }
     }
 
     emitBoxDecor(node, geom, alphaMul, bgCtx);
@@ -848,7 +857,7 @@ export function layoutHostTree(hostNodes, opts) {
         const corners = [[x,y],[x+w,y],[x+w,y+h],[x,y+h]].map(([px,py]) => matApply(M, px, py));
         const canvas = { x: 0, y: 0, w: width, h: height };
         const parent = clipStack.at(-1);
-        clipRotatedSvg(ops, first, corners, parent ? intersectRect(parent, canvas) : canvas, parent);
+        clipConvexLayers(ops, first, corners, parent ? intersectRect(parent, canvas) : canvas, parent, assets);
       }
     }
     else if (node.kind === 'native') emitNative(node, geom, alphaMul);
@@ -870,6 +879,14 @@ export function layoutHostTree(hostNodes, opts) {
       } else {
         ops.push({ type: 'unclip' });
       }
+    }
+    if (wipe && polygon) {
+      const parent = clipStack.at(-1);
+      const canvas = {x:0,y:0,w:width,h:height};
+      clipConvexLayers(ops,firstLayer,polygon,parent ? intersectRect(canvas,parent) : canvas,parent,assets);
+    } else if (wipe) {
+      clipStack.pop();
+      ops.push(clipStack.length ? {type:'clip',...clipStack.at(-1)} : {type:'unclip'});
     }
   };
 
@@ -1281,44 +1298,6 @@ export function layoutHostTree(hostNodes, opts) {
     }
   };
 
-  // TransitionSeries wipe: cover the unrevealed part of the frame with the
-  // outgoing scene's dominant full-canvas background colour.
-  const emitWipeCover = (props) => {
-    const p = clamp(Number(props.progress) || 0, 0, 1);
-    const dir = props.direction || 'from-left';
-    const W = props.width || width;
-    const H = props.height || height;
-    let coverColor = null;
-    for (const op of ops) {
-      if (op.type === 'rect' && op.radius === 0 && op.x <= 1 && op.y <= 1 && op.w >= W - 3 && op.h >= H - 3) {
-        coverColor = op.color;
-        break;
-      }
-    }
-    if (!coverColor) {
-      for (const op of ops) {
-        if (op.type === 'bg') {
-          coverColor = [op.top[0], op.top[1], op.top[2], 255];
-          break;
-        }
-      }
-    }
-    if (!coverColor) coverColor = [0, 0, 0, 255];
-    const color = [coverColor[0], coverColor[1], coverColor[2], 255];
-    const rw = Math.round(p * W);
-    const rh = Math.round(p * H);
-    let r = null;
-    if (dir === 'from-right') {
-      if (W - rw > 0) r = { x: 0, y: 0, w: W - rw, h: H };
-    } else if (dir === 'from-top') {
-      if (H - rh > 0) r = { x: 0, y: rh, w: W, h: H - rh };
-    } else if (dir === 'from-bottom') {
-      if (H - rh > 0) r = { x: 0, y: 0, w: W, h: H - rh };
-    } else {
-      if (W - rw > 0) r = { x: rw, y: 0, w: W - rw, h: H };
-    }
-    if (r) ops.push({ type: 'rect', x: r.x, y: r.y, w: r.w, h: r.h, radius: 0, color });
-  };
 
   const emitRotatedDots = (geom, wScaled, hScaled, horizontal, style, color, alphaMul) => {
     const rad = (geom.rot * Math.PI) / 180;

@@ -1,0 +1,173 @@
+import {playbackDuration} from './remotion_math.mjs';
+
+function duration(value, kind) {
+  if (!Number.isInteger(value) || value<=0) {
+    throw new Error('TransitionSeries.'+kind+' durationInFrames must be a positive integer');
+  }
+  return value;
+}
+
+function transition(props, fps) {
+  const {timing, presentation, motionBlur} = props;
+  if (typeof timing?.getProgress !== 'function' || typeof timing?.getDurationInFrames !== 'function') {
+    throw new Error('TransitionSeries.Transition requires a timing object');
+  }
+  if (motionBlur) throw new Error('Tier A does not support TransitionSeries motionBlur');
+  const length = duration(timing.getDurationInFrames({fps}), 'Transition');
+  return {presentation, length, progress(frame) {
+    const value = timing.getProgress({frame,fps});
+    if (!Number.isFinite(value)) throw new Error('Transition timing returned invalid progress');
+    return value;
+  }};
+}
+
+// Resolve timing once per connector. The two sides use their own local
+// clocks, including when an offset creates a gap or a third scene overlaps.
+export function transitionTimeline(items, fps, parentEnd, plain = false) {
+  const sequences = [];
+  const overlays = [];
+  let cursor = 0;
+  for (const [i,item] of items.entries()) {
+    const {kind,props} = item;
+    const prev = items[i-1];
+    if (kind !== 'seq' && prev && prev.kind !== 'seq') {
+      throw new Error('TransitionSeries cannot have consecutive transitions or overlays');
+    }
+    if (kind === 'trans') item.transition = transition(props,fps);
+  }
+  for (const [i,item] of items.entries()) {
+    const {kind,props} = item;
+    if (kind === 'trans') continue;
+    const offset = props.offset ?? 0;
+    if (!Number.isInteger(offset)) throw new Error('TransitionSeries offset must be a finite integer');
+    if (kind === 'overlay') {
+      const half = duration(props.durationInFrames,'Overlay') / 2;
+      const from = cursor - half + offset;
+      if (from<0 || (sequences.length && half-offset>sequences.at(-1).length)) {
+        throw new Error('TransitionSeries.Overlay extends beyond the previous sequence');
+      }
+      overlays.push({props, start:Math.round(from), after:half+offset});
+      continue;
+    }
+    const enter = items[i-1]?.transition;
+    const exit = items[i+1]?.transition;
+    if (props.loop) throw new Error('TransitionSeries.Sequence does not accept loop. Nest a looping Sequence inside.');
+    const rawStart = cursor+offset-(enter?.length ?? 0);
+    const start = plain ? rawStart : Math.max(0,rawStart);
+    const rate = props.playbackRate ?? 1;
+    if (typeof rate !== 'function' && !(Number.isFinite(rate) && rate>0)) throw new Error('Invalid playbackRate');
+    const len = props.durationInFrames;
+    if (!(Number.isFinite(len) && len>0) && !(len===Infinity && i===items.length-1)) {
+      throw new Error('Series.Sequence needs a positive durationInFrames. Only the last can have Infinity.');
+    }
+    const window = () => plain ? Math.max(0,parentEnd()-start) : parentEnd()+Math.max(0,-rawStart);
+    const output = playbackDuration(rate,len,window);
+    // A Series clip can start before zero. Its playback may remain unbounded
+    // even though the next sibling's start needs a finite timeline cursor.
+    const length = plain || Number.isFinite(output) ? output : parentEnd()+1;
+    if (length < (enter?.length ?? 0) || length < (exit?.length ?? 0)) {
+      throw new Error('TransitionSeries.Sequence is shorter than the transition duration');
+    }
+    if (items[i-1]?.kind === 'overlay' && overlays.at(-1).after>length) {
+      throw new Error('TransitionSeries.Overlay extends beyond the next sequence');
+    }
+    sequences.push({props,start,length,enter,exit});
+    cursor = Number.isFinite(length) ? start+length : parentEnd()+1;
+  }
+  return {sequences,overlays};
+}
+
+function slide(direction, progress, entering) {
+  // Match the small seam overlap in the upstream slide presentation.
+  const corrected = progress === 1 ? 1 : progress - 0.0001;
+  const start = entering ? progress - 1 : corrected;
+  const end = entering ? 1 - corrected : -progress;
+  switch (direction) {
+    case 'from-left': return `translateX(${start*100}%)`;
+    case 'from-right': return `translateX(${end*100}%)`;
+    case 'from-top': return `translateY(${start*100}%)`;
+    case 'from-bottom': return `translateY(${end*100}%)`;
+    default: throw new Error('Unknown slide direction '+direction);
+  }
+}
+
+// Wrap each side separately, nesting entering inside exiting for middle
+// sequences. A presentation can itself be a user-authored TSX component.
+function present(runtime, tr, side, frame, children, both) {
+  const h = runtime.React.createElement;
+  const fill = runtime.Remotion.AbsoluteFill;
+  const progress = tr.progress(frame);
+  const entering = side === 'entering';
+  const context = runtime.transitionContexts[side];
+  const content = h(context.Provider, {value:progress}, children);
+  const presentation = tr.presentation ?? {kind:'slide'};
+  const options = presentation.props ?? {};
+  if (presentation.component) {
+    return h(presentation.component,{
+      presentationDirection:side, presentationProgress:progress, presentationDurationInFrames:tr.length,
+      passedProps:options, bothEnteringAndExiting:both,
+    },content);
+  }
+  if (presentation.approximatedWith) runtime.warn('TransitionSeries: ' + presentation.approximatedWith);
+  const overrides = entering ? options.enterStyle : options.exitStyle;
+  const direction = options.direction ?? 'from-left';
+  const center = {justifyContent:'center',alignItems:'center'};
+  switch (presentation.kind) {
+    case 'none': return h(fill,{style:overrides},content);
+    case 'fade': {
+      const opacity = entering ? progress : options.shouldFadeOutExitingScene ? 1-progress : 1;
+      return h(fill,{style:{opacity,...overrides}},content);
+    }
+    case 'slide': {
+      const transform = slide(direction,progress,entering);
+      return h(fill,{style:{...center,transform,...overrides}},content);
+    }
+    case 'wipe': {
+      const outer = entering ? options.outerEnterStyle : options.outerExitStyle;
+      const inner = entering ? options.innerEnterStyle : options.innerExitStyle;
+      return h(fill,{style:outer},h('rattle-wipe',{
+        style:{position:'absolute',top:0,left:0,width:'100%',height:'100%',display:'flex',
+          flexDirection:'column',...center,...inner},
+        direction,progress,entering,
+      },content));
+    }
+    default: throw new Error('Unsupported transition presentation');
+  }
+}
+
+export function transitionChildren(runtime, seq, frame) {
+  const {props,enter,exit,start,length} = seq;
+  let children = props.children;
+  if (enter) children = present(runtime,enter,'entering',frame-start,children,!!exit);
+  if (exit) children = present(runtime,exit,'exiting',frame-start-length+exit.length,children,!!enter);
+  return children;
+}
+
+// Intersect the unit square with either side of one moving edge. Drawing
+// complementary regions keeps transparent areas transparent on both sides.
+export function wipePolygon({direction, progress, entering}) {
+  const toward = {
+    'from-left': [1,0], 'from-right': [-1,0],
+    'from-top': [0,1], 'from-bottom': [0,-1],
+    'from-top-left': [1,1], 'from-top-right': [-1,1],
+    'from-bottom-left': [1,-1], 'from-bottom-right': [-1,-1],
+  }[direction];
+  if (!Array.isArray(toward)) throw new Error('Unknown wipe direction '+direction);
+  const [dx,dy] = toward;
+  const p = Math.max(0,Math.min(1,progress));
+  const square = [[0,0],[1,0],[1,1],[0,1]];
+  if (p===0 || p===1) return (p===1) === entering ? square : [];
+  const edge = (Math.abs(dx)+Math.abs(dy))*p + Math.min(0,dx) + Math.min(0,dy);
+  const distance = ([x,y]) => (x*dx+y*dy-edge) * (entering ? 1 : -1);
+  const points = [];
+  for (const [i,a] of square.entries()) {
+    const b = square[(i+1)%4];
+    const da = distance(a), db = distance(b);
+    if (da<=0) points.push(a);
+    if (da*db<0) {
+      const t = da/(da-db);
+      points.push([a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t]);
+    }
+  }
+  return points;
+}
