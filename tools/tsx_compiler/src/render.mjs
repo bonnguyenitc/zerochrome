@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { RenderOutput, artifactBytes } from './artifacts.mjs';
 import { fileURLToPath } from 'node:url';
+import { pipeline } from 'node:stream/promises';
 import { assembleAudio, validatePcm } from './audio_timeline.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -197,50 +198,46 @@ function makeCancelError() {
   return e;
 }
 
-function spawnRattleToFile(sceneText, outFile, opts = {}, hooks = {}) {
-  return new Promise((resolve, reject) => {
-    const bin = findRattleBin(opts.bin);
-    const args = ['--asset-root', opts.assetRoot || '/'];
-    if (opts.maxPixels) args.push('--max-pixels', String(opts.maxPixels));
-    let child;
-    try {
-      child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
-    } catch (e) {
-      reject(e);
-      return;
-    }
-    hooks.registerChild?.(child);
-    const out = fs.createWriteStream(outFile);
-    const errChunks = [];
-    let stdoutBytes = 0;
-    child.stdout.on('data', (c) => {
-      stdoutBytes += c.length;
-      out.write(c);
-      hooks.onBytes?.(stdoutBytes);
-    });
-    child.stderr.on('data', (c) => errChunks.push(c));
-    child.on('error', (e) => {
-      hooks.unregisterChild?.(child);
-      reject(e);
-    });
-    child.on('close', (code, signal) => {
-      hooks.unregisterChild?.(child);
-      out.end(() => {
-        if (hooks.isCancelled?.()) {
-          reject(makeCancelError());
-          return;
-        }
-        const stderr = Buffer.concat(errChunks).toString('utf8');
-        if (code !== 0) {
-          reject(new Error(`remotion-rattle chunk exited with code ${code} signal=${signal || ''}: ${stderr.trim()}`));
-        } else {
-          resolve({ stderr, bytes: stdoutBytes });
-        }
-      });
-    });
-    child.stdin.on('error', () => {});
-    child.stdin.end(Buffer.from(sceneText, 'utf8'));
+async function spawnRattleToFile(sceneText, outFile, opts = {}, hooks = {}) {
+  const bin = findRattleBin(opts.bin);
+  const args = ['--asset-root', opts.assetRoot || '/'];
+  if (opts.maxPixels) args.push('--max-pixels', String(opts.maxPixels));
+  const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  hooks.registerChild?.(child);
+  let spawnError;
+  const closed = new Promise(resolve => {
+    child.on('error', error => { spawnError = error; });
+    child.on('close', (code,signal) => resolve({code,signal}));
   });
+  let stderr = '';
+  let bytes = 0;
+  child.stdout.on('data', chunk => {
+    bytes += chunk.length;
+    hooks.onBytes?.(bytes);
+  });
+  child.stderr.on('data', chunk => { stderr = (stderr+chunk).slice(-4096); });
+  child.stdin.on('error', () => {});
+  child.stdin.end(sceneText);
+  try {
+    // Apply disk backpressure so slow storage cannot queue raw 4K frames in JS.
+    let fileError;
+    try {
+      await pipeline(child.stdout,fs.createWriteStream(outFile));
+    } catch (error) {
+      fileError = error;
+      child.kill('SIGKILL');
+    }
+    const {code,signal} = await closed;
+    if (hooks.isCancelled?.()) throw makeCancelError();
+    if (spawnError) throw spawnError;
+    if (fileError) throw fileError;
+    if (code !== 0) {
+      throw new Error(`remotion-rattle chunk exited with code ${code} signal=${signal || ''}: ${stderr.trim()}`);
+    }
+    return {stderr,bytes};
+  } finally {
+    hooks.unregisterChild?.(child);
+  }
 }
 
 function spawnFfmpeg(args, feedFn, opts = {}, hooks = {}) {
@@ -354,6 +351,7 @@ export async function renderVideo({
   assetRoot,
   sceneOut,
   delayRenderTimeoutMs,
+  imageBudgetBytes = 256 * 1024 * 1024,
 }) {
   const composition = typeof comp === 'string' ? session.getComposition(comp) : comp;
   const start = frames && frames.start !== undefined ? Number(frames.start) : 0;
@@ -367,7 +365,8 @@ export async function renderVideo({
     );
   }
   const totalFrames = end - start;
-  const conc = Math.max(1, Math.min(Number(concurrency) || 1, totalFrames));
+  const conc = Math.max(1, Math.min(Math.floor(Number(concurrency)) || 1, totalFrames));
+  if (!Number.isSafeInteger(imageBudgetBytes) || imageBudgetBytes<1) throw new Error('Invalid image budget');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-tsx-render-'));
   let output;
@@ -429,9 +428,8 @@ export async function renderVideo({
   let thresholdIdx = 0;
   let lastReported = 0;
   const chunkFrameCounts = [];
-  const reportTotal = () => {
-    let sum = 0;
-    for (const c of chunkFrameCounts) sum += c;
+  const reportTotal = delta => {
+    const sum = lastReported + delta;
     if (sum > lastReported) {
       lastReported = sum;
       while (thresholdIdx < thresholds.length && thresholds[thresholdIdx] <= sum) {
@@ -449,25 +447,30 @@ export async function renderVideo({
     output = new RenderOutput(out);
     const chunkRanges = [];
     const per = Math.ceil(totalFrames / conc);
-    for (let s = start; s < end; s += per) {
-      chunkRanges.push({ start: s, end: Math.min(end, s + per) });
-    }
-    const chunkFiles = chunkRanges.map((_, i) => path.join(tmpDir, `chunk_${i}.rgb`));
     const sceneTexts = [];
     const chunkArtifacts = [];
     const audioEvents = [];
     let barrierWaitMs = 0;
-    for (const r of chunkRanges) {
+    let largestBatch = 0;
+    for (let s = start; s < end;) {
       if (checkCancel()) throw makeCancelError();
+      const r = {start:s, end:Math.min(end,s+per)};
       const built = await session.buildFrameRsceneAsync(composition, r, props, {
         delayRenderTimeoutMs, muted, collectAudio:audioEvents, deferAudio:!sceneOut,
+        imageBudgetBytes: Math.max(1,Math.floor(imageBudgetBytes/conc)),
+        checkCancelled() { if (checkCancel()) throw makeCancelError(); },
       });
+      if (!Number.isInteger(built.end) || built.end<=s || built.end>r.end) throw new Error('Invalid scene chunk range');
+      chunkRanges.push({start:s,end:built.end});
+      largestBatch = Math.max(largestBatch,built.imageBytes || 0);
+      s = built.end;
       for (const w of built.warnings) warnings.add(w);
       barrierWaitMs += built.barrierWaitMs || 0;
       sceneTexts.push(built.text);
       chunkArtifacts.push(built.artifacts);
       if (checkCancel()) throw makeCancelError();
     }
+    const chunkFiles = chunkRanges.map((_, i) => path.join(tmpDir, `chunk_${i}.rgb`));
     if (sceneOut) {
       const base = sceneOut.replace(/\.rscene$/i, '');
       chunkRanges.forEach((r, i) => {
@@ -486,31 +489,40 @@ export async function renderVideo({
         const chunkFrames = chunkRanges[chunkIdx].end - chunkRanges[chunkIdx].start;
         const done = Math.min(chunkFrames, Math.floor(bytes / frameBytes));
         if (done > chunkFrameCounts[chunkIdx]) {
+          const delta = done - chunkFrameCounts[chunkIdx];
           chunkFrameCounts[chunkIdx] = done;
-          reportTotal();
+          reportTotal(delta);
         }
       },
     };
 
-    const results = await Promise.all(
-      chunkRanges.map((r, i) =>
-        spawnRattleToFile(
-          sceneTexts[i],
-          chunkFiles[i],
-          { bin, assetRoot },
-          {
-            ...hooks,
-            onBytes: hooks.onBytes(i),
-          },
-        ).then((res) => {
-          const expect = (r.end - r.start) * frameBytes;
-          if (res.bytes !== expect) {
+    // A long texture-heavy transition can require many small scenes. Bound
+    // simultaneous native processes separately from the number of scenes.
+    const results = [];
+    let next = 0;
+    let failure;
+    async function worker() {
+      while (!failure && next < chunkRanges.length) {
+        if (checkCancel()) return;
+        const i = next++;
+        const r = chunkRanges[i];
+        try {
+          const res = await spawnRattleToFile(sceneTexts[i],chunkFiles[i],{bin,assetRoot},
+            {...hooks,onBytes:hooks.onBytes(i)});
+          const expect = (r.end-r.start)*frameBytes;
+          if (res.bytes!==expect) {
             throw new Error(`Chunk ${r.start}-${r.end} produced ${res.bytes} bytes, expected ${expect}`);
           }
-          return res;
-        }),
-      ),
-    );
+          results[i] = res;
+        } catch (error) {
+          failure ??= error;
+          for (const child of activeChildren) child.kill('SIGKILL');
+        }
+      }
+    }
+    const maxWorkers = largestBatch ? Math.max(1,Math.floor(imageBudgetBytes/largestBatch)) : conc;
+    await Promise.all(Array.from({length:Math.min(conc,maxWorkers,chunkRanges.length)},worker));
+    if (failure) throw failure;
     if (checkCancel()) throw makeCancelError();
     for (const r of results) {
       if (r.stderr && r.stderr.trim()) warnings.add(`rattle stderr: ${r.stderr.trim().slice(0, 300)}`);

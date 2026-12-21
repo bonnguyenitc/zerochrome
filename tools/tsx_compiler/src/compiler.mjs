@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { createLoader } from './loader.mjs';
 import { createRuntime, discoverCompositions, renderCompositionTree, renderCompositionTreeAsync } from './runtime.mjs';
 import { layoutHostTree } from './layout.mjs';
-import { AssetManager } from './assets.mjs';
+import { AssetManager, nativeImageBytes } from './assets.mjs';
 import { assembleAudio } from './audio_timeline.mjs';
 import { validateArtifactNames } from './artifacts.mjs';
 import { createFontRegistry } from './ttf_metrics.mjs';
@@ -410,11 +410,10 @@ export function createSession(entryPath, options = {}) {
   async function buildFrameRsceneAsync(compOrId, range, inputProps = {}, opts = {}) {
     const comp = typeof compOrId === 'string' ? getComposition(compOrId) : compOrId;
     const start = Math.max(0, range.start ?? 0);
-    const end = Math.max(start, range.end ?? comp.durationInFrames);
+    let end = Math.max(start, range.end ?? comp.durationInFrames);
+    const imageSizes = new Map();
+    let imageBytes = 0;
     const lines = [];
-    lines.push(`# Tier A rscene — composition ${comp.id} frames [${start}, ${end})`);
-    lines.push(`CONFIG ${comp.width} ${comp.height} ${comp.fps} ${Math.max(comp.durationInFrames, end)}`);
-    lines.push(`RENDER raw ${start} ${end}`);
     for (const fd of fonts.declarations()) {
       lines.push(`FONT ${num(fd.id, 0)} "${directivePath(fd.path)}"`);
     }
@@ -425,6 +424,7 @@ export function createSession(entryPath, options = {}) {
     let barrierWaitMs = 0;
     let attempts = 1;
     for (let f = start; f < end; f++) {
+      opts.checkCancelled?.();
       const ir = await renderSceneIRAsync(f, comp, inputProps, { ...opts, audioEvents });
       if (ir.artifacts) {
         validateArtifactNames(ir.artifacts,names);
@@ -435,7 +435,21 @@ export function createSession(entryPath, options = {}) {
       attempts = Math.max(attempts, ir.attempts || 1);
       const text = irToRscene(ir, { withConfig: false });
       if (text) lines.push(text.replace(/\n$/, ''));
+      // Stop at a frame boundary. Do not render a frame twice or split its
+      // artifacts, audio windows, or delayRender lifecycle between workers.
+      if (opts.imageBudgetBytes) {
+        imageBytes += nativeImageBytes(ir.ops, imageSizes);
+        if (imageBytes >= opts.imageBudgetBytes) {
+          end = f + 1;
+          break;
+        }
+      }
     }
+    lines.unshift(
+      `# Tier A rscene — composition ${comp.id} frames [${start}, ${end})`,
+      `CONFIG ${comp.width} ${comp.height} ${comp.fps} ${Math.max(comp.durationInFrames, end)}`,
+      `RENDER raw ${start} ${end}`,
+    );
     // Mix original events across all workers once. Only bake per-worker
     // audio as well when the caller wants to save the individual scenes.
     if (opts.collectAudio) for (const event of audioEvents) opts.collectAudio.push(event);
@@ -452,6 +466,7 @@ export function createSession(entryPath, options = {}) {
       composition: comp,
       barrierWaitMs,
       attempts,
+      ...(opts.imageBudgetBytes ? {imageBytes} : {}),
     };
   }
 

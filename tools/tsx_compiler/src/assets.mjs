@@ -100,6 +100,23 @@ function run(bin, args, opts = {}) {
   return res;
 }
 
+// Rattle's DSL allocates one cache slot per layer, even for repeated paths.
+// QOI slots retain both the encoded file and the decoded RGBA plane.
+export function nativeImageBytes(ops, sizes) {
+  let bytes = 0;
+  for (const op of ops) {
+    if (!['img','imgmask','sprite'].includes(op.type)) continue;
+    const file = op.path;
+    if (!sizes.has(file)) {
+      const raw = fs.statSync(file).size;
+      const image = file.toLowerCase().endsWith('.qoi') ? probeImageSize(file) : null;
+      sizes.set(file,raw + (image ? image.width*image.height*4 : 0));
+    }
+    bytes += sizes.get(file);
+  }
+  return bytes;
+}
+
 export function probeImageSize(absPath) {
   const lower = absPath.toLowerCase();
   if (lower.endsWith('.qoi')) {

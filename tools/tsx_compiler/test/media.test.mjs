@@ -6,6 +6,7 @@ import path from 'node:path';
 import {test} from 'node:test';
 import {createSession} from '../src/compiler.mjs';
 import {renderVideo, renderAudioWav} from '../src/render.mjs';
+import {encodeQoiRgba,nativeImageBytes} from '../src/assets.mjs';
 import {fileURLToPath} from 'node:url';
 
 function project(t, jsx, {fps = 6, duration = 24, imports = '', prepare} = {}) {
@@ -113,6 +114,60 @@ function tone(dir) {
 }
 const tracks = ops => ops.map(({start,dur,trim,volume})=>[start,dur,trim,volume]);
 const mock = fileURLToPath(new URL('../../../tests/p0/scripts/mock-remotion-rattle', import.meta.url));
+
+test('native batches count repeated textures, bound workers, and preserve audio, frames and posters',async t=>{
+  const plane=encodeQoiRgba(48,32,Buffer.alloc(48*32*4,255));
+  const {dir,session}=project(t,`<R.Img src="plane.qoi" style={{width:48,height:32}}/>
+    <R.Img src="plane.qoi" style={{width:48,height:32}}/>
+    <R.Sequence from={4}><R.Audio src="tone.wav"/></R.Sequence>
+    {R.useCurrentFrame()===7 ? <R.Artifact filename="poster.png" content={R.Artifact.Thumbnail}/> : null}`,
+    {prepare(dir){tone(dir);fs.writeFileSync(path.join(dir,'plane.qoi'),plane);}});
+  const bytesPerFrame=2*(plane.length+48*32*4);
+  assert.equal(nativeImageBytes(session.renderSceneIR(2,'Scene').ops,new Map()),bytesPerFrame);
+  const trace=path.join(dir,'workers.log');
+  const bin=path.join(dir,'worker');
+  fs.writeFileSync(bin,`#!/usr/bin/env node
+    const fs=require('node:fs');
+    const input=fs.readFileSync(0,'utf8');
+    const log=msg=>fs.appendFileSync(${JSON.stringify(trace)},msg+'\\n');
+    if (input.includes('RENDER audio')) {
+      log('audio '+input.split('AUDIO_FILE ').slice(1).map(s=>s.split(' ').slice(0,3).join(' ')).join(','));
+      process.stdout.write(require('node:child_process').execFileSync(${JSON.stringify(mock)},process.argv.slice(2),{input}));
+    } else {
+      const [,start,end]=input.match(/RENDER raw ([0-9]+) ([0-9]+)/);
+      log('start '+start+' '+end);
+      setTimeout(()=>{
+        for(let f=Number(start);f<Number(end);f++) process.stdout.write(Buffer.alloc(48*32*3,f*20));
+        log('end '+start);
+      },40);
+    }
+  `,{mode:0o755});
+  const out=path.join(dir,'batched.mp4');
+  const result=await renderVideo({session,comp:'Scene',out,bin,frames:{start:1,end:11},
+    imageBudgetBytes:4*bytesPerFrame,concurrency:2});
+  assert.equal(result.frames,10);
+  assert.equal(result.audio,true);
+  const lines=fs.readFileSync(trace,'utf8').trim().split('\n');
+  let active=0;
+  const ranges=[];
+  for(const line of lines){
+    const [event,start,end]=line.split(' ');
+    if(event==='start'){
+      active++;
+      ranges.push([Number(start),Number(end)]);
+    }
+    if(event==='end') active--;
+    assert.ok(active>=0 && active<=2,'worker count '+active);
+  }
+  assert.equal(active,0);
+  assert.deepEqual(ranges.sort((a,b)=>a[0]-b[0]),[[1,3],[3,5],[5,7],[7,9],[9,11]]);
+  // The delayed, one-second WAV spans three worker boundaries at 6 fps.
+  assert.deepEqual(lines.filter(l=>l.startsWith('audio')),['audio 3 6 0']);
+  const rgb=file=>execFileSync('ffmpeg',['-v','error','-i',file,'-pix_fmt','rgb24','-f','rawvideo','-']);
+  assert.deepEqual(rgb(path.join(result.artifactsDir,'poster.png')),Buffer.alloc(48*32*3,140));
+  const frames=rgb(out);
+  for(let i=0;i<10;i++) assert.ok(Math.abs(frames[i*48*32*3]-(i+1)*20)<=3,'frame '+i);
+});
 
 test('both compilers collect delayed audio exactly once, with a bounded output and source trim', async t => {
   const {session:s} = project(t,`<R.Sequence from={3} durationInFrames={6}>
