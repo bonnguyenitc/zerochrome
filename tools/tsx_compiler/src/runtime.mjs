@@ -21,6 +21,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   remotionVersion,
+  playbackState,
+  playbackDuration,
   random,
   interpolate,
   interpolateColorsHelper,
@@ -88,6 +90,7 @@ export function createRuntime(opts = {}) {
   const state = {
     frameStack: [0],
     timelineOffset: 0,
+    toCompositionTime: (frame) => frame,
     freezeDepth: 0,
     markers: [],
     videoConfig: null,
@@ -353,7 +356,7 @@ export function createRuntime(opts = {}) {
     };
   }
   function Solid({ width, height, color = 'transparent', className, style, effects, hidden, from, durationInFrames,
-    cropLeft, cropRight, cropTop, cropBottom }) {
+    loop, loopBehavior, playbackRate, trimBefore, freeze, cropLeft, cropRight, cropTop, cropBottom }) {
     if (hidden) return null;
     if (![width, height].every((n) => Number.isInteger(n) && n > 0)) {
       throw new Error('<Solid> requires positive integer width and height');
@@ -361,9 +364,12 @@ export function createRuntime(opts = {}) {
     if (effects?.length || cropLeft || cropRight || cropTop || cropBottom) {
       throw new Error('Tier A does not support Solid effects or cropping');
     }
-    const box = createElement('div', { className, style: { width, height, backgroundColor: color, ...style } });
-    if (from == null && durationInFrames == null) return box;
-    return createElement(SequenceMarker, { from, durationInFrames, layout: 'none' }, box);
+    // A Solid's pixels sit on top of the canvas element's CSS background.
+    const paint = createElement('div', { style: { ...ABSOLUTE_FILL_STYLE, backgroundColor: color } });
+    const box = createElement('div', { className, style: { width, height, ...style } }, paint);
+    return createElement(SequenceMarker, {
+      from, durationInFrames, loop, loopBehavior, playbackRate, trimBefore, freeze, layout: 'none',
+    }, box);
   }
   function Marker({ from, durationInFrames = 1, color = '#0b84f3', name, children }) {
     if (!Number.isFinite(from) || !Number.isInteger(durationInFrames) || durationInFrames <= 0) {
@@ -372,7 +378,7 @@ export function createRuntime(opts = {}) {
     if ([name, children, color].some(v => v != null && typeof v !== 'string')) {
       throw new Error('<Marker> name, text and color must be strings');
     }
-    const start = state.timelineOffset + from;
+    const start = state.toCompositionTime(state.timelineOffset + from);
     if (state.videoConfig && start >= 0 && start < state.videoConfig.durationInFrames) {
       state.markers.push({ from: start, durationInFrames, color, name, note: children });
     }
@@ -626,15 +632,42 @@ function handleRemotion(kind, props, runtime, out) {
       const parentFrame = state.frameStack[state.frameStack.length - 1];
       const from = props.from ?? 0;
       const duration = props.durationInFrames ?? Infinity;
-      const local = parentFrame - from;
-      if (local < 0 || local >= duration) return;
+      const elapsed = parentFrame - from;
+      if (props.hidden || elapsed < 0) return;
+      const rate = props.playbackRate ?? 1;
+      const trim = props.trimBefore ?? 0;
+      const frozen = props.freeze != null;
+      if (!(duration > 0) || typeof duration !== 'number' || !Number.isFinite(from) ||
+        !Number.isFinite(trim) || trim < 0 || (frozen && !Number.isFinite(props.freeze))) {
+        throw new Error('Invalid Sequence timing. Check from, durationInFrames, trimBefore and freeze.');
+      }
+      const period = props.loop ? (Number.isFinite(duration) ? duration : state.videoConfig.durationInFrames) : null;
+      const timing = playbackState(elapsed, rate, period, props.loopBehavior);
+      if (!props.loop && timing.position >= duration) return;
+      const local = frozen ? props.freeze : trim + timing.sourceFrame;
+      const parentTime = state.toCompositionTime;
+      const parentOffset = state.timelineOffset;
+      const cycle = timing.position - timing.sourceFrame;
+      // A marker is authored in local source time. Invert the current pass
+      // before applying enclosing sequences, including negative start offsets.
+      const inverse = d => playbackDuration(rate, d, state.videoConfig.durationInFrames + Math.abs(from));
+      state.toCompositionTime = (point) => {
+        const distance = point - trim;
+        const offset = period && props.loopBehavior !== 'extend' && cycle > 0
+          ? Math.round(cycle / period) * inverse(period) + inverse(distance)
+          : inverse(cycle + distance);
+        return parentTime(parentOffset + from + offset);
+      };
+      state.timelineOffset = 0;
       const kids = [];
       state.frameStack.push(local);
-      state.timelineOffset += from;
+      if (frozen) state.freezeDepth++;
       try {
         flattenInto(props.children, runtime, kids);
       } finally {
-        state.timelineOffset -= from;
+        if (frozen) state.freezeDepth--;
+        state.toCompositionTime = parentTime;
+        state.timelineOffset = parentOffset;
         state.frameStack.pop();
       }
       if (props.layout === 'none') {

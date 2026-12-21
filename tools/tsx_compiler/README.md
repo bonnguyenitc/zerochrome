@@ -147,8 +147,10 @@ rendering model). There is **no persistent hook state across frames**:
 
 Remotion components (nested frame stack):
 
-* `<Sequence from durationInFrames layout="absolute-fill"|"none" style>` — active when
-  `0 <= frame - from < durationInFrames`; children see local frame `frame - from`.
+* `<Sequence from durationInFrames layout="absolute-fill"|"none" style>` starts at
+  `from`. At normal speed children see `frame - from`. `playbackRate` changes
+  the source clock, `durationInFrames` limits the source range, `trimBefore` offsets
+  the local frame, `loop` repeats the selected range and `freeze` pins child time.
   Negative `from` works (`local = frame - from`), so a sequence can start pre-rolled.
   Default wrapper is an `AbsoluteFill` (style/className merged). `Series` implemented with
   `<Series.Sequence durationInFrames offset>` (non-overlapping cumulative starts).
@@ -398,7 +400,8 @@ PNG dimensions. Good for gradients, shadows, filters, web fonts, border-radius, 
   `transform-origin` overrides, `perspective`, `skew`, `matrix`, CSS animations/transitions
   and pseudo-elements (`::before/::after`) are unsupported.
 * SVG uses tessellated curves and approximate stroke joins. Very short dash
-  patterns, nonuniform stroke scaling and rotated clipping can differ from a browser.
+  patterns and nonuniform stroke scaling can differ from a browser. Rotated
+  viewports use pixel-center scanline clipping.
   SVG filters, gradient definitions and arbitrary clip paths are unsupported.
 * `<Video>` uses JS frame mapping into extracted PPM frames (no `VIDEO` directive emitted).
 * Async data (`fetch`, promises, `delayRender` waiting on timers) cannot block the

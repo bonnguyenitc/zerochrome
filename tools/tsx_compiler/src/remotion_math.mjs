@@ -144,6 +144,7 @@ try {
   if (rand && interp && easing && spr) {
     official = {
       random: rand.random,
+      playback: tryReq('playback-rate.js'),
       interpolate: interp.interpolate,
       interpolateColors: interpColors ? interpColors.interpolateColors : null,
       Easing: easing.Easing,
@@ -163,6 +164,30 @@ try {
 }
 
 export const remotionVersion = official?.version;
+
+// Keep time in fractional source frames until the decoder selects a sample.
+// The pinned pure-JS implementation also integrates rate callbacks over time.
+export function playbackState(frame, rate = 1, duration = null, behavior = 'repeat') {
+  if (typeof rate !== 'function' && (!Number.isFinite(rate) || rate <= 0)) {
+    throw new Error('playbackRate must be a positive finite number or a function');
+  }
+  if (behavior !== 'repeat' && behavior !== 'extend') throw new Error('Invalid loopBehavior');
+  if (official?.playback) {
+    return official.playback.getPlaybackState({
+      frame, playbackRate: rate, startsAt: 0, loopDuration: duration, behavior,
+    });
+  }
+  if (typeof rate === 'function') throw new Error('Rate callbacks require the Remotion package');
+  const position = frame * rate;
+  const sourceFrame = duration == null ? position : position % duration;
+  return {position, sourceFrame, callbackFrame: behavior === 'extend' ? frame : sourceFrame / rate};
+}
+
+export function playbackDuration(rate, distance, maxFrames) {
+  if (typeof rate === 'number') return distance / rate;
+  if (!official?.playback) throw new Error('Rate callbacks require the Remotion package');
+  return official.playback.getPlaybackDuration(rate, distance, maxFrames);
+}
 export const mathSource = official ? `remotion@${official.version} (official dist/cjs pure JS modules)` : 'internal fallback port';
 
 export const random = official ? official.random : fallbackRandom;

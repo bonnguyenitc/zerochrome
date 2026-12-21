@@ -9,6 +9,7 @@ import { resolveStyle, getInheritedText, DEFAULT_INHERITED_TEXT, parseLength } f
 import { parseColor, parseLinearGradient, sampleGradientStops, mixColor } from './color.mjs';
 import { parseGridTracks, parseGridPlacement, resolveTrackSizes, placeGridItems } from './grid.mjs';
 import { parseSvgPath, parseSvgTransform, scanlineFillSubpaths } from './svg_path.mjs';
+import { clipRotatedSvg } from './svg_clip.mjs';
 import {
   measureVtextWidth,
   measureTextWidth,
@@ -798,7 +799,17 @@ export function layoutHostTree(hostNodes, opts) {
     if (node.kind === 'text') emitText(node, geom, alphaMul, childBg);
     else if (node.kind === 'img') emitImage(node, geom, alphaMul);
     else if (node.kind === 'video') emitVideo(node, geom, alphaMul);
-    else if (node.kind === 'svg') emitSvg(node, M, alphaMul);
+    else if (node.kind === 'svg') {
+      const first = ops.length;
+      emitSvg(node, M, alphaMul);
+      if (!geom.axisAligned && style.overflow === 'hidden') {
+        const { x, y, w, h } = node;
+        const corners = [[x,y],[x+w,y],[x+w,y+h],[x,y+h]].map(([px,py]) => matApply(M, px, py));
+        const canvas = { x: 0, y: 0, w: width, h: height };
+        const parent = clipStack.at(-1);
+        clipRotatedSvg(ops, first, corners, parent ? intersectRect(parent, canvas) : canvas, parent);
+      }
+    }
     else if (node.kind === 'native') emitNative(node, geom, alphaMul);
 
     const kids = node.children
@@ -1615,7 +1626,7 @@ export function layoutHostTree(hostNodes, opts) {
         for (let j = 0; pos < len; j = (j + 1) % pattern.length) {
           const end = pos + pattern[j];
           const a = Math.max(0, pos), b = Math.min(len, end);
-          if (j % 2 === 0 && b - a > 0.5) {
+          if (j % 2 === 0 && b - a > 1e-9) {
             emitDotLine(x + dx * a / len, y + dy * a / len, x + dx * b / len, y + dy * b / len, sw, color);
           }
           pos = end;

@@ -37,7 +37,8 @@ function shapeModule({ React, Remotion }) {
     api[key] = make;
     // The package's React components depend on Studio context. Use the
     // same geometry factories and let Tier A paint the resulting SVG.
-    api[key.slice(4)] = ({ style, className, pathStyle, from, durationInFrames, hidden, effects, ...props }) => {
+    api[key.slice(4)] = ({ style, className, pathStyle, from, durationInFrames, hidden, effects,
+      playbackRate, loop, loopBehavior, trimBefore, freeze, ...props }) => {
       if (hidden) return null;
       if (effects?.length) throw new Error('Tier A does not support shape effects');
       const { width, height, path, transformOrigin } = make(props);
@@ -53,7 +54,9 @@ function shapeModule({ React, Remotion }) {
         style: { overflow: 'visible', ...style },
       }, React.createElement('path', paint));
       if (from == null && durationInFrames == null) return svg;
-      return React.createElement(Remotion.Sequence, { from, durationInFrames, layout: 'none' }, svg);
+      return React.createElement(Remotion.Sequence, {
+        from, durationInFrames, playbackRate, loop, loopBehavior, trimBefore, freeze, layout: 'none',
+      }, svg);
     };
   }
   return api;

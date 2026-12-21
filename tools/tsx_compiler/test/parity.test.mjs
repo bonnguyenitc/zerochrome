@@ -8,6 +8,7 @@ import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {createSession} from '../src/compiler.mjs';
 import {createRuntime, renderCompositionTree} from '../src/runtime.mjs';
+import {clipRotatedSvg} from '../src/svg_clip.mjs';
 
 const require = createRequire(import.meta.url);
 const upstream = require('remotion');
@@ -67,6 +68,42 @@ test('shapes and Solid respect visibility and their own active frame ranges', t 
     assert.equal(byColor(ir, 50).length > 0, f === 1 || f === 2);
     assert.equal(byColor(ir, 136).length, 0);
   }
+});
+
+test('Solid paints above its CSS background and obeys loop and speed', t => {
+  const s = project(t, `return <>
+    <R.Solid width={80} height={35} color="#6e0000" style={{backgroundColor:'#320000'}}
+      from={2} durationInFrames={4} loop playbackRate={2}/>
+    <R.Solid width={80} height={35} color="#700000" style={{background:'linear-gradient(red, blue)'}}
+      from={3} durationInFrames={6} playbackRate={2}/>
+  </>`);
+  for (const f of [0, 2, 3, 5, 6, 9, 15]) {
+    const ir = s.renderSceneIR(f, 'Scene');
+    assert.equal(byColor(ir, 110).length > 0, f >= 2);
+    assert.equal(byColor(ir, 112).length > 0, f >= 3 && f < 6);
+    if (f >= 2) {
+      const paint = byColor(ir, 110)[0];
+      assert.deepEqual([paint.w, paint.h], [80,35]);
+      assert.ok(ir.ops.indexOf(paint) > ir.ops.indexOf(byColor(ir, 50)[0]));
+    }
+  }
+});
+
+test('nested rate changes, trims, loops and freeze share the composition clock', async t => {
+  const session = project(t, `const Clock=()=> <div>{String(R.useCurrentFrame())}</div>;
+    return <R.Sequence from={2} playbackRate={2} durationInFrames={8} loop>
+      <R.Sequence from={2} trimBefore={1} playbackRate={0.5}>
+        <Clock/><R.Marker from={2}>point</R.Marker>
+      </R.Sequence>
+      <R.Sequence freeze={7}><Clock/></R.Sequence>
+    </R.Sequence>`);
+  const times = f => session.renderSceneIR(f, 'Scene').ops.filter(o=>o.type==='text').map(o=>o.text);
+  assert.deepEqual(times(1), []);
+  assert.deepEqual(times(2), ['7']);
+  assert.deepEqual(times(3), ['1','7']);
+  assert.deepEqual(times(4), ['2','7']);
+  assert.deepEqual(times(6), ['7']);
+  assert.deepEqual((await session.collectMarkers('Scene')).map(m=>m.from), [4,8,12]);
 });
 
 test('installed version and deterministic motion primitives match the public API', () => {
@@ -219,6 +256,61 @@ test('animated paths carry dash phase through a corner and reset on a new subpat
     </g></svg>`);
   assert.deepEqual(byColor(s.renderSceneIR(0, 'Scene'), 200).map(o => [o.x,o.y,o.w,o.h]),
     [[0,-1,40,2],[39,0,2,10],[60,9,50,2]]);
+});
+
+test('a dash survives a fine polyline and a zero-length gap', t => {
+  const s = project(t, `return <svg width={100} height={80}>
+    <polyline points={Array.from({length:81}, (_,i)=> (10+i/4)+',30').join(' ')}
+      fill="none" stroke="#650000" strokeWidth={2} strokeDasharray="5 0 5 10"/>
+  </svg>`);
+  const rgb = byColor(s.renderSceneIR(0, 'Scene'), 101);
+  assert.ok(rgb.some(o=>(o.cx ?? o.x) === 15));
+  assert.ok(rgb.every(o=>(o.cx ?? o.x) <= 20));
+});
+
+test('a rotated viewport clips an oversized fill to its diamond, unless overflow is visible', t => {
+  const s = project(t, `return <svg width={40} height={40}
+      style={{position:'absolute',left:50,top:50,transform:'rotate(45deg)',...R.getInputProps()}}>
+    <rect x={-100} y={-100} width={240} height={240} fill="#900000" />
+  </svg>`);
+  const boxes = props => byColor(s.renderSceneIR(0, 'Scene', props), 144);
+  const covers = (ops,x,y) => ops.some(o=>x>=o.x && x<o.x+o.w && y>=o.y && y<o.y+o.h);
+  for (const props of [{}, {overflow:'hidden'}]) {
+    const ops = boxes(props);
+    assert.ok(covers(ops,70,70) && covers(ops,70,44));
+    assert.equal(covers(ops,50,50),false);
+    assert.equal(covers(ops,95,95),false);
+    assert.equal(covers(ops,70,100),false);
+  }
+  assert.equal(covers(boxes({overflow:'visible'}),50,50),true);
+});
+
+test('rotated clipping agrees with inverse-transformed pixel centers and restores its parent', () => {
+  const parent = {x: 8, y: 11, w: 44, h: 41};
+  for (const angle of [0.2, 0.67, 1.57, 2.9, 4.5]) {
+    const c = Math.cos(angle), s = Math.sin(angle);
+    const corners = [[-21,-15],[21,-15],[21,15],[-21,15]].map(([x,y])=>
+      [32 + c*x - s*y, 32 + s*x + c*y]);
+    const ops = [{type:'rect',x:0,y:0,w:64,h:64,radius:0}];
+    clipRotatedSvg(ops,0,corners,parent,parent);
+    const pixels = new Uint8Array(64*64);
+    for (const op of ops) {
+      for (let y=op.y; y<op.y+op.h; y++) {
+        for (let x=op.x; x<op.x+op.w; x++) pixels[y*64+x]++;
+      }
+    }
+    for (let y=0; y<64; y++) for (let x=0; x<64; x++) {
+      const dx=x+0.5-32, dy=y+0.5-32;
+      const covered = x>=8 && x<52 && y>=11 && y<52 &&
+        Math.abs(c*dx+s*dy)<21 && Math.abs(-s*dx+c*dy)<15;
+      assert.equal(pixels[y*64+x],Number(covered),angle+' at '+x+','+y);
+    }
+    const textOps = [{type:'text', text:'WIDE'}];
+    clipRotatedSvg(textOps,0,corners,parent,parent);
+    assert.deepEqual(textOps.at(-1),{type:'clip',...parent});
+    assert.equal(textOps[0].type,'clip');
+    assert.equal(textOps[1].type,'text');
+  }
 });
 
 test('root paint styles cascade, zero strokes disappear and odd dash arrays repeat', t => {
