@@ -380,7 +380,9 @@ export function createRuntime(opts = {}) {
     }
     const start = state.toCompositionTime(state.timelineOffset + from);
     if (state.videoConfig && start >= 0 && start < state.videoConfig.durationInFrames) {
-      state.markers.push({ from: start, durationInFrames, color, name, note: children });
+      const end = state.toCompositionTime(state.timelineOffset + from + durationInFrames);
+      const span = (Number.isFinite(end) ? end : state.videoConfig.durationInFrames) - start;
+      if (span > 0) state.markers.push({ from: start, durationInFrames: span, color, name, note: children });
     }
     return null;
   }
@@ -646,11 +648,16 @@ function handleRemotion(kind, props, runtime, out) {
       if (!props.loop && timing.position >= duration) return;
       const local = frozen ? props.freeze : trim + timing.sourceFrame;
       const parentTime = state.toCompositionTime;
+      const parentEnd = state.clockEnd;
       const parentOffset = state.timelineOffset;
       const cycle = timing.position - timing.sourceFrame;
       // A marker is authored in local source time. Invert the current pass
       // before applying enclosing sequences, including negative start offsets.
-      const inverse = d => playbackDuration(rate, d, state.videoConfig.durationInFrames + Math.abs(from));
+      // A fast parent may contain many more local frames than the root.
+      // Keep this lazy so normal frame renders never scan a whole rate curve.
+      const window = () => Math.max(0, parentEnd() - parentOffset - from);
+      const inverse = d => playbackDuration(rate, d, window);
+      state.clockEnd = () => trim + Math.min(duration, playbackState(window(), rate).position);
       state.toCompositionTime = (point) => {
         const distance = point - trim;
         const offset = period && props.loopBehavior !== 'extend' && cycle > 0
@@ -667,6 +674,7 @@ function handleRemotion(kind, props, runtime, out) {
       } finally {
         if (frozen) state.freezeDepth--;
         state.toCompositionTime = parentTime;
+        state.clockEnd = parentEnd;
         state.timelineOffset = parentOffset;
         state.frameStack.pop();
       }
@@ -1235,6 +1243,7 @@ function expandForFrame(runtime, comp, frame, inputProps) {
     props: mergedProps,
   };
   state.frameStack = [frame];
+  state.clockEnd = () => comp.durationInFrames;
   state.timelineOffset = 0;
   state.freezeDepth = 0;
   state.markers = [];

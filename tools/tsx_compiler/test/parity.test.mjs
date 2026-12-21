@@ -241,6 +241,23 @@ test('nested sequence, loop, series and freeze markers have composition-relative
   assert.deepEqual((await s.collectMarkers('Scene')).map(m => [m.from, m.note]), [[3,'tick'],[5,'cut'],[8,'tick']]);
 });
 
+test('marker endpoints use the full parent clock, even beyond the root duration in source frames', async t => {
+  const s = project(t, `return <>
+    <R.Sequence playbackRate={2}><R.Marker from={4} durationInFrames={6}>fast</R.Marker></R.Sequence>
+    <R.Sequence playbackRate={10}>
+      <R.Sequence playbackRate={()=>1}><R.Marker from={154} durationInFrames={4}>late</R.Marker></R.Sequence>
+    </R.Sequence>
+    <R.Sequence from={2} playbackRate={f=>f===0?1:2}>
+      <R.Marker from={0} durationInFrames={5}>ramp</R.Marker>
+    </R.Sequence>
+  </>`);
+  const markers = await s.collectMarkers('Scene');
+  assert.deepEqual(markers.map(m=>m.note),['fast','ramp','late']);
+  assert.deepEqual(markers.slice(0,2).map(m=>[m.from,m.durationInFrames]),[[2,3],[2,3]]);
+  assert.equal(markers[2].from,15.4);
+  assert.ok(Math.abs(markers[2].durationInFrames-0.4)<1e-12);
+});
+
 test('invalid marker and unsupported solid effects fail explicitly', t => {
   for (const [jsx, msg] of [['<R.Marker from={2} durationInFrames={0}/>', /positive integer/],
     ['<R.Solid width={80} height={20} effects={[{}]}/>', /effects/]]) {
