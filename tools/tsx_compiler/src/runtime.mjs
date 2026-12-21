@@ -356,7 +356,7 @@ export function createRuntime(opts = {}) {
       isReadOnlyStudio: false, isClientSideRendering: false,
     };
   }
-  function canvasMedia({src, width, height, fit = 'fill', style, className, hidden, effects, onCanvasUpdated,
+  function canvasMedia({src, width, height, fit = 'fill', style, className, hidden, effects, onCanvasUpdated, onError,
     cropLeft, cropRight, cropTop, cropBottom, from, durationInFrames, trimBefore, loop,
     loopBehavior = 'loop', playbackRate, freeze}, animated) {
     if (hidden) return null;
@@ -372,9 +372,14 @@ export function createRuntime(opts = {}) {
     if (effects?.length || cropLeft || cropRight || cropTop || cropBottom || onCanvasUpdated) {
       throw new Error('Tier A does not support canvas effects, cropping or onCanvasUpdated');
     }
+    // Resolve an implicit loop after the asset is mounted. Its period
+    // depends on the decoded image, not the parent composition's duration.
+    const intrinsicLoop = animated && loop && durationInFrames == null
+      ? {trimBefore,playbackRate,freeze} : null;
     const canvas = createElement('rattle-canvas', {
-      src, width, height, fit, style, className, animated, loopBehavior,
+      src, width, height, fit, style, className, animated, loopBehavior, onError, intrinsicLoop,
     });
+    if (intrinsicLoop) return createElement(SequenceMarker,{from,layout:'none'},canvas);
     return createElement(SequenceMarker, {
       from, durationInFrames, trimBefore, loop, playbackRate, freeze, layout:'none',
       loopBehavior:loopBehavior==='extend' ? 'extend' : 'repeat',

@@ -354,8 +354,17 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
 
   if (tag === 'rattle-canvas') {
     const {src, width, height, fit, animated, loopBehavior, __fps:fps} = props;
-    const video = assets.resolveVideo(src,{rgba:true, still:!animated, width, height, fit});
-    const index = animated ? animatedImageIndex(video,props.__localFrame,fps,loopBehavior) : 0;
+    let video;
+    try {
+      video = assets.resolveVideo(src,{rgba:true, still:!animated, width, height, fit});
+    } catch (error) {
+      if (typeof props.onError !== 'function') throw error;
+      props.onError(error);
+      if (props.intrinsicLoop) return null;
+      return {kind:'img', props, image:null, children:[], yoga:null,
+        style:{width:width ?? 300, height:height ?? 150, ...style}};
+    }
+    const index = animated ? animatedImageIndex(video,props.__localFrame,fps,loopBehavior,props.intrinsicLoop) : 0;
     const image = index == null ? null : {width:video.width, height:video.height, path:framePath(video,index)};
     // A cleared canvas remains mounted until the enclosing sequence ends.
     return {kind:'img', props, image, children:[], yoga:null,

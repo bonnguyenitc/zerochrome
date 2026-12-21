@@ -103,6 +103,29 @@ test('image timing composes with nested sequences, trims, freeze and speed', t =
   assert.equal(index(frame(3,{hidden:true})),null);
 });
 
+test('a trimmed loop without an explicit duration repeats the remaining animation', t => {
+  const frame = fixture(t,'<AnimatedImage src="sample.apng" loop trimBefore={2} {...getInputProps()}/>');
+  assert.deepEqual([0,2,4,6,8,10].map(i=>index(frame(i))),[1,2,1,2,1,2]);
+  assert.deepEqual([0,1,2,3].map(i=>index(frame(i,{playbackRate:2}))),[1,2,1,2]);
+  assert.equal(index(frame(3,{freeze:0})),0);
+  assert.throws(()=>frame(3,{trimBefore:6}),/trimBefore/);
+});
+
+test('canvas failures call onError only when mounted and propagate unhandled errors', t => {
+  for (const tag of ['CanvasImage','AnimatedImage']) {
+    const frame = fixture(t,`<${tag} from={2} src="absent.png" width={8} height={4} {...getInputProps()}/>`);
+    const errors = [];
+    const onError = error=>errors.push(error);
+    assert.equal(image(frame(0,{onError})),undefined);
+    assert.equal(errors.length,0);
+    assert.equal(image(frame(2,{onError})),undefined);
+    assert.equal(errors.length,1);
+    assert.match(errors[0].message,/absent.png/);
+    assert.throws(()=>frame(2),/absent.png/);
+    assert.throws(()=>frame(2,{onError:()=>{throw new Error('user handler');}}),/user handler/);
+  }
+});
+
 test('CanvasImage fit modes use separate caches and transparent contain padding', t => {
   const frame = fixture(t,'<CanvasImage src="sample.png" width={8} height={8} {...getInputProps()}/>','png');
   const contain = image(frame(0,{fit:'contain'}));

@@ -174,7 +174,9 @@ Remotion components (nested frame stack):
   timestamp and loops by default. Set `loopBehavior="pause-after-finish"` to
   hold the last frame or `"clear-after-finish"` to clear the image and keep
   its place in the layout. The containing sequence controls the start, trim,
-  speed, freeze and end. Both components use a transparent canvas. Set the
+  speed, freeze and end. With `loop` and no explicit duration, a trimmed
+  animation repeats only its remaining frames. Both components call `onError`
+  for failed asset loads and throw if no handler is supplied. Set the
   `width` and `height` props to change the canvas size, and use `style` to
   place or scale it. Canvas effects, crop props and DOM callbacks such as
   `onCanvasUpdated` are unsupported.
