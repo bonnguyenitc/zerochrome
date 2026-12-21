@@ -122,6 +122,21 @@ function present(runtime, tr, side, frame, children, both) {
       const transform = slide(direction,progress,entering);
       return h(fill,{style:{...center,transform,...overrides}},content);
     }
+    case 'cube':
+    case 'flip': {
+      if (presentation.unavailable) throw new Error('cube requires npm ci --prefix tools/tsx_compiler/preview');
+      if (!['from-left','from-right','from-top','from-bottom'].includes(direction)) {
+        throw new Error('Unknown '+presentation.kind+' direction '+direction);
+      }
+      const outer = entering ? options.outerEnterStyle : options.outerExitStyle;
+      const inner = entering ? options.innerEnterStyle : options.innerExitStyle;
+      const perspective = outer?.perspective ?? options.perspective ?? 1000;
+      if (!Number.isFinite(perspective)) throw new Error('Perspective must be a finite number of pixels');
+      const face = {kind:presentation.kind,direction,entering,progress,perspective:Math.max(1,perspective)};
+      const style = {position:'absolute',top:0,left:0,width:'100%',height:'100%',
+        display:'flex',flexDirection:'column'};
+      return h(fill,{style:outer},h('rattle-plane',{face,style},h(fill,{style:inner},content)));
+    }
     case 'pushCut': {
       const {cutProgress:cut=5/11,outgoingScale=1.04,incomingStartScale=1.04,
         incomingEndScale=1.07,transformOrigin='50% 50%',flashColor='#f5f2ed',

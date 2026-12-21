@@ -11,15 +11,19 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageStat
+from fixture_checks import check_dependencies, pixels
 
 HERE = Path(__file__).resolve().parent
 FIX = HERE / "fixtures"
 ROOT_ENTRY = FIX / "Root.tsx"
-OUT = Path("/tmp/tsx_compiler_test_out")
+OUT = Path(tempfile.mkdtemp(prefix="zc-fixtures-"))
+PREVIEW = __name__ == "__main__" and sys.argv[1:] == ["--preview"]
+BACKEND = "Skia preview" if PREVIEW else "Rattle"
 NODE = shutil.which("node") or "/opt/nvm/current/bin/node"
 RATTLE = HERE.parent.parent / "build" / "remotion-rattle"
 
@@ -63,8 +67,6 @@ def check(name, cond, detail=""):
 # Environment: browser-spy decoy binaries on PATH
 # ---------------------------------------------------------------------------
 def setup():
-    if OUT.exists():
-        shutil.rmtree(OUT)
     (OUT / "stills").mkdir(parents=True)
     (OUT / "mp4").mkdir(parents=True)
     (OUT / "decoy_bin").mkdir(parents=True)
@@ -122,7 +124,7 @@ def load_rgb(path):
 def count_pred(im, box, pred):
     crop = im.crop(box)
     n = 0
-    for p in crop.getdata():
+    for p in pixels(crop):
         if pred(p[0], p[1], p[2]):
             n += 1
     return n
@@ -147,7 +149,7 @@ def diff_count(a, b, box=None):
         a = a.crop(box)
         b = b.crop(box)
     d = ImageChops.difference(a, b)
-    return sum(1 for p in d.getdata() if max(p) > 8)
+    return sum(1 for p in pixels(d) if max(p) > 8)
 
 
 def sha256_file(path):
@@ -155,7 +157,7 @@ def sha256_file(path):
 
 
 def render_still(comp, frame, out_path, extra=None):
-    args = ["still", str(ROOT_ENTRY), "--comp", comp, "--frame", str(frame), "--out", str(out_path)]
+    args = ["preview" if PREVIEW else "still", str(ROOT_ENTRY), "--comp", comp, "--frame", str(frame), "--out", str(out_path)]
     if extra:
         args.extend(extra)
     res = cli(args)
@@ -269,7 +271,7 @@ def test_validate():
 
 
 def test_stills():
-    print("\n== 3. Render ALL 20 fixtures at frame 0 and mid (Tier A -> Rattle) ==")
+    print(f"\n== 3. Render all 20 fixtures at frame 0 and mid ({BACKEND}) ==")
     stills = {}
     # Pre-warm ImageReveal (converts demo.png -> QOI cache) sequentially to avoid cache race.
     mid_idx = "ImageReveal"
@@ -312,9 +314,10 @@ def test_stills():
             if (info.get("width"), info.get("height")) != (w, h) or info.get("comp") != cid:
                 all_ok = False
                 problems.append(f"{cid}@{frame}: metadata mismatch {info.get('width')}x{info.get('height')}")
-            if info.get("stderr") != "":
+            stderr = res.stderr if PREVIEW else info.get("stderr")
+            if stderr != "" or (PREVIEW and info.get("engine") != "skia-preview"):
                 all_ok = False
-                problems.append(f"{cid}@{frame}: rattle stderr '{info.get('stderr')[:80]}'")
+                problems.append(f"{cid}@{frame}: {BACKEND} failed, stderr {str(stderr)[:80]}")
             if info.get("warnings"):
                 all_ok = False
                 problems.append(f"{cid}@{frame}: warnings {info.get('warnings')}")
@@ -329,7 +332,7 @@ def test_stills():
             cols = im.convert("RGB").getcolors(maxcolors=1000000)
             colors.append(len(cols) if cols is not None else 1000000)
         nonblank_by_comp[cid] = max(colors) if colors else 0
-    check("stills: all 20 fixtures x (frame 0 + mid) rendered via Rattle", all_ok, "; ".join(problems[:6]) if problems else "40 stills")
+    check(f"stills: all 20 fixtures x (frame 0 + mid) rendered via {BACKEND}", all_ok, "; ".join(problems[:6]) if problems else "40 stills")
     low = [f"{k}={v}" for k, v in nonblank_by_comp.items() if v < 3]
     check("stills: every composition has a visually non-blank frame (>=3 colours)", not low, str(low))
     check("stills: 19+/20 mid frames non-blank", sum(1 for c, v in nonblank_by_comp.items() if v >= 3) >= 19, str(nonblank_by_comp))
@@ -595,9 +598,9 @@ def test_no_browser_in_tier_a():
             if pat in low:
                 offenders.append(f"{f.name}:{pat}")
     check("static: Tier A source (src/*.mjs + cli.mjs) contains zero browser code/refs", not offenders, str(offenders))
-    pkg = json.loads((HERE / "package.json").read_text())
-    deps = set(pkg.get("dependencies", {}))
-    check("static: Tier A dependencies are only typescript + yoga-layout + remotion", deps == {"typescript", "yoga-layout", "remotion"}, str(deps))
+    check_dependencies(HERE, check)
+    if PREVIEW:
+        return
     rattle_ok = RATTLE.exists() and os.access(RATTLE, os.X_OK)
     check("native: build/remotion-rattle ELF is used as external executable", rattle_ok, str(RATTLE))
     # Tier B did use chrome (proves the test environment has it and plugin genuinely works)
@@ -614,9 +617,12 @@ def main():
     stills = test_stills()
     test_determinism(stills)
     test_semantics(stills)
-    test_mp4()
-    test_audio()
-    test_tier_b()
+    if PREVIEW:
+        print("Preview fixture run excludes native video, native audio and Tier B.")
+    else:
+        test_mp4()
+        test_audio()
+        test_tier_b()
     test_no_browser_in_tier_a()
     passed = sum(1 for r in RESULTS if r["ok"])
     failed = len(RESULTS) - passed

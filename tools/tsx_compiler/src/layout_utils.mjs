@@ -1,9 +1,7 @@
 // Deterministic implementation of `@remotion/layout-utils` for Tier A.
 //
-// The official package measures text with a browser canvas/DOM (unavailable in
-// Node). Tier A instead measures with Rattle's native vector-font metrics
-// (src/textmetrics.mjs: advance = round(size*0.76), glyph = round(size*0.66)),
-// so measured widths match the widths Rattle actually rasterizes.
+// Use the layout pass's font registry when a face or weight is requested.
+// Positional calls and sessions without TTFs retain vector-font metrics.
 //
 // Signatures follow the official `@remotion/layout-utils` v4 API while also
 // accepting the alias keys requested by the blueprint/tooling:
@@ -16,7 +14,7 @@
 //                     maxFontSize | size?, ... }) -> { fontSize, lines }
 //   fillTextBox({ maxBoxWidth, maxLines }) -> { add(word) -> { exceedsBox, newLine } }
 
-import { measureVtextWidth, defaultLineHeight, wrapText } from './textmetrics.mjs';
+import { measureTextWidth, defaultLineHeight, wrapText } from './textmetrics.mjs';
 
 function num(v, fallback) {
   if (v === undefined || v === null) return fallback;
@@ -45,9 +43,9 @@ function effectiveFontSize(size) {
 }
 
 /**
- * Measure a single line of text with Rattle's vector-font metrics.
+ * Measure a single line of text with the selected font's advances.
  */
-export function measureText(arg1, arg2) {
+export function measureText(arg1, arg2, font = null) {
   let opts;
   if (typeof arg1 === 'string' || typeof arg1 === 'number') {
     opts = { text: String(arg1), fontSize: arg2 };
@@ -58,8 +56,8 @@ export function measureText(arg1, arg2) {
   const text = applyTransform(rawText, opts.textTransform);
   const fontSize = effectiveFontSize(num(opts.fontSize, 16));
   const letterSpacing = px(opts.letterSpacing);
-  const baseWidth = measureVtextWidth(text, fontSize);
-  const spacing = text.length > 1 ? letterSpacing * (text.length - 1) : 0;
+  const baseWidth = measureTextWidth(text, fontSize, font);
+  const spacing = letterSpacing ? letterSpacing * Math.max(0, [...text].length - 1) : 0;
   const width = baseWidth + spacing;
   const height = defaultLineHeight(fontSize);
   return {
@@ -83,7 +81,7 @@ function makeFontSizeResult(fontSize) {
 /**
  * Largest fontSize <= maxFontSize such that measureText(text, fontSize).width <= target.
  */
-export function fitText(opts = {}) {
+export function fitText(opts = {}, font = null) {
   const text = String(opts.text ?? '');
   const withinWidthRaw = opts.withinWidth ?? opts.maxWidth ?? opts.width;
   const target = num(withinWidthRaw, NaN);
@@ -97,8 +95,7 @@ export function fitText(opts = {}) {
   }
   const maxInt = Math.max(1, Math.floor(maxFontSize));
   if (text.length === 0) return makeFontSizeResult(maxInt);
-  const letterSpacing = opts.letterSpacing;
-  const widthAt = (size) => measureText({ text, fontSize: size, letterSpacing }).width;
+  const widthAt = (size) => measureText({ ...opts, text, fontSize: size }, undefined, font).width;
   if (widthAt(maxInt) <= target) return makeFontSizeResult(maxInt);
   // Binary search the largest integer font size that fits (Rattle renders at integer sizes).
   let lo = 1;
@@ -119,7 +116,7 @@ export function fitText(opts = {}) {
 /**
  * Fit text into at most maxLines lines inside maxBoxWidth, maximizing fontSize.
  */
-export function fitTextOnNLines(opts = {}) {
+export function fitTextOnNLines(opts = {}, font = null) {
   const text = String(opts.text ?? '');
   const maxLinesRaw = opts.maxLines ?? opts.lines ?? opts.numberOfLines ?? 1;
   const maxLines = Math.max(1, Math.round(num(maxLinesRaw, 1)));
@@ -135,13 +132,16 @@ export function fitTextOnNLines(opts = {}) {
   }
   const maxInt = Math.max(1, Math.floor(maxFontSize));
   if (text.length === 0) return { fontSize: maxInt, lines: [''] };
-  const linesAt = (size) => wrapText(text, Math.max(1, Math.round(size)), maxBoxWidth);
+  // Keep the original strings in the result while wrapping by the styled width.
+  const metrics = {
+    measureWidth: (line, size) => measureText({ ...opts, text: line, fontSize: size }, undefined, font).width,
+  };
+  const linesAt = (size) => wrapText(text, size, maxBoxWidth, metrics);
   const fits = (size) => {
-    const intSize = Math.max(1, Math.round(size));
-    const lines = wrapText(text, intSize, maxBoxWidth);
+    const lines = linesAt(size);
     if (lines.length > maxLines) return false;
     for (const line of lines) {
-      if (measureVtextWidth(line, intSize) + (px(opts.letterSpacing) * Math.max(0, line.length - 1)) > maxBoxWidth + 1e-6) {
+      if (metrics.measureWidth(line, size) > maxBoxWidth + 1e-6) {
         return false;
       }
     }
@@ -167,7 +167,7 @@ export function fitTextOnNLines(opts = {}) {
 /**
  * Greedy text box filler (official `fillTextBox` API).
  */
-export function fillTextBox(opts = {}) {
+export function fillTextBox(opts = {}, resolveFont = () => null) {
   const maxBoxWidth = num(opts.maxBoxWidth ?? opts.withinWidth ?? opts.maxWidth, NaN);
   const maxLines = Math.max(1, Math.round(num(opts.maxLines ?? opts.lines ?? 1, 1)));
   if (!Number.isFinite(maxBoxWidth) || maxBoxWidth <= 0) {
@@ -177,9 +177,8 @@ export function fillTextBox(opts = {}) {
   let currentWidth = 0;
   return {
     add(word = {}) {
-      const text = String(word.text ?? '');
-      const fontSize = Math.max(0.001, num(word.fontSize, 16));
-      const w = measureText({ text, fontSize, letterSpacing: word.letterSpacing }).width;
+      const style = { ...opts, ...word, text: word.text ?? '' };
+      const w = measureText(style, undefined, resolveFont(style)).width;
       if (linesUsed === 0) {
         linesUsed = 1;
         currentWidth = w;
@@ -202,13 +201,20 @@ export function fillTextBox(opts = {}) {
   };
 }
 
-export function createLayoutUtilsShim() {
-  return {
-    measureText,
-    fitText,
-    fitTextOnNLines,
-    fillTextBox,
-    default: { measureText, fitText, fitTextOnNLines, fillTextBox },
-    __esModule: true,
+export function createLayoutUtilsShim(fonts) {
+  const resolve = (style) => {
+    if (!fonts || (!style?.fontFamily && style?.fontWeight == null)) return null;
+    const weight = String(style.fontWeight).trim().toLowerCase();
+    return fonts.resolveFont({
+      fontFamily: style.fontFamily,
+      fontWeight: weight === 'bold' || weight === 'bolder' ? 700 : Number(weight) || 400,
+    });
   };
+  const api = {
+    measureText: (arg, size) => measureText(arg, size, resolve(arg)),
+    fitText: (opts) => fitText(opts, resolve(opts)),
+    fitTextOnNLines: (opts) => fitTextOnNLines(opts, resolve(opts)),
+    fillTextBox: (opts) => fillTextBox(opts, resolve),
+  };
+  return { ...api, default: api, __esModule: true };
 }

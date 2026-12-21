@@ -79,7 +79,8 @@ node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
   It reports missing exports and fails for mismatched package versions. The
   `presentations` section compares the installed transitions package's export
   map with the actual TSX loader. It lists direct implementations, approximations
-  such as flip to fade, and missing imports separately.
+  and missing imports separately. Check `requiresSkia` for effects that use
+  the optional preview bindings. Run the report in the environment you render in.
   Add `-- --latest` to check the npm registry for a newer release without installing it.
   A matching export name alone says nothing about visual accuracy or supported props.
 * After installing `preview`, run `npm run check:remotion` for the compiler,
@@ -129,8 +130,8 @@ npm test --prefix preview
 
 `preview` shares the compiler's TSX execution, layout, media clocks, image assets
 and audio windows. It draws the resulting frames on a CPU Skia canvas with
-`@napi-rs/canvas`. This package has a separate lockfile and is loaded only by
-the preview command. It requires a platform supported by its native bindings.
+`@napi-rs/canvas`. This package has a separate lockfile. Previews and 3D
+transitions require a platform supported by its native bindings.
 Use FFmpeg with libx264 and AAC for MP4, or libvpx-vp9 and libopus for WebM.
 
 From the repository root, the unified CLI accepts the output path as its second
@@ -143,7 +144,10 @@ packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Signal.tsx 
 Ranges are end-exclusive. Audio starts relative to the selected range, including
 trimmed clips and delayed tracks. Video is streamed to FFmpeg, then checked for
 size, frame count and audio before replacing an existing output. The JSON result
-identifies this backend as `skia-preview`.
+identifies this backend as `skia-preview`. PNG results include both the file
+digest (`png_sha256`) and a digest of the uncompressed, straight RGBA pixels
+(`raw_sha256`). A `<Still>` can be sampled at any nonnegative safe frame index
+with a representable end. Movies stay within the resolved composition range.
 
 Skia text metrics, sampling, blur, glow and antialiasing may differ from Rattle.
 Skia uses local font paths, including Windows drive paths. On macOS the CLI
@@ -155,8 +159,9 @@ larger than 256 MiB. Native `still` and `render` commands require the Linux engi
 
 [Aperture.tsx](fixtures/Aperture.tsx) animates three dials. At frame 54 a
 clock wipe starts. At frame 108 an iris opens. Each reveal takes 18 frames.
-Pass `--props '{"push":true}'` to replace the first wipe with a push cut that
-zooms around the center of the dial and flashes at frame 63.
+Pass `--props '{"variant":"push"}'` for a push cut that zooms around the
+center of the dial and flashes at frame 63. Pass `--props '{"variant":"3d"}'`
+to see a cube followed by a vertical flip.
 
 The preview tests compare Remotion's canvas presentations with compiled frames
 for fades, push cuts, clock wipes, irises, four slide directions and eight wipe directions. They check
@@ -368,7 +373,19 @@ Extended Remotion ecosystem surface (resolved by the loader, zero browser):
   - [`pushCut()`](https://www.remotion.dev/docs/transitions/presentations/push-cut)
     supports the cut point, outgoing and incoming zooms, transform origin,
     flash color, opacity and duration, and separate inner and outer styles.
-  - `none()` draws both layers. `flip()` falls back to a fade with a warning.
+  - `none()` draws both layers.
+  - [`flip()`](https://www.remotion.dev/docs/transitions/presentations/flip)
+    and [`cube()`](https://www.remotion.dev/docs/transitions/presentations/cube)
+    rotate scenes in all four directions with configurable perspective. Install
+    the optional preview dependencies for both the preview and native paths.
+    Without them, flip keeps its previous fade fallback and warns. Cube reports
+    the missing dependency. Projected scenes use Skia for the source textures,
+    including text. CPU sampling blends premultiplied colors and discards
+    back faces. The preview keeps pixels in memory. Rattle receives ordinary
+    QOI images, which can consume substantial cache space for longer transitions.
+    Use axis-aligned parents, layers supported by Skia and frames of at most
+    16,777,216 pixels. The reference tests check geometry using the values
+    Remotion sends to WebGL. They do not compare live GPU antialiasing or drivers.
 
 JSX elements: `div span p h1..h6 button label section header footer main ul ol li` etc. are
 layout containers; an element whose children are only text becomes a measured text leaf.
@@ -448,12 +465,14 @@ it into `.rscene` text; `buildFrameRscene()` concatenates `CONFIG` + `RENDER raw
 |---|---|
 | `zod` | the real `zod@3` npm package (`safeParse`/`parse`/`z.object`/`z.string`/`z.number`/`z.enum`/`z.array`/`.default()`/`.optional()`/`.refine()` … all real) |
 | `@remotion/zod-types` | `zColor()` → `z.string().refine(parseColor, {message:'Invalid color'})` tagged for `format:"color"` (`#hex`, `rgb()/rgba()`, `hsl()/hsla()`, CSS named colours); `zTextarea()` → `z.string()`; `zMatrix()` → `z.array(z.number())` |
-| `@remotion/layout-utils` | `measureText` (object or positional; mirrors Rattle vfont metric at integer `size_px`), `fitText({text, withinWidth|maxWidth, maxFontSize|size})` → largest integer font size fitting (returns a `Number` object carrying `.fontSize`, so `const fs = fitText(...)` and `const { fontSize } = fitText(...)` both work), `fitTextOnNLines({text, maxLines|lines|numberOfLines, maxBoxWidth|withinWidth|maxWidth, maxFontSize|size})` → `{fontSize, lines}` (greedy wrap), `fillTextBox({maxBoxWidth, maxLines})` → `{add(word) -> {exceedsBox, newLine}}` |
-| `@remotion/transitions` (+ `/fade`, `/slide`, `/wipe`, `/none`, `/flip`, `/clock-wipe`, `/iris`, `/push-cut`) | `TransitionSeries` (+ `.Sequence`, `.Transition`, `.Overlay`), `useTransitionProgress`, `linearTiming`, `springTiming`, `fade`, `slide`, `wipe`, `none`, `clockWipe`, `iris`, `pushCut`, `flip`→fade |
+| `@remotion/layout-utils` | `measureText` (object or positional; uses the selected font at integer `size_px`), `fitText({text, withinWidth|maxWidth, maxFontSize|size})` → largest integer font size fitting (returns a `Number` object carrying `.fontSize`, so `const fs = fitText(...)` and `const { fontSize } = fitText(...)` both work), `fitTextOnNLines({text, maxLines|lines|numberOfLines, maxBoxWidth|withinWidth|maxWidth, maxFontSize|size})` → `{fontSize, lines}` (greedy wrap), `fillTextBox({maxBoxWidth, maxLines})` → `{add(word) -> {exceedsBox, newLine}}` |
+| `@remotion/transitions` (+ `/fade`, `/slide`, `/wipe`, `/none`, `/flip`, `/cube`, `/clock-wipe`, `/iris`, `/push-cut`) | `TransitionSeries` (+ `.Sequence`, `.Transition`, `.Overlay`), `useTransitionProgress`, `linearTiming`, `springTiming`, `fade`, `slide`, `wipe`, `none`, `clockWipe`, `iris`, `pushCut`, `flip`, `cube` |
 
-Font sizes are rounded to Rattle's integer `size_px` by both the layout pass and the
-measurement helpers, so `fitText`/`fitTextOnNLines` guarantees `measuredWidth <= target`
-against the actually rasterized glyphs.
+Pass the same `fontFamily` and `fontWeight` to the layout helpers and the rendered
+element. The helpers use the renderer's regular or bold sans/mono font metrics
+at integer pixel sizes. With no family or weight, or with TrueType disabled,
+they use the built-in vector metrics. The fit is based on advances. Visible ink
+can differ with rasterization, shaping or glyph overhangs.
 
 ---
 
@@ -627,7 +646,15 @@ stdin:
 
 ## 8. Tests
 
-`python3 tools/tsx_compiler/test_p2_tsx.py` (run inside `tools/tsx_compiler/`) verifies:
+From the repository root, run `npm run test:preview-fixtures --prefix tools/tsx_compiler`
+after installing the compiler and preview packages. This requires Python 3 with
+Pillow, FFmpeg and ffprobe. It runs both fixture suites in `--preview` mode,
+including pixel, timeline, props, schema, metadata, delay and determinism checks.
+The scripts print their temporary output and JSON summary paths. The default
+commands below also test native video, audio, the SDK render and cancellation
+paths, and Tier B. Those require the Linux renderer and a system browser.
+
+`python3 tools/tsx_compiler/test_p2_tsx.py` verifies:
 composition discovery (20 comps + folders), validate/line-number errors, all 20 fills
 rendered at 2 frames via Tier A → Rattle, deterministic SHA-256 repeats, pixel/semantic
 checks (frame difference, freeze, loop period, negative `from`, `--props` override, PNG→QOI

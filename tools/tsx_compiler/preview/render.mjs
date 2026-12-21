@@ -1,9 +1,11 @@
 import {execFileSync,spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {pipeline} from 'node:stream/promises';
 import {assembleAudio} from '../src/audio_timeline.mjs';
 import {RenderOutput,artifactBytes} from '../src/artifacts.mjs';
+import {createPainter} from './paint.mjs';
 
 // The Skia binding runs on the Node host. Keep Windows drive paths intact
 // instead of translating them to the Linux paths used by the Rattle binary.
@@ -75,21 +77,24 @@ export async function renderPreview({session,comp,props={},out,start=0,end,muted
   if (!still && !webm && ext!=='.mp4') throw new Error('Preview output must end in .png, .mp4 or .webm');
   const {width,height,fps,durationInFrames} = comp;
   end ??= still ? start+1 : durationInFrames;
-  if (!Number.isInteger(start) || !Number.isInteger(end) || start<0 || start>=end ||
-    end>durationInFrames || (still && end!==start+1)) throw new Error('Invalid preview frame range');
-  const {createPainter} = await import('./paint.mjs').catch(error=>{
-    if (error.code==='ERR_MODULE_NOT_FOUND' || error.message.includes('native binding')) {
-      throw new Error('Install the optional preview dependencies with npm ci --prefix tools/tsx_compiler/preview', {cause:error});
-    }
-    throw error;
-  });
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start<0 || start>=end ||
+      (end>durationInFrames && !(still && comp.isStill)) || (still && end!==start+1)) {
+    throw new Error('Invalid preview frame range ['+start+','+end+') outside composition '+comp.id);
+  }
   const paint = createPainter(width,height);
   const output = new RenderOutput(out);
   const warnings = new Set();
   const audioEvents = [];
+  let barrierWaitMs = 0;
+  let attempts = 1;
+  let stillInfo;
   const draw = async f=>{
-    const ir = await session.renderSceneIRAsync(f,comp,props,{muted:muted || still,delayRenderTimeoutMs,audioEvents});
+    const ir = await session.renderSceneIRAsync(f,comp,props,{
+      muted:muted || still,delayRenderTimeoutMs,audioEvents,inlinePlanes:true,
+    });
     for (const w of ir.warnings) warnings.add(w);
+    barrierWaitMs += ir.barrierWaitMs || 0;
+    attempts = Math.max(attempts,ir.attempts || 1);
     const canvas = paint(ir);
     output.writeArtifacts(ir.artifacts,artifact=>artifactBytes(artifact,format=>canvas.toBuffer('image/'+format)));
     return canvas;
@@ -98,7 +103,14 @@ export async function renderPreview({session,comp,props={},out,start=0,end,muted
   let audio = false;
   try {
     if (still) {
-      fs.writeFileSync(staged,(await draw(start)).toBuffer('image/png'));
+      const canvas = await draw(start);
+      const png = canvas.toBuffer('image/png');
+      fs.writeFileSync(staged,png);
+      const digest = data=>createHash('sha256').update(data).digest('hex');
+      // canvas.data() holds premultiplied channels. PNG decoders return straight RGBA.
+      const pixels = canvas.getContext('2d').getImageData(0,0,width,height).data;
+      stillInfo = {frame:start,isStill:!!comp.isStill,png_bytes:png.length,
+        raw_pixel_format:'rgba',raw_sha256:digest(pixels),png_sha256:digest(png)};
     } else {
       const video = path.join(dir,'silent'+ext);
       async function* frames() {
@@ -122,7 +134,7 @@ export async function renderPreview({session,comp,props={},out,start=0,end,muted
     if (!bytes) throw new Error('Preview output is empty');
     const files = output.publish();
     return {ok:true,engine:'skia-preview',comp:comp.id,out,width,height,fps,start,frames:end-start,audio,bytes,
-      ...files,warnings:[...warnings]};
+      barrierWaitMs,attempts,...stillInfo,...files,warnings:[...warnings]};
   } finally {
     output.close();
   }

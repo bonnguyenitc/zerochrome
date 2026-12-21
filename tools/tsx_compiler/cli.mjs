@@ -213,7 +213,8 @@ async function main() {
     const props = parseJsonFlag(flags, 'props');
     const session = makeSession(flags,entry,previewDefaults());
     const comp = await session.getResolvedComposition(flags.comp,props);
-    const range = parseFrameRange(still ? String(flags.frame ?? 0) : flags.frames,comp);
+    const frame = Number(flags.frame ?? 0);
+    const range = still ? {start:frame,end:frame+1} : parseFrameRange(flags.frames,comp);
     const report = await renderPreview({session,comp,props,out:flags.out,...range,muted:!!flags.muted,
       delayRenderTimeoutMs: flags['delay-timeout']!==undefined ? Number(flags['delay-timeout']) : undefined});
     console.log(JSON.stringify(report));

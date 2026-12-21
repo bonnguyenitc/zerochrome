@@ -247,18 +247,15 @@ export async function resolveCompositionMetadata(comp, inputProps = {}) {
 }
 
 export function createSession(entryPath, options = {}) {
-  const compiled = compileTsx(entryPath, options);
+  // Layout utilities can run at module scope, before the first frame is rendered.
+  const fonts = createFontRegistry(options);
+  const compiled = compileTsx(entryPath, { ...options, fontRegistry: fonts });
   const { loader } = compiled;
   const assets = new AssetManager({
     entryDir: compiled.entryDir,
     publicDir: compiled.publicDir,
     cwd: options.cwd || process.cwd(),
     cacheDir: options.cacheDir || path.join(COMPILER_DIR, '.cache', 'assets'),
-  });
-  const fonts = createFontRegistry({
-    ttf: options.ttf !== false,
-    fonts: options.fonts,
-    wslPaths: options.wslPaths,
   });
 
   const compById = new Map(compiled.compositions.map((c) => [c.id, c]));
@@ -312,6 +309,7 @@ export function createSession(entryPath, options = {}) {
     const runtime = loader.runtime;
     const treeOut = renderCompositionTree(runtime, comp, frame, inputProps);
     const layout = layoutHostTree(treeOut.nodes, {
+      inlinePlanes: opts.inlinePlanes,
       muted: opts.muted,
       width: comp.width,
       height: comp.height,
@@ -346,6 +344,7 @@ export function createSession(entryPath, options = {}) {
     const runtime = loader.runtime;
     const treeOut = await renderCompositionTreeAsync(runtime, comp, frame, inputProps, opts);
     const layout = layoutHostTree(treeOut.nodes, {
+      inlinePlanes: opts.inlinePlanes,
       muted: opts.muted,
       width: comp.width,
       height: comp.height,

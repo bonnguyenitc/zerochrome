@@ -16,7 +16,9 @@ function formatDiagnostics(diags) {
  */
 export function compileTsx(entryPath, options = {}) {
   const absEntry = path.resolve(options.cwd || process.cwd(), entryPath);
-  const loader = createLoader({ entryPath: absEntry, publicDir: options.publicDir });
+  const loader = createLoader({
+    entryPath: absEntry, publicDir: options.publicDir, fontRegistry: options.fontRegistry,
+  });
   const errorDiags = loader.diagnostics.filter((d) => d.severity === 'error');
   if (loader.entryError) {
     const err = loader.entryError;

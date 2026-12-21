@@ -61,6 +61,13 @@ Pass `--props '{"exportFiles":true}'` to the first preview command to also save
 [WebVTT captions and a poster](tools/tsx_compiler/README.md#export-files-with-a-render)
 alongside the movie.
 
+Try the six-second [Aperture demo](tools/tsx_compiler/fixtures/Aperture.tsx) to see
+the dials rotate through a cube transition and a flip on macOS or Linux.
+
+```bash
+packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Aperture.tsx build/dials.mp4 --comp Aperture --props '{"variant":"3d"}'
+```
+
 ### Render with native Rattle
 
 ```bash

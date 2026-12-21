@@ -7,6 +7,9 @@ import path from 'node:path';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {createSession} from '../src/compiler.mjs';
+import {createPresentationModules} from '../src/loader.mjs';
+import {createLayoutUtilsShim} from '../src/layout_utils.mjs';
+import {canvasAvailable} from '../preview/binding.mjs';
 import {createRuntime, renderCompositionTree} from '../src/runtime.mjs';
 import {clipConvexLayers} from '../src/svg_clip.mjs';
 
@@ -17,6 +20,34 @@ const {renderToStaticMarkup} = require('react-dom/server');
 const here = fileURLToPath(new URL('../', import.meta.url));
 const entry = path.join(here, 'fixtures/Signal.tsx');
 const signal = createSession(entry, {ttf: false});
+
+test('layout-utils shares a requested font and weight across measurement, fitting and wrapping',()=>{
+  const api = createLayoutUtilsShim({
+    resolveFont: ({fontFamily,fontWeight})=>({
+      measureWidth: (text,size)=>[...text].length * size *
+        (fontFamily==='monospace' ? 3 : fontWeight>=600 ? 2 : 1),
+    }),
+  });
+  assert.equal(api.measureText('HELLO',40).width,146);
+  assert.equal(api.measureText({text:'HELLO',fontSize:40}).width,146);
+  const style = {fontFamily:'sans-serif',fontWeight:'bold',fontSize:10};
+  assert.equal(api.default.measureText({...style,text:'AB'}).width,40);
+  assert.equal(api.measureText({...style,text:'AB',fontWeight:'400'}).width,20);
+  assert.equal(api.measureText({...style,text:'AB',fontFamily:'monospace'}).width,60);
+  assert.equal(api.measureText({...style,text:'A😀B',letterSpacing:1}).width,62);
+  assert.equal(api.fitText({...style,text:'ß',textTransform:'uppercase',withinWidth:40}).fontSize,10);
+  assert.deepEqual(api.fitTextOnNLines({...style,text:'aa aa',maxLines:2,maxBoxWidth:40}),
+    {fontSize:10,lines:['aa','aa']});
+  assert.deepEqual(api.fitTextOnNLines({...style,text:'a a',maxLines:2,maxBoxWidth:60,
+    maxFontSize:10,letterSpacing:2}),{fontSize:10,lines:['a','a']});
+  const box = api.fillTextBox({...style,maxBoxWidth:40,maxLines:2});
+  assert.deepEqual(box.add({text:'A'}),{exceedsBox:false,newLine:false});
+  assert.deepEqual(box.add({text:'BB',fontWeight:400}),{exceedsBox:false,newLine:false});
+  assert.deepEqual(box.add({text:'CC'}),{exceedsBox:false,newLine:true});
+  assert.deepEqual(box.add({text:'D'}),{exceedsBox:true,newLine:false});
+  assert.equal(createLayoutUtilsShim().measureText({...style,text:'HELLO',fontSize:40}).width,146);
+});
+
 const temp = (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zc-parity-'));
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
@@ -41,7 +72,17 @@ test('the offline compatibility report accounts for every transition exactly onc
   assert.equal(report.namesPresent+report.missing.length,Object.keys(upstream).length);
   const {direct,missing,fallbacks} = report.presentations;
   assert.ok(direct.includes('iris') && direct.includes('clock-wipe') && direct.includes('push-cut'));
-  assert.equal(fallbacks.flip,'fade');
+  if (canvasAvailable()) {
+    assert.ok(direct.includes('flip') && direct.includes('cube'));
+    assert.deepEqual(report.presentations.requiresSkia,['cube','flip']);
+  } else {
+    assert.equal(fallbacks.flip,'fade');
+    assert.ok(missing.includes('cube'));
+  }
+  const bare = createPresentationModules(()=>false).byName;
+  assert.equal(bare.flip().kind,'fade');
+  assert.match(bare.flip().approximatedWith,/preview/);
+  assert.ok(bare.cube().unavailable);
   const actual = [...direct,...missing,...Object.keys(fallbacks)].sort();
   const expected = Object.keys(require('@remotion/transitions/package.json').exports)
     .filter(key=>key.startsWith('./') && key!=='./package.json').map(key=>key.slice(2)).sort();

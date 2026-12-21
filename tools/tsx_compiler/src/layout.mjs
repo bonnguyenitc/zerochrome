@@ -11,6 +11,7 @@ import { parseGridTracks, parseGridPlacement, resolveTrackSizes, placeGridItems 
 import { parseSvgPath, parseSvgTransform, scanlineFillSubpaths } from './svg_path.mjs';
 import { clipConvexLayers, clipRadialLayers } from './svg_clip.mjs';
 import { wipePolygon } from './transitions.mjs';
+import { projectLayers } from './project.mjs';
 import { animatedImageIndex, mediaTime, videoIndex } from './media.mjs';
 import { audioFrame } from './audio_timeline.mjs';
 import {
@@ -413,7 +414,7 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
     if (!pre && rawText.trim() === '') {
       return { kind: 'element', tag, props, style, children: [], yoga: null };
     }
-    if (tag === 'rattle-wipe') {
+    if (tag === 'rattle-wipe' || tag === 'rattle-plane') {
       // Keep the clipping layer when the presentation contains a raw string.
       return {kind:'element',tag,props,style,children:[makeTextLeaf(rawText,textStyle,{},fonts)],yoga:null};
     }
@@ -882,7 +883,10 @@ export function layoutHostTree(hostNodes, opts) {
         ops.push({ type: 'unclip' });
       }
     }
-    if (wipe && (polygon || radial)) {
+    if (node.tag === 'rattle-plane') {
+      if (!geom.axisAligned || M.a<0 || M.d<0) throw new Error('3D transitions require an axis-aligned parent');
+      projectLayers(ops,firstLayer,node.props.face,geom.bbox,{width,height,frame,fonts,assets,inlinePlanes:opts.inlinePlanes});
+    } else if (wipe && (polygon || radial)) {
       const parent = clipStack.at(-1);
       const canvas = {x:0,y:0,w:width,h:height};
       const bounds = parent ? intersectRect(canvas,parent) : canvas;

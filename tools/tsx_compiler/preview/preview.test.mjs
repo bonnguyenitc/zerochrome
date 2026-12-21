@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync,spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -107,6 +108,14 @@ test('CLI writes a real PNG at the requested frame with no Rattle dependency',t=
   assert.equal(report.engine,'skia-preview');
   assert.equal(report.start,5);
   const rgba = ffmpeg(['-i',out,'-pix_fmt','rgba','-f','rawvideo','-']);
+  assert.equal(report.frame,5);
+  assert.equal(report.isStill,false);
+  assert.equal(report.attempts,1);
+  assert.equal(report.barrierWaitMs,0);
+  assert.equal(report.raw_pixel_format,'rgba');
+  assert.equal(report.raw_sha256,createHash('sha256').update(rgba).digest('hex'));
+  assert.equal(report.png_sha256,createHash('sha256').update(fs.readFileSync(out)).digest('hex'));
+  assert.equal(report.png_bytes,fs.statSync(out).size);
   assert.deepEqual(pixel(rgba,0,1),[12,24,36,255]);
   assert.deepEqual(pixel(rgba,21,1),[245,58,25,255]);
   assert.equal(rgba.length,64*48*4);
