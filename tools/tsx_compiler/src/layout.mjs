@@ -11,6 +11,7 @@ import { parseGridTracks, parseGridPlacement, resolveTrackSizes, placeGridItems 
 import { parseSvgPath, parseSvgTransform, scanlineFillSubpaths } from './svg_path.mjs';
 import { clipRotatedSvg } from './svg_clip.mjs';
 import { mediaTime, videoIndex } from './media.mjs';
+import { audioFrame } from './audio_timeline.mjs';
 import {
   measureVtextWidth,
   measureTextWidth,
@@ -357,6 +358,7 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
     const time = mediaTime(props, duration);
     if (!time) return null;
     const index = videoIndex(video, time.frame, props.__fps);
+    if (!video.files) ctx.audioProps.push({...props, __embedded:true, __videoDuration:duration});
     const st = { ...style };
     if (st.width === undefined) st.width = props.width ?? canvasWidth;
     if (st.height === undefined) st.height = props.height ?? canvasHeight;
@@ -1952,18 +1954,7 @@ export function layoutHostTree(hostNodes, opts) {
 
   for (const n of topNodes) emitNode(n, IDENTITY, 1, bgAtY(n.y));
 
-  // Audio tracks (timeline-level, independent of per-frame layout).
-  const audioOps = [];
-  for (const ap of ctx.audioProps) {
-    const src = ap.src ?? ap.path;
-    if (!src) continue;
-    const wav = assets.resolveAudio(src);
-    if (!wav) continue;
-    const vol = Math.round(clamp((ap.volume ?? 1) * 100, 0, 200));
-    const start = Math.max(0, Math.round(ap.startFrom ?? 0));
-    const trim = Math.max(0, Math.round(ap.trimBefore ?? 0));
-    audioOps.push({ type: 'audio_file', path: wav, start, dur: 0, trim, volume: vol, pan: 50 });
-  }
+  const audioOps = opts.muted ? [] : ctx.audioProps.map(ap => audioFrame(ap, assets, frame)).filter(Boolean);
 
   return { ops, audioOps, warnings, frame };
 }

@@ -35,6 +35,9 @@ export function mediaTime(props, sourceDuration = Infinity) {
     frame: props.freeze ?? (trim + clock.sourceFrame),
     callbackFrame: clock.callbackFrame,
     end: trim + (period ?? length),
+    wrap: props.loop ? trim : null,
+    step: () => typeof rate === 'number' ? props.__step() * rate :
+      playbackState(elapsed + props.__step(), rate, period, behavior).position - clock.position,
   };
 }
 

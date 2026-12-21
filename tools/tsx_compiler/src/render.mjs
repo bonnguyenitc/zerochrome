@@ -9,6 +9,7 @@ import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { assembleAudio, validatePcm } from './audio_timeline.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const COMPILER_DIR = path.resolve(HERE, '..');
@@ -277,19 +278,26 @@ async function pipeFile(stream, file) {
   }
 }
 
-export async function renderAudioWav({ session, comp, outWav, props = {}, bin, assetRoot }) {
+export async function renderAudioWav({ session, comp, outWav, props = {}, bin, assetRoot, frames, audioOps }) {
   const composition = typeof comp === 'string' ? session.getComposition(comp) : comp;
-  const built = await session.buildFrameRsceneAsync(composition, { start: 0, end: 1 }, props);
-  if (!built.audioOps || built.audioOps.length === 0) return null;
-  const lines = [
-    `CONFIG ${composition.width} ${composition.height} ${composition.fps} ${composition.durationInFrames}`,
-    'RENDER audio 0 0',
-  ];
-  for (const a of built.audioOps) {
-    const p = String(a.path).replace(/"/g, "'");
-    lines.push(`AUDIO_FILE ${a.start | 0} ${a.dur | 0} ${a.trim | 0} ${a.volume | 0} ${a.pan | 0} "${p}"`);
+  const start = frames?.start ?? 0;
+  const end = frames?.end ?? composition.durationInFrames;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > composition.durationInFrames) {
+    throw new Error('Invalid audio frame range');
   }
+  const collected = audioOps ?? (await session.buildFrameRsceneAsync(composition, {start,end}, props)).audioOps;
+  if (!collected.length) return null;
+  // Worker scenes retain absolute composition frames. The WAV starts at
+  // sample zero of the requested range and keeps each clip's source trim.
+  const rebased = assembleAudio(collected, composition.fps, session.assets.cacheDir)
+    .map(op => ({...op, start:op.start - start}));
+  const lines = [
+    `CONFIG ${composition.width} ${composition.height} ${composition.fps} ${end - start}`,
+    'RENDER audio 0 0',
+    session.irToRscene({audioOps:rebased}, {withConfig:false}).trimEnd(),
+  ];
   const { stdout } = runRattleSync(lines.join('\n') + '\n', { bin, assetRoot });
+  validatePcm(stdout, stdout.length, (end-start) * Math.floor(44100 / composition.fps));
   fs.writeFileSync(outWav, stdout);
   return outWav;
 }
@@ -409,14 +417,14 @@ export async function renderVideo({
     }
     const chunkFiles = chunkRanges.map((_, i) => path.join(tmpDir, `chunk_${i}.rgb`));
     const sceneTexts = [];
-    let audioOps = [];
+    const audioOps = [];
     let barrierWaitMs = 0;
     for (const r of chunkRanges) {
       if (checkCancel()) throw makeCancelError();
-      const built = await session.buildFrameRsceneAsync(composition, r, props, { delayRenderTimeoutMs });
+      const built = await session.buildFrameRsceneAsync(composition, r, props, { delayRenderTimeoutMs, muted });
       for (const w of built.warnings) warnings.add(w);
       barrierWaitMs += built.barrierWaitMs || 0;
-      if (!audioOps.length && built.audioOps && built.audioOps.length) audioOps = built.audioOps;
+      audioOps.push(...built.audioOps);
       sceneTexts.push(built.text);
       if (checkCancel()) throw makeCancelError();
     }
@@ -471,7 +479,8 @@ export async function renderVideo({
     let audioWav = null;
     if (audioOps.length > 0 && !muted) {
       audioWav = path.join(tmpDir, 'audio.wav');
-      await renderAudioWav({ session, comp: composition, outWav: audioWav, props, bin, assetRoot });
+      await renderAudioWav({ session, comp: composition, outWav: audioWav, props, bin, assetRoot,
+        frames: {start,end}, audioOps });
     }
     if (checkCancel()) throw makeCancelError();
 
@@ -481,7 +490,9 @@ export async function renderVideo({
         : ['-c:v', 'libx264', '-preset', 'medium', '-crf', String(crf !== undefined && crf !== null ? crf : 18), '-pix_fmt', 'yuv420p', '-movflags', '+faststart'];
     const ffArgs = ['-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', `${composition.width}x${composition.height}`, '-r', String(composition.fps), '-i', 'pipe:0'];
     if (audioWav) {
-      ffArgs.push('-i', audioWav, '-c:a', 'aac', '-b:a', '160k', '-shortest');
+      const clock = Math.floor(44100 / composition.fps) * composition.fps;
+      ffArgs.push('-i', audioWav, '-af', `asetrate=${clock},aresample=44100,apad`,
+        '-c:a', 'aac', '-b:a', '160k', '-shortest');
     }
     ffArgs.push(...codecArgs, out);
 

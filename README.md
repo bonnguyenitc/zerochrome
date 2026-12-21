@@ -70,6 +70,7 @@ Run `./scripts/check-portable.sh` with Bash, Python 3, FFmpeg (libx264 and AAC) 
 ```bash
 # Validate the TSX fixture compositions after npm ci --prefix tools/tsx_compiler
 npm run validate --prefix tools/tsx_compiler
+npm run test:parity --prefix tools/tsx_compiler
 
 # Exercise distributed rendering, resume and fault handling on GNU/Linux
 bash tests/p0/scripts/run-tests.sh

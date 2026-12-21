@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { pcmInfo } from './audio_timeline.mjs';
 
 // ---------------------------------------------------------------------------
 // QOI encoder — port of tools/tsx2rscene.py encode_qoi_rgba().
@@ -306,7 +307,7 @@ export class AssetManager {
   }
 
   resolveVideo(src) {
-    if (!src) return null;
+    if (!src) throw new Error('Missing video source');
     let raw = String(src).trim();
     if (raw.startsWith('file://')) raw = raw.slice(7);
     raw = raw.split('?')[0];
@@ -333,38 +334,49 @@ export class AssetManager {
         break;
       }
     }
-    if (!result) this.warn(`video asset not found: '${raw}'`);
+    if (!result) throw new Error(`Video asset not found: '${raw}'. Tier A requires a local file or PPM directory.`);
     this._videoCache.set(raw, result);
     return result;
   }
 
-  resolveAudio(src) {
-    if (!src) return null;
+  resolveAudio(src, stream = 0, embedded = false) {
+    if (!src) throw new Error('Missing audio source');
+    if (!Number.isSafeInteger(stream) || stream < 0) throw new Error('Invalid audioStreamIndex');
     let raw = String(src).trim();
     if (raw.startsWith('file://')) raw = raw.slice(7);
     raw = raw.split('?')[0];
-    if (this._audioCache.has(raw)) return this._audioCache.get(raw);
-    let result = null;
+    const key = JSON.stringify([raw, stream, embedded]);
+    if (this._audioCache.has(key)) return this._audioCache.get(key);
     const abs = this._findFile(raw);
-    if (!abs) {
-      this.warn(`audio asset not found: '${raw}'`);
-    } else if (abs.toLowerCase().endsWith('.wav')) {
-      result = abs;
-    } else {
-      const st = fs.statSync(abs);
-      const hash = crypto.createHash('sha1').update(abs).update(String(st.size)).update(String(st.mtimeMs)).digest('hex').slice(0, 10);
-      const out = path.join(this.cacheDir, `${sanitizeStem(path.basename(abs, path.extname(abs)))}_${hash}.wav`);
-      if (!fs.existsSync(out)) {
-        const res = run('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-i', abs, '-ar', '44100', '-ac', '2', '-sample_fmt', 's16', '-f', 'wav', out], { timeout: 120000 });
-        if (res.status !== 0) {
-          this.warn(`audio asset '${raw}': ffmpeg conversion failed: ${String(res.stderr || '').slice(0, 160)}`);
-          this._audioCache.set(raw, null);
-          return null;
-        }
+    if (!abs) throw new Error(`Audio asset not found: '${raw}'`);
+    if (embedded) {
+      const probe = run('ffprobe', ['-v','error','-select_streams','a:' + stream,
+        '-show_entries','stream=index','-of','csv=p=0',abs], {encoding:'utf8'});
+      if (probe.status !== 0) throw new Error('Cannot read embedded audio: ' + probe.stderr.slice(0,160));
+      if (!probe.stdout.trim()) {
+        if (stream > 0) throw new Error('No audio stream ' + stream + ' in ' + raw);
+        this._audioCache.set(key,null);
+        return null;
       }
-      result = out;
     }
-    this._audioCache.set(raw, result);
+    const st = fs.statSync(abs);
+    const hash = crypto.createHash('sha256').update(JSON.stringify([abs, st.size, st.mtimeMs, stream])).digest('hex').slice(0,24);
+    const out = path.join(this.cacheDir, 'pcm-' + hash + '.wav');
+    if (!fs.existsSync(out)) {
+      const tmp = fs.mkdtempSync(path.join(this.cacheDir,'pcm-'));
+      const wav = path.join(tmp,'audio.wav');
+      try {
+        const res = run('ffmpeg', ['-nostdin','-v','error','-i',abs,'-map','0:a:' + stream,
+          '-ar','44100','-ac','2','-c:a','pcm_s16le','-bitexact','-f','wav',wav]);
+        if (res.status !== 0) throw new Error('Audio conversion failed: ' + String(res.stderr).slice(0,160));
+        pcmInfo(wav);
+        fs.renameSync(wav,out);
+      } finally {
+        fs.rmSync(tmp,{recursive:true,force:true});
+      }
+    }
+    const result = pcmInfo(out);
+    this._audioCache.set(key, result);
     return result;
   }
 }
