@@ -394,6 +394,8 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
   const node = { kind: 'element', tag, props, style, children: [], yoga: null };
   for (const ch of elemChildren) {
     const built = buildLayoutNode(ch, textStyle, ctx);
+    // Match the resolved radius, including Tailwind class utilities.
+    if (built && ch.tag === 'rattle-solid-paint') built.style.borderRadius = style.borderRadius;
     if (built) node.children.push(built);
   }
   return node;
@@ -615,14 +617,22 @@ export function layoutHostTree(hostNodes, opts) {
     rootYoga.insertChild(cy, topNodes.length - 1);
   }
 
-  // Determine canvas background from the first top-level node that paints one.
+  rootYoga.calculateLayout(width, height, Y.DIRECTION_LTR);
+
+  // Promote only an opaque, full-canvas first layer. Hoisting a partial
+  // background leaks its color into the transparent area around the layer.
   let bg = { top: [0, 0, 0], bottom: [0, 0, 0] };
   let bgNode = null;
   let bgNodeSkip = false;
   for (const n of topNodes) {
     const s = n.style || {};
+    const y = n.yoga;
+    if (n !== topNodes[0] || s.borderRadius || s.transform?.length || (s.opacity ?? 1) !== 1 ||
+        y.getComputedLeft() !== 0 || y.getComputedTop() !== 0 ||
+        y.getComputedWidth() !== width || y.getComputedHeight() !== height) break;
     if (s.backgroundGradient) {
       const g = s.backgroundGradient;
+      if (g.stops?.some(stop => stop.color?.[3] < 255)) break;
       const isSimpleVertLinear =
         g.type === 'linear' &&
         g.vertical !== false &&
@@ -635,7 +645,7 @@ export function layoutHostTree(hostNodes, opts) {
       bgNodeSkip = isSimpleVertLinear;
       break;
     }
-    if (s.backgroundColor && s.backgroundColor[3] > 0) {
+    if (s.backgroundColor && s.backgroundColor[3] === 255) {
       const c = s.backgroundColor;
       bg = { top: [c[0], c[1], c[2]], bottom: [c[0], c[1], c[2]] };
       bgNode = n;
@@ -644,8 +654,6 @@ export function layoutHostTree(hostNodes, opts) {
     }
   }
   if (bgNode && bgNodeSkip) bgNode.skipBg = true;
-
-  rootYoga.calculateLayout(width, height, Y.DIRECTION_LTR);
 
   const layoutGridChildren = (node) => {
     const y = node.yoga;

@@ -89,6 +89,18 @@ test('Solid paints above its CSS background and obeys loop and speed', t => {
   }
 });
 
+test('rounded Solid clips its paint and keeps a partial background off the canvas', t => {
+  const s = project(t, `return <R.Solid width={100} height={100} color="#9a0000"
+    style={{borderRadius:50,backgroundColor:'#510000'}}/>`);
+  const ir = s.renderSceneIR(0,'Scene');
+  assert.deepEqual(ir.ops[0].top,[0,0,0]);
+  for (const red of [81,154]) {
+    const [layer] = byColor(ir,red);
+    assert.equal(layer.type,'circle');
+    assert.equal(layer.r,50);
+  }
+});
+
 test('nested rate changes, trims, loops and freeze share the composition clock', async t => {
   const session = project(t, `const Clock=()=> <div>{String(R.useCurrentFrame())}</div>;
     return <R.Sequence from={2} playbackRate={2} durationInFrames={8} loop>

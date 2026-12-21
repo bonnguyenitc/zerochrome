@@ -365,7 +365,7 @@ export function createRuntime(opts = {}) {
       throw new Error('Tier A does not support Solid effects or cropping');
     }
     // A Solid's pixels sit on top of the canvas element's CSS background.
-    const paint = createElement('div', { style: { ...ABSOLUTE_FILL_STYLE, backgroundColor: color } });
+    const paint = createElement('rattle-solid-paint', { style: { ...ABSOLUTE_FILL_STYLE, backgroundColor: color } });
     const box = createElement('div', { className, style: { width, height, ...style } }, paint);
     return createElement(SequenceMarker, {
       from, durationInFrames, loop, loopBehavior, playbackRate, trimBefore, freeze, layout: 'none',
