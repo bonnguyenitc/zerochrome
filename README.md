@@ -47,13 +47,14 @@ For full architecture, per-gate test results, and known limitations, see [`docs/
 
 ### Render your first TSX preview
 
-Use Node.js 20+, npm and FFmpeg with FFprobe and libx264. This example draws a
+Use Python 3, Node.js 20+, npm and FFmpeg with FFprobe and libx264. This example draws a
 waveform, rotates a star and changes the caption halfway through the clip.
 
 ```bash
 npm ci --prefix tools/tsx_compiler
 npm ci --prefix tools/tsx_compiler/preview
-node tools/tsx_compiler/cli.mjs preview tools/tsx_compiler/fixtures/Signal.tsx --comp Signal --out build/signal.mp4
+packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Signal.tsx build/signal.mp4 --comp Signal
+packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Signal.tsx build/reply.png --comp Signal --frame 30
 ```
 
 ### Render with native Rattle

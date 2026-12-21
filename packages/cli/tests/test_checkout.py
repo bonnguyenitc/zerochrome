@@ -44,6 +44,28 @@ class CheckoutTests(unittest.TestCase):
             "fps": 30, "durationInFrames": 120,
         }])
 
+    def test_preview_needs_tsx_but_no_native_build(self):
+        result = self.cli("preview", self.repo / SCENE, "output.png", "--comp", "Example")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(".tsx", result.stderr)
+        result = self.cli("preview", "input.tsx", "out.mp4", "--comp", "Example")
+        self.assertIn("TSX compiler missing", result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_preview_forwards_args_and_exit_code(self):
+        script = self.repo / "tools/tsx_compiler/cli.mjs"
+        script.parent.mkdir(parents=True)
+        script.write_text("console.log(JSON.stringify(process.argv.slice(2)));process.exitCode=7;")
+        props = json.dumps({"title": "It's live"})
+        result = self.cli("preview", "input file.tsx", "new video.mp4", "--composition", "Example",
+                          "--frames", "4-18", "--props", props, "--font-mono", "one two.ttf", "--muted",
+                          REMOTION_RATTLE_BIN="/missing/native/renderer")
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [
+            "preview", "input file.tsx", "--out", "new video.mp4", "--comp", "Example",
+            "--frames", "4-18", "--props", props, "--font-mono", "one two.ttf", "--muted",
+        ])
+
     def test_explicit_root_without_stage0(self):
         (self.repo / SDK).unlink()
         sdk = self.cwd / "override" / SDK

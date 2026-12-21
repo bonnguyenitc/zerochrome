@@ -124,6 +124,13 @@ and audio windows. It draws the resulting frames on a CPU Skia canvas with
 the preview command. It requires a platform supported by its native bindings.
 Use FFmpeg with libx264 and AAC for MP4, or libvpx-vp9 and libopus for WebM.
 
+From the repository root, the unified CLI accepts the output path as its second
+positional argument. It needs Python 3 in addition to the dependencies above.
+
+```sh
+packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Signal.tsx build/clip.mp4 --comp Signal --frames 10-50
+```
+
 Ranges are end-exclusive. Audio starts relative to the selected range, including
 trimmed clips and delayed tracks. Video is streamed to FFmpeg, then checked for
 size, frame count and audio before replacing an existing output. The JSON result
