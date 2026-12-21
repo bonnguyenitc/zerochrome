@@ -510,6 +510,10 @@ export function createRuntime(opts = {}) {
 // Host tree expansion
 // ---------------------------------------------------------------------------
 function makeHost(tag, props, runtime) {
+  if (tag === 'video' || tag === '#audio') {
+    const {frameStack, videoConfig, freezeDepth} = runtime.state;
+    props = {...props, __localFrame:frameStack.at(-1), __fps:videoConfig.fps, __frozen:freezeDepth > 0};
+  }
   return { host: true, tag, props: props || {}, children: [] };
 }
 

@@ -89,7 +89,8 @@ export function readQoiSize(buf) {
 
 function run(bin, args, opts = {}) {
   const res = spawnSync(bin, args, {
-    stdio: ['ignore', opts.encoding ? opts.encoding : 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: opts.encoding,
     maxBuffer: opts.maxBuffer || 64 * 1024 * 1024,
     timeout: opts.timeout || 120000,
   });
@@ -129,22 +130,69 @@ function probeImageSize(absPath) {
   return null;
 }
 
-function countPpmFrames(dir) {
-  let maxIdx = -1;
-  let entries = [];
-  try {
-    entries = fs.readdirSync(dir);
-  } catch {
-    return 0;
-  }
-  for (const name of entries) {
-    const m = name.match(/^(\d+)\.ppm$/);
-    if (m) {
-      const idx = parseInt(m[1], 10);
-      if (idx > maxIdx) maxIdx = idx;
+function ppmFrames(dir) {
+  return fs.readdirSync(dir).filter(name => /^\d+\.ppm$/i.test(name))
+    .sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
+}
+
+function ratio(value) {
+  const [a, b] = String(value).split('/').map(Number);
+  return b > 0 && a > 0 ? a / b : 0;
+}
+
+function videoTimeline(src) {
+  const result = run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries',
+    'stream=avg_frame_rate,time_base,width,height,duration:frame=best_effort_timestamp_time,duration_time,pkt_duration_time',
+    '-of', 'json', src], { encoding: 'utf8' });
+  if (result.status !== 0) throw new Error('Cannot read video timing: ' + result.stderr.slice(0, 160));
+  const {streams, frames} = JSON.parse(result.stdout);
+  const stream = streams?.[0];
+  if (!stream || !frames?.length) throw new Error('No decodable video frames in ' + src);
+  const fps = ratio(stream.avg_frame_rate);
+  const tick = ratio(stream.time_base);
+  const origin = Number(frames[0].best_effort_timestamp_time) || 0;
+  const times = frames.map((frame, index) => {
+    const seconds = Number(frame.best_effort_timestamp_time) - origin;
+    if (!Number.isFinite(seconds) && !fps) throw new Error('Video frame has no timestamp');
+    return Number.isFinite(seconds) ? seconds : index / fps;
+  });
+  // Containers such as Matroska commonly quantize a constant frame cadence
+  // to milliseconds. Snap only when the *whole* stream fits that cadence.
+  const regular = fps > 0 && times.every((time,i) => Math.abs(time - i / fps) <= tick / 2 + 1e-6);
+  const last = frames.at(-1);
+  const tail = Number(last.duration_time ?? last.pkt_duration_time) || (fps ? 1 / fps : 0);
+  const seconds = regular ? times.length / fps : Number(stream.duration) || times.at(-1) + tail;
+  if (!(seconds > 0) || times.some((v,i) => i > 0 && v < times[i-1])) throw new Error('Invalid video timestamps');
+  return {width:stream.width, height:stream.height, seconds, totalFrames:times.length,
+    times:regular ? times.map((_,i) => i / fps) : times};
+}
+
+function extractVideo(src, dir) {
+  const manifest = path.join(dir, 'timeline.json');
+  if (fs.existsSync(manifest)) {
+    const info = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+    const files = ppmFrames(dir);
+    if (files.length === info.totalFrames && files.every((name,i) => name === String(i).padStart(4,'0')+'.ppm')) {
+      return info;
     }
   }
-  return maxIdx >= 0 ? maxIdx + 1 : 0;
+  const info = videoTimeline(src);
+  const tmp = fs.mkdtempSync(dir + '.');
+  try {
+    const res = run('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-i', src, '-map', '0:v:0',
+      '-fps_mode', 'passthrough', '-start_number', '0', path.join(tmp, '%04d.ppm')], {timeout:180000});
+    if (res.status !== 0 || ppmFrames(tmp).length !== info.totalFrames) {
+      throw new Error('Incomplete video extraction for ' + src + ': ' + String(res.stderr).slice(0,160));
+    }
+    // Publish the manifest last. Interrupted decodes cannot become cache hits.
+    fs.mkdirSync(dir, {recursive:true});
+    for (const file of fs.readdirSync(tmp)) fs.renameSync(path.join(tmp,file), path.join(dir,file));
+    fs.writeFileSync(path.join(tmp, 'timeline.json'), JSON.stringify(info));
+    fs.renameSync(path.join(tmp, 'timeline.json'), manifest);
+    return info;
+  } finally {
+    fs.rmSync(tmp, {recursive:true,force:true});
+  }
 }
 
 function sanitizeStem(name) {
@@ -272,27 +320,17 @@ export class AssetManager {
         continue;
       }
       if (st.isDirectory()) {
-        const total = countPpmFrames(cand);
-        if (total > 0) {
-          result = { prefix: cand.replace(/\/+$/, '') + '/', totalFrames: total };
+        const files = ppmFrames(cand);
+        if (files.length) {
+          result = { prefix: cand + path.sep, files, totalFrames: files.length,
+            ...probeImageSize(path.join(cand, files[0])) };
           break;
         }
       } else if (st.isFile()) {
-        const hash = crypto.createHash('sha1').update(cand).update(String(st.size)).update(String(st.mtimeMs)).digest('hex').slice(0, 8);
+        const hash = crypto.createHash('sha1').update(JSON.stringify([cand,st.size,st.mtimeMs,'pts'])).digest('hex').slice(0, 16);
         const framesDir = path.join(this.cacheDir, `${sanitizeStem(path.basename(cand, path.extname(cand)))}_frames_${hash}`);
-        if (!fs.existsSync(framesDir) || countPpmFrames(framesDir) === 0) {
-          fs.mkdirSync(framesDir, { recursive: true });
-          const res = run('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-i', cand, '-start_number', '0', path.join(framesDir, '%04d.ppm')], { timeout: 180000 });
-          if (res.status !== 0) {
-            this.warn(`video asset '${raw}': ffmpeg frame extraction failed: ${String(res.stderr || '').slice(0, 160)}`);
-            continue;
-          }
-        }
-        const total = countPpmFrames(framesDir);
-        if (total > 0) {
-          result = { prefix: framesDir.replace(/\/+$/, '') + '/', totalFrames: total };
-          break;
-        }
+        result = { prefix: framesDir + path.sep, ...extractVideo(cand, framesDir) };
+        break;
       }
     }
     if (!result) this.warn(`video asset not found: '${raw}'`);
