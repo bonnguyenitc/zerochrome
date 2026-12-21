@@ -20,6 +20,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { audioClock } from './media.mjs';
+import { transitionChildren, transitionTimeline } from './transitions.mjs';
 import {
   remotionVersion,
   playbackState,
@@ -59,12 +60,16 @@ export const StillMarker = mark('Still');
 export const TransitionSeriesMarker = mark('TransitionSeries');
 export const TransitionSeriesSequenceMarker = mark('TransitionSeriesSequence');
 export const TransitionSeriesTransitionMarker = mark('TransitionSeriesTransition');
+const TransitionSeriesBodyMarker = mark('TransitionSeriesBody');
+const TransitionSeriesOverlayMarker = mark('TransitionSeriesOverlay');
 TransitionSeriesMarker.Sequence = TransitionSeriesSequenceMarker;
 TransitionSeriesMarker.Transition = TransitionSeriesTransitionMarker;
+TransitionSeriesMarker.Overlay = TransitionSeriesOverlayMarker;
 export const TRANSITION_MARKERS = {
   TransitionSeries: TransitionSeriesMarker,
   Sequence: TransitionSeriesSequenceMarker,
   Transition: TransitionSeriesTransitionMarker,
+  Overlay: TransitionSeriesOverlayMarker,
 };
 
 const ABSOLUTE_FILL_STYLE = {
@@ -424,6 +429,8 @@ export function createRuntime(opts = {}) {
   // Markers are plain objects consumed by the tree expander.
   const Sequence = SequenceMarker;
   const SeriesSequence = SeriesSequenceMarker;
+  // A Track applies sequence timing without introducing a new layout box.
+  const Track = props => createElement(SequenceMarker,{...props,layout:'none'});
   const Series = SeriesMarker;
   Series.Sequence = SeriesSequenceMarker;
   const Loop = LoopMarker;
@@ -473,6 +480,7 @@ export function createRuntime(opts = {}) {
     spring,
     measureSpring,
     Sequence,
+    Track,
     Series,
     Loop,
     Freeze,
@@ -506,7 +514,8 @@ export function createRuntime(opts = {}) {
     }
   }
 
-  return { state, React, Remotion, warn, assertDelaysCleared, FRAGMENT };
+  const transitionContexts = {entering:createContext(null), exiting:createContext(null)};
+  return { state, React, Remotion, warn, assertDelaysCleared, FRAGMENT, transitionContexts };
 }
 
 // ---------------------------------------------------------------------------
@@ -830,12 +839,18 @@ function handleRemotion(kind, props, runtime, out) {
       out.push(makeHost('#glow', props, runtime));
       return;
     case 'TransitionSeries': {
+      const children = runtime.React.createElement(TransitionSeriesBodyMarker, {children:props.children});
+      handleRemotion('Sequence',{...props,children},runtime,out);
+      return;
+    }
+    case 'TransitionSeriesBody': {
       handleTransitionSeries(props, runtime, out);
       return;
     }
     case 'TransitionSeriesSequence':
     case 'TransitionSeriesTransition':
-      runtime.warn(`<TransitionSeries.${kind === 'TransitionSeriesSequence' ? 'Sequence' : 'Transition'}> must be a direct child of <TransitionSeries>; ignored`);
+    case 'TransitionSeriesOverlay':
+      runtime.warn(`<TransitionSeries.${kind.slice('TransitionSeries'.length)}> must be a direct child of <TransitionSeries>`);
       return;
     case 'Composition':
     case 'Folder':
@@ -862,7 +877,7 @@ function handleTransitionSeries(props, runtime, out) {
       c.forEach(collect);
       return;
     }
-    if (typeof c === 'string' || typeof c === 'number') return;
+    if (typeof c === 'string' && c.trim() === '') return;
     if (c && c.$$vnode) {
       if (c.type === runtime.FRAGMENT) {
         collect(c.props.children);
@@ -874,6 +889,10 @@ function handleTransitionSeries(props, runtime, out) {
       }
       if (c.type && c.type.$$remotion === 'TransitionSeriesTransition') {
         items.push({ kind: 'trans', props: c.props || {} });
+        return;
+      }
+      if (c.type?.$$remotion === 'TransitionSeriesOverlay') {
+        items.push({kind:'overlay', props:c.props || {}});
         return;
       }
       if (typeof c.type === 'function') {
@@ -888,183 +907,20 @@ function handleTransitionSeries(props, runtime, out) {
         collect(res);
         return;
       }
-      runtime.warn('TransitionSeries: unsupported child element ignored');
     }
+    throw new Error('TransitionSeries children must be sequences, transitions or overlays');
   };
   collect(props.children);
 
-  // Split into sequences and the transitions between them.
-  const seqs = [];
-  const transitions = []; // transitions[i] = transition between seqs[i] and seqs[i+1] (or null)
-  let pendingTrans = null;
-  for (const it of items) {
-    if (it.kind === 'seq') {
-      if (seqs.length > 0) {
-        transitions.push(pendingTrans);
-        pendingTrans = null;
-      }
-      seqs.push({ props: it.props, children: it.props.children });
-    } else if (it.kind === 'trans') {
-      pendingTrans = it.props;
-    }
+  const {sequences,overlays} = transitionTimeline(items,fps,state.clockEnd);
+  for (const seq of sequences) {
+    if (current < seq.start || current >= seq.start+seq.length || seq.props.hidden) continue;
+    const children = transitionChildren(runtime,seq,current);
+    handleRemotion('Sequence',{...seq.props, from:seq.start, children},runtime,out);
   }
-  if (seqs.length === 0) return;
-
-  const totalDuration = videoConfig.durationInFrames || Infinity;
-  // Timeline recurrence (Remotion-style): sequences laid end-to-end, each
-  // transition pulls the next sequence earlier by its duration.
-  let cursor = 0;
-  for (let i = 0; i < seqs.length; i++) {
-    const sp = seqs[i].props;
-    let dur = sp.durationInFrames;
-    if (dur === undefined || dur === Infinity || !Number.isFinite(dur)) {
-      dur = Math.max(0, (Number.isFinite(totalDuration) ? totalDuration : 150) - cursor);
-    }
-    const offset = sp.offset ?? 0;
-    const start = cursor + offset;
-    seqs[i].start = start;
-    seqs[i].duration = dur;
-    seqs[i].end = start + dur;
-    cursor = start + dur;
-    if (i < seqs.length - 1 && transitions[i]) {
-      const tr = transitions[i];
-      const timing = tr.timing || {};
-      if (!timing || typeof timing.getProgress !== 'function' || typeof timing.getDurationInFrames !== 'function') {
-        throw new Error('TransitionSeries.Transition requires a timing object with getDurationInFrames() and getProgress()');
-      }
-      const d = Math.max(0, Number(timing.getDurationInFrames({ fps })) || 0);
-      tr.duration = d;
-      tr.ovStart = cursor - d;
-      cursor = cursor - d;
-    }
-  }
-
-  const evaluateSeq = (seq, localFrame) => {
-    const kids = [];
-    const parentAudio = state.audioClock;
-    state.audioClock = audioClock(parentAudio, {from:seq.start, duration:seq.duration});
-    state.frameStack.push(localFrame);
-    state.timelineOffset += seq.start;
-    try {
-      flattenInto(seq.children, runtime, kids);
-    } finally {
-      state.audioClock = parentAudio;
-      state.timelineOffset -= seq.start;
-      state.frameStack.pop();
-    }
-    return kids;
-  };
-
-  const clampNum = (v, lo, hi) => (v < lo ? lo : hi < v ? hi : v);
-
-  // Check for an active transition overlap window.
-  let activeTransIdx = -1;
-  for (let i = 0; i < transitions.length; i++) {
-    const tr = transitions[i];
-    if (!tr || !(tr.duration > 0)) continue;
-    if (current >= tr.ovStart && current < tr.ovStart + tr.duration) {
-      activeTransIdx = i;
-      break;
-    }
-  }
-
-  if (activeTransIdx >= 0) {
-    const tr = transitions[activeTransIdx];
-    const outSeq = seqs[activeTransIdx];
-    const inSeq = seqs[activeTransIdx + 1];
-    const timing = tr.timing;
-    const local = current - tr.ovStart;
-    const t = clampNum(local / tr.duration, 0, 1);
-    const timingDur = Number(timing.getDurationInFrames({ fps })) || tr.duration;
-    let progress = Number(timing.getProgress({ frame: t * timingDur, fps }));
-    if (!Number.isFinite(progress)) progress = t;
-    progress = clampNum(progress, 0, 1);
-
-    const outLocal = clampNum(current - outSeq.start, 0, Math.max(0, outSeq.duration - 1));
-    const inLocal = clampNum(current - inSeq.start, 0, Math.max(0, inSeq.duration - 1));
-    const kidsOut = evaluateSeq(outSeq, outLocal);
-    const kidsIn = evaluateSeq(inSeq, inLocal);
-
-    const presentation = tr.presentation || { kind: 'fade' };
-    const kind = presentation.kind || 'fade';
-    const direction = presentation.direction || 'from-left';
-    if (presentation.approximatedWith) {
-      runtime.warn(`TransitionSeries: presentation approximated (${presentation.approximatedWith})`);
-    }
-    const W = videoConfig.width || 640;
-    const H = videoConfig.height || 360;
-
-    switch (kind) {
-      case 'fade': {
-        // Source-over crossfade: outgoing drawn as-is, incoming drawn at alpha=progress.
-        out.push(wrapAbsoluteFill(kidsOut, null, undefined, runtime));
-        out.push(wrapAbsoluteFill(kidsIn, { opacity: progress }, undefined, runtime));
-        return;
-      }
-      case 'slide': {
-        let outX = 0;
-        let outY = 0;
-        let inX = 0;
-        let inY = 0;
-        switch (direction) {
-          case 'from-left':
-            outX = progress * W;
-            inX = (progress - 1) * W;
-            break;
-          case 'from-right':
-            outX = -progress * W;
-            inX = (1 - progress) * W;
-            break;
-          case 'from-top':
-            outY = progress * H;
-            inY = (progress - 1) * H;
-            break;
-          case 'from-bottom':
-            outY = -progress * H;
-            inY = (1 - progress) * H;
-            break;
-          default:
-            runtime.warn(`TransitionSeries slide: unknown direction '${direction}', defaulting to from-left`);
-            outX = progress * W;
-            inX = (progress - 1) * W;
-        }
-        const outStyle = outX || outY ? { transform: `translate(${outX}px, ${outY}px)` } : null;
-        const inStyle = inX || inY ? { transform: `translate(${inX}px, ${inY}px)` } : null;
-        out.push(wrapAbsoluteFill(kidsOut, outStyle, undefined, runtime));
-        out.push(wrapAbsoluteFill(kidsIn, inStyle, undefined, runtime));
-        return;
-      }
-      case 'wipe': {
-        // Draw both scenes, then cover the unrevealed region with the outgoing
-        // background colour (hard-edge directional wipe over solid backgrounds).
-        out.push(wrapAbsoluteFill(kidsOut, null, undefined, runtime));
-        out.push(wrapAbsoluteFill(kidsIn, null, undefined, runtime));
-        out.push({
-          host: true,
-          tag: '#wipe-cover',
-          props: { progress, direction, width: W, height: H },
-          children: [],
-        });
-        return;
-      }
-      case 'none':
-      default: {
-        if (kind !== 'none') runtime.warn(`TransitionSeries: unknown presentation '${kind}', rendering without effect`);
-        out.push(wrapAbsoluteFill(kidsOut, null, undefined, runtime));
-        out.push(wrapAbsoluteFill(kidsIn, null, undefined, runtime));
-      }
-    }
-    return;
-  }
-
-  // No transition active: render every sequence whose own window contains the frame.
-  for (let i = 0; i < seqs.length; i++) {
-    const seq = seqs[i];
-    if (current >= seq.start && current < seq.end) {
-      const local = clampNum(current - seq.start, 0, Math.max(0, seq.duration - 1));
-      const kids = evaluateSeq(seq, local);
-      out.push(wrapAbsoluteFill(kids, seq.props.style, seq.props.className, runtime));
-    }
+  // Overlays paint above both neighboring clips and leave the cut in place.
+  for (const {props:overlay,start} of overlays) {
+    handleRemotion('Sequence',{...overlay,from:start},runtime,out);
   }
 }
 

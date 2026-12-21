@@ -22,6 +22,7 @@
     "@remotion/noise": "4.0.551",
     "@remotion/paths": "4.0.551",
     "@remotion/shapes": "4.0.551",
+    "@remotion/transitions": "4.0.551",
     "remotion": "4.0.551",
     "typescript": "^5.9.3",
     "yoga-layout": "^3.2.1"
