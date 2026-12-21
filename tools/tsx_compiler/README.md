@@ -28,7 +28,7 @@ runtime React tree       src/runtime.mjs
 host tree (div/span/img/text/audio/svg/native tags)
   │  src/style.mjs + src/tailwind.mjs   tailwind classes + inline style -> canonical style
   │  src/layout.mjs                     Yoga WASM Flexbox layout + op emission
-  │  src/assets.mjs                     PNG/JPG/... -> lossless RGBA QOI, video -> PPM, audio -> WAV
+  │  src/assets.mjs                     images and alpha video -> RGBA QOI, opaque video -> PPM, audio -> WAV
   ▼
 Scene IR (plain JSON)  { width, height, fps, durationInFrames, frame, ops: [...], audioOps }
   │  src/compiler.mjs   irToRscene() -> .rscene directives (from=frame, dur=1)
@@ -61,7 +61,7 @@ ports of the same algorithms.
 ## Remotion compatibility
 
 Run these commands from `tools/tsx_compiler` with Node 20+, npm, Python 3 and
-FFmpeg 5.1+ with FFprobe, FFV1, libx264 and AAC. The example
+FFmpeg 5.1+ with FFprobe, FFV1, QOI, APNG, GIF, libx264 and AAC. The example
 [Signal.tsx](fixtures/Signal.tsx) uses two WebVTT cues, a path that draws itself,
 a rotating star and two timeline markers. Inspect the cue change at frames 29 and 30.
 
@@ -81,13 +81,17 @@ node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
 * `npm run test:parity` checks compiled frame operations, shape geometry against
   upstream server-rendered SVG, timing, math and the bundled compositions.
   Media tests generate short local clips, verify decoded pixels and PCM samples,
-  and run the encoder against a mock Rattle executable.
+  compare frame selection to the installed Remotion decoder and run the encoder
+  against a mock Rattle executable. Tests for animated WebP, animated AVIF and
+  transparent VP9 WebM require the corresponding FFmpeg codecs and report skips
+  when unavailable.
   These tests do not need the native executable. For pixel and encoding tests, run
   the native suites described below on a machine with the Rattle build.
 
 | Area | Tier A behavior and boundaries |
 |---|---|
 | [Video](https://www.remotion.dev/docs/media/video) and [Audio](https://www.remotion.dev/docs/media/audio) | Import from `@remotion/media` or use the legacy `remotion` aliases. Local media uses the enclosing sequence clock, including speed changes, trims and loops. |
+| [AnimatedImage](https://www.remotion.dev/docs/animatedimage) and [CanvasImage](https://www.remotion.dev/docs/canvasimage) | Local images support alpha, explicit dimensions and `fill`, `contain` and `cover`. The image decoders available in FFmpeg determine format support. |
 | [Captions](https://www.remotion.dev/docs/captions/serialize-vtt) | Import the official SRT and WebVTT parsers, serializers and page helpers. The composition controls cue layout and typography. |
 | [Shapes](https://www.remotion.dev/docs/shapes) and paths | The 11 shape components use upstream geometry and Tier A SVG paint. `pathStyle`, `hidden`, `from` and `durationInFrames` are supported. Use `evolvePath()` for dashed path animation. |
 | [Solid](https://www.remotion.dev/docs/solid) | A sized color layer with optional timing. Crop and effects on Solid, and effects on shapes, raise an error. |
@@ -166,9 +170,18 @@ Remotion components (nested frame stack):
 * `<Img src style>` — asset resolved to lossless RGBA `.qoi` (converted via ffprobe/ffmpeg +
   JS QOI encoder) and drawn with `IMG` / `IMG_MASK` (rounded/circle mask) / `SPRITE`
   (rotation & scale from `transform`).
+* `<CanvasImage>` decodes one frame. `<AnimatedImage>` selects the nearest
+  timestamp and loops by default. Set `loopBehavior="pause-after-finish"` to
+  hold the last frame or `"clear-after-finish"` to clear the image and keep
+  its place in the layout. The containing sequence controls the start, trim,
+  speed, freeze and end. Both components use a transparent canvas. Set the
+  `width` and `height` props to change the canvas size, and use `style` to
+  place or scale it. Canvas effects, crop props and DOM callbacks such as
+  `onCanvasUpdated` are unsupported.
 * `<Video>`, `<Html5Video>` and `<OffthreadVideo>` use the source presentation
-  timestamps, including variable frame rates. Decoded frames are cached as PPM
-  files. A numbered PPM directory uses one file per composition frame. Video
+  timestamps, including variable frame rates. Set `transparent` to keep alpha
+  in lossless QOI frames. For VP8/VP9 WebM with alpha, install FFmpeg with
+  libvpx. Opaque frames use PPM. A numbered PPM directory uses one file per composition frame. Video
   without an explicit end holds its last image when playback finishes.
 * `<Audio>`, `<Html5Audio>` and embedded video sound honor `muted`, `audioStreamIndex`,
   numeric or callback `volume` and the active clip range. Frozen clips are silent.
@@ -183,7 +196,7 @@ Remotion components (nested frame stack):
   accepted. Numeric and callback `playbackRate` work with `loop`. A looping
   callback restarts by default, or use `loopBehavior="extend"` to keep counting.
 * Local files only. Streams, video effects, pitch preservation at changed speeds
-  and custom pitch are unsupported. PPM discards alpha. Large clips require
+  and custom pitch are unsupported. Large clips require
   enough free space in the cache for all decoded frames.
 * `staticFile(name)` resolves `<entryDir>/public/<name>`; `getInputProps()` returns
   `defaultProps` merged with `--props` overrides.

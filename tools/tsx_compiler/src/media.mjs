@@ -75,3 +75,16 @@ export function videoIndex(video, frame, fps) {
   }
   return Math.max(0, lo - 1);
 }
+
+// AnimatedImage selects the nearest timestamp (later on a tie), while
+// Video holds the preceding frame. At the exact end a cleared animation
+// still displays its final frame, as in Remotion's decode-image.js.
+export function animatedImageIndex(video, frame, fps, behavior) {
+  const elapsed = frame / fps;
+  if (behavior === 'clear-after-finish' && elapsed > video.seconds) return null;
+  const time = behavior === 'clear-after-finish' || behavior === 'pause-after-finish'
+    ? Math.min(elapsed, video.seconds) : elapsed % video.seconds;
+  const i = videoIndex(video,time,1);
+  const next = video.times[i+1];
+  return next != null && Math.abs(next-time) <= Math.abs(video.times[i]-time) ? i+1 : i;
+}

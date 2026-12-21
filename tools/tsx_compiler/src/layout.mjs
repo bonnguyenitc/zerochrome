@@ -10,7 +10,7 @@ import { parseColor, parseLinearGradient, sampleGradientStops, mixColor } from '
 import { parseGridTracks, parseGridPlacement, resolveTrackSizes, placeGridItems } from './grid.mjs';
 import { parseSvgPath, parseSvgTransform, scanlineFillSubpaths } from './svg_path.mjs';
 import { clipRotatedSvg } from './svg_clip.mjs';
-import { mediaTime, videoIndex } from './media.mjs';
+import { animatedImageIndex, mediaTime, videoIndex } from './media.mjs';
 import { audioFrame } from './audio_timeline.mjs';
 import {
   measureVtextWidth,
@@ -293,6 +293,10 @@ function makeTextLeaf(text, textStyle, style, fonts = null) {
   };
 }
 
+function framePath(video, index) {
+  return video.prefix + (video.files?.[index] ?? String(index).padStart(4, '0') + '.' + video.extension);
+}
+
 function buildLayoutNode(hostEl, inheritedText, ctx) {
   const { assets, fonts, warn, canvasWidth, canvasHeight } = ctx;
   const tag = hostEl.tag;
@@ -348,11 +352,21 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
     return { kind: 'img', props, style: st, image, children: [], yoga: null };
   }
 
+  if (tag === 'rattle-canvas') {
+    const {src, width, height, fit, animated, loopBehavior, __fps:fps} = props;
+    const video = assets.resolveVideo(src,{rgba:true, still:!animated, width, height, fit});
+    const index = animated ? animatedImageIndex(video,props.__localFrame,fps,loopBehavior) : 0;
+    const image = index == null ? null : {width:video.width, height:video.height, path:framePath(video,index)};
+    // A cleared canvas remains mounted until the enclosing sequence ends.
+    return {kind:'img', props, image, children:[], yoga:null,
+      style:{width:video.width, height:video.height, ...style}};
+  }
+
   if (tag === 'video') {
     if (props.hidden || props.__localFrame < (props.from ?? 0)) return null;
     if (props.effects?.length) throw new Error('Tier A does not support Video effects');
     const src = props.src ?? '';
-    const video = assets.resolveVideo(src);
+    const video = assets.resolveVideo(src, props.transparent ? {rgba:true} : {});
     if (!video) return null;
     const duration = video.seconds != null ? video.seconds * props.__fps : video.totalFrames;
     const time = mediaTime(props, duration);
@@ -1474,7 +1488,7 @@ export function layoutHostTree(hostNodes, opts) {
 
   const emitVideo = (node, geom, alphaMul) => {
     const {video, index} = node;
-    const path = video.prefix + (video.files?.[index] ?? String(index).padStart(4, '0') + '.ppm');
+    const path = framePath(video,index);
     emitImageLike(path, node, geom, alphaMul, video);
   };
 
