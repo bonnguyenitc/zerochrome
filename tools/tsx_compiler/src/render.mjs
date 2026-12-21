@@ -289,8 +289,7 @@ export async function renderAudioWav({ session, comp, outWav, props = {}, bin, a
   if (!collected.length) return null;
   // Worker scenes retain absolute composition frames. The WAV starts at
   // sample zero of the requested range and keeps each clip's source trim.
-  const rebased = assembleAudio(collected, composition.fps, session.assets.cacheDir)
-    .map(op => ({...op, start:op.start - start}));
+  const rebased = collected.map(op => ({...op, start:op.start - start}));
   const lines = [
     `CONFIG ${composition.width} ${composition.height} ${composition.fps} ${end - start}`,
     'RENDER audio 0 0',
@@ -417,14 +416,15 @@ export async function renderVideo({
     }
     const chunkFiles = chunkRanges.map((_, i) => path.join(tmpDir, `chunk_${i}.rgb`));
     const sceneTexts = [];
-    const audioOps = [];
+    const audioEvents = [];
     let barrierWaitMs = 0;
     for (const r of chunkRanges) {
       if (checkCancel()) throw makeCancelError();
-      const built = await session.buildFrameRsceneAsync(composition, r, props, { delayRenderTimeoutMs, muted });
+      const built = await session.buildFrameRsceneAsync(composition, r, props, {
+        delayRenderTimeoutMs, muted, collectAudio:audioEvents, deferAudio:!sceneOut,
+      });
       for (const w of built.warnings) warnings.add(w);
       barrierWaitMs += built.barrierWaitMs || 0;
-      audioOps.push(...built.audioOps);
       sceneTexts.push(built.text);
       if (checkCancel()) throw makeCancelError();
     }
@@ -477,7 +477,8 @@ export async function renderVideo({
     }
 
     let audioWav = null;
-    if (audioOps.length > 0 && !muted) {
+    if (audioEvents.length > 0 && !muted) {
+      const audioOps = assembleAudio(audioEvents, composition.fps, session.assets.cacheDir);
       audioWav = path.join(tmpDir, 'audio.wav');
       await renderAudioWav({ session, comp: composition, outWav: audioWav, props, bin, assetRoot,
         frames: {start,end}, audioOps });

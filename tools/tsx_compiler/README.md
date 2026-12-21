@@ -172,8 +172,10 @@ Remotion components (nested frame stack):
   without an explicit end holds its last image when playback finishes.
 * `<Audio>`, `<Html5Audio>` and embedded video sound honor `muted`, `audioStreamIndex`,
   numeric or callback `volume` and the active clip range. Frozen clips are silent.
-  Rattle mixes contiguous `AUDIO_FILE` spans. Speed changes use resampled PCM
-  windows. A partial render keeps the original source trim and starts its WAV at
+  Embedded audio keeps its start offset from the first video frame. Speed
+  changes and loop boundaries split the audio within a frame. Changing gain
+  is baked into one PCM track per simultaneous occurrence of the source so
+  the mixer can reuse it across the render. A partial render starts its WAV at
   the requested composition frame. The encoder muxes AAC into the MP4.
 * For both media types, `from` sets the start in the parent. `trimBefore` skips
   source frames and `durationInFrames` selects a source length. The earlier

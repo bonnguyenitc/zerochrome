@@ -19,6 +19,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { audioClock } from './media.mjs';
 import {
   remotionVersion,
   playbackState,
@@ -513,9 +514,9 @@ export function createRuntime(opts = {}) {
 // ---------------------------------------------------------------------------
 function makeHost(tag, props, runtime) {
   if (tag === 'video' || tag === '#audio') {
-    const {frameStack, videoConfig, freezeDepth, frameStep} = runtime.state;
+    const {frameStack, videoConfig, freezeDepth} = runtime.state;
     props = {...props, __localFrame:frameStack.at(-1), __fps:videoConfig.fps,
-      __frozen:freezeDepth > 0, __step:frameStep};
+      __frozen:freezeDepth > 0, __audioClock:runtime.state.audioClock};
   }
   return { host: true, tag, props: props || {}, children: [] };
 }
@@ -654,7 +655,7 @@ function handleRemotion(kind, props, runtime, out) {
       const local = frozen ? props.freeze : trim + timing.sourceFrame;
       const parentTime = state.toCompositionTime;
       const parentEnd = state.clockEnd;
-      const parentStep = state.frameStep;
+      const parentAudio = state.audioClock;
       const parentOffset = state.timelineOffset;
       const cycle = timing.position - timing.sourceFrame;
       // A marker is authored in local source time. Invert the current pass
@@ -664,8 +665,7 @@ function handleRemotion(kind, props, runtime, out) {
       const window = () => Math.max(0, parentEnd() - parentOffset - from);
       const inverse = d => playbackDuration(rate, d, window);
       state.clockEnd = () => trim + Math.min(duration, playbackState(window(), rate).position);
-      state.frameStep = () => typeof rate === 'number' ? parentStep() * rate :
-        playbackState(elapsed + parentStep(), rate, period, props.loopBehavior).position - timing.position;
+      state.audioClock = audioClock(parentAudio, {from, rate, duration, period, trim, behavior:props.loopBehavior});
       state.toCompositionTime = (point) => {
         const distance = point - trim;
         const offset = period && props.loopBehavior !== 'extend' && cycle > 0
@@ -683,7 +683,7 @@ function handleRemotion(kind, props, runtime, out) {
         if (frozen) state.freezeDepth--;
         state.toCompositionTime = parentTime;
         state.clockEnd = parentEnd;
-        state.frameStep = parentStep;
+        state.audioClock = parentAudio;
         state.timelineOffset = parentOffset;
         state.frameStack.pop();
       }
@@ -726,11 +726,14 @@ function handleRemotion(kind, props, runtime, out) {
       const iteration = Math.floor(current / duration);
       const local = current - iteration * duration;
       const kids = [];
+      const parentAudio = state.audioClock;
+      state.audioClock = audioClock(parentAudio, {duration, period:duration, times});
       state.frameStack.push(local);
       state.timelineOffset += iteration * duration;
       try {
         flattenInto(props.children, runtime, kids);
       } finally {
+        state.audioClock = parentAudio;
         state.timelineOffset -= iteration * duration;
         state.frameStack.pop();
       }
@@ -786,11 +789,14 @@ function handleRemotion(kind, props, runtime, out) {
         const active = current >= offsetFrom && current < offsetFrom + dur;
         if (active) {
           const kids = [];
+          const parentAudio = state.audioClock;
+          state.audioClock = audioClock(parentAudio, {from:offsetFrom, duration:dur});
           state.frameStack.push(current - offsetFrom);
           state.timelineOffset += offsetFrom;
           try {
             flattenInto(sp.children, runtime, kids);
           } finally {
+            state.audioClock = parentAudio;
             state.timelineOffset -= offsetFrom;
             state.frameStack.pop();
           }
@@ -935,11 +941,14 @@ function handleTransitionSeries(props, runtime, out) {
 
   const evaluateSeq = (seq, localFrame) => {
     const kids = [];
+    const parentAudio = state.audioClock;
+    state.audioClock = audioClock(parentAudio, {from:seq.start, duration:seq.duration});
     state.frameStack.push(localFrame);
     state.timelineOffset += seq.start;
     try {
       flattenInto(seq.children, runtime, kids);
     } finally {
+      state.audioClock = parentAudio;
       state.timelineOffset -= seq.start;
       state.frameStack.pop();
     }
@@ -1253,7 +1262,7 @@ function expandForFrame(runtime, comp, frame, inputProps) {
   };
   state.frameStack = [frame];
   state.clockEnd = () => comp.durationInFrames;
-  state.frameStep = () => 1;
+  state.audioClock = () => [{from:0, end:1, source:frame, rate:1}];
   state.timelineOffset = 0;
   state.freezeDepth = 0;
   state.markers = [];

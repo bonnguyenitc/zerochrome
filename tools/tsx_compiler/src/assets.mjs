@@ -164,7 +164,7 @@ function videoTimeline(src) {
   const tail = Number(last.duration_time ?? last.pkt_duration_time) || (fps ? 1 / fps : 0);
   const seconds = regular ? times.length / fps : Number(stream.duration) || times.at(-1) + tail;
   if (!(seconds > 0) || times.some((v,i) => i > 0 && v < times[i-1])) throw new Error('Invalid video timestamps');
-  return {width:stream.width, height:stream.height, seconds, totalFrames:times.length,
+  return {width:stream.width, height:stream.height, seconds, origin, totalFrames:times.length,
     times:regular ? times.map((_,i) => i / fps) : times};
 }
 
@@ -328,7 +328,7 @@ export class AssetManager {
           break;
         }
       } else if (st.isFile()) {
-        const hash = crypto.createHash('sha1').update(JSON.stringify([cand,st.size,st.mtimeMs,'pts'])).digest('hex').slice(0, 16);
+        const hash = crypto.createHash('sha1').update(JSON.stringify([cand,st.size,st.mtimeMs,'pts-v2'])).digest('hex').slice(0, 16);
         const framesDir = path.join(this.cacheDir, `${sanitizeStem(path.basename(cand, path.extname(cand)))}_frames_${hash}`);
         result = { prefix: framesDir + path.sep, ...extractVideo(cand, framesDir) };
         break;
@@ -339,13 +339,13 @@ export class AssetManager {
     return result;
   }
 
-  resolveAudio(src, stream = 0, embedded = false) {
+  resolveAudio(src, stream = 0, embedded = false, origin = 0) {
     if (!src) throw new Error('Missing audio source');
     if (!Number.isSafeInteger(stream) || stream < 0) throw new Error('Invalid audioStreamIndex');
     let raw = String(src).trim();
     if (raw.startsWith('file://')) raw = raw.slice(7);
     raw = raw.split('?')[0];
-    const key = JSON.stringify([raw, stream, embedded]);
+    const key = JSON.stringify([raw, stream, embedded, origin]);
     if (this._audioCache.has(key)) return this._audioCache.get(key);
     const abs = this._findFile(raw);
     if (!abs) throw new Error(`Audio asset not found: '${raw}'`);
@@ -360,13 +360,19 @@ export class AssetManager {
       }
     }
     const st = fs.statSync(abs);
-    const hash = crypto.createHash('sha256').update(JSON.stringify([abs, st.size, st.mtimeMs, stream])).digest('hex').slice(0,24);
+    const hash = crypto.createHash('sha256').update(JSON.stringify(
+      ['pcm-v2',abs,st.size,st.mtimeMs,stream,embedded,origin])).digest('hex').slice(0,24);
     const out = path.join(this.cacheDir, 'pcm-' + hash + '.wav');
     if (!fs.existsSync(out)) {
       const tmp = fs.mkdtempSync(path.join(this.cacheDir,'pcm-'));
       const wav = path.join(tmp,'audio.wav');
       try {
-        const res = run('ffmpeg', ['-nostdin','-v','error','-i',abs,'-map','0:a:' + stream,
+        // Keep container timestamps through demux, then align audio to the
+        // first *video* sample. A late stream needs silence and an early one
+        // must be trimmed before the component's own trim is applied.
+        const align = embedded ? ['-af',`asetpts=PTS-(${origin})/TB,aresample=44100:async=1:first_pts=0`] : [];
+        const res = run('ffmpeg', ['-nostdin','-v','error',...(embedded ? ['-copyts'] : []),
+          '-i',abs,'-map','0:a:' + stream,'-map_metadata','-1','-map_chapters','-1',...align,
           '-ar','44100','-ac','2','-c:a','pcm_s16le','-bitexact','-f','wav',wav]);
         if (res.status !== 0) throw new Error('Audio conversion failed: ' + String(res.stderr).slice(0,160));
         pcmInfo(wav);

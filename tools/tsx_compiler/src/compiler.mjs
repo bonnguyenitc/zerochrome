@@ -421,7 +421,10 @@ export function createSession(entryPath, options = {}) {
       const text = irToRscene(ir, { withConfig: false });
       if (text) lines.push(text.replace(/\n$/, ''));
     }
-    const audioOps = assembleAudio(audioEvents, comp.fps, assets.cacheDir);
+    // Mix original events across all workers once. Only bake per-worker
+    // audio as well when the caller wants to save the individual scenes.
+    if (opts.collectAudio) for (const event of audioEvents) opts.collectAudio.push(event);
+    const audioOps = opts.deferAudio ? [] : assembleAudio(audioEvents, comp.fps, assets.cacheDir);
     if (audioOps.length) lines.push(irToRscene({audioOps}, {withConfig:false}).trimEnd());
     return {
       text: lines.join('\n') + '\n',

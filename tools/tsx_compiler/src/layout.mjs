@@ -358,7 +358,7 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
     const time = mediaTime(props, duration);
     if (!time) return null;
     const index = videoIndex(video, time.frame, props.__fps);
-    if (!video.files) ctx.audioProps.push({...props, __embedded:true, __videoDuration:duration});
+    if (!video.files) ctx.audioProps.push({...props, __embedded:true, __videoDuration:duration, __videoOrigin:video.origin});
     const st = { ...style };
     if (st.width === undefined) st.width = props.width ?? canvasWidth;
     if (st.height === undefined) st.height = props.height ?? canvasHeight;

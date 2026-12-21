@@ -1,4 +1,26 @@
-import {playbackState} from './remotion_math.mjs';
+import {playbackState, playbackSegments} from './remotion_math.mjs';
+
+// A single output frame may span several local loop passes or callback
+// intervals. Map the entire interval through each sequence, lazily for audio.
+export function audioClock(parent, {from = 0, rate = 1, duration = Infinity, trim = 0,
+  period = null, behavior = 'repeat', times = Infinity}) {
+  return () => {
+    const ranges = [];
+    for (const input of parent()) {
+      const begin = Math.max(input.from, input.from + (from - input.source) / input.rate);
+      if (begin >= input.end) continue;
+      const local = {from:begin, end:input.end, source:Math.max(0, input.source - from), rate:input.rate};
+      for (const part of playbackSegments(local, rate, period, behavior)) {
+        if (part.iteration >= times || part.sourceFrame >= duration) continue;
+        const end = Math.min(part.end, part.from + (duration - part.sourceFrame) / part.rate);
+        if (end > part.from) ranges.push({
+          from:part.from, end, source:trim + part.sourceFrame, rate:part.rate,
+        });
+      }
+    }
+    return ranges;
+  };
+}
 
 // All authored ranges use composition frames. Only the decoder converts the
 // resulting fractional source time to a frame index or a sample position.
@@ -34,10 +56,8 @@ export function mediaTime(props, sourceDuration = Infinity) {
   return {
     frame: props.freeze ?? (trim + clock.sourceFrame),
     callbackFrame: clock.callbackFrame,
-    end: trim + (period ?? length),
-    wrap: props.loop ? trim : null,
-    step: () => typeof rate === 'number' ? props.__step() * rate :
-      playbackState(elapsed + props.__step(), rate, period, behavior).position - clock.position,
+    windows: audioClock(props.__audioClock, {from, rate, period, behavior, trim,
+      duration:Math.min(length, sourceDuration - trim)}),
   };
 }
 
