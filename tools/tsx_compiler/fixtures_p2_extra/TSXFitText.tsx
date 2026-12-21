@@ -13,6 +13,8 @@ import {
 
 const DEFAULT_TITLE = "BUILDING NATIVE VIDEO PIPELINES";
 const SUBTITLE = "TSX TO RATTLE FRAMES ZERO BROWSER";
+const headline = { fontFamily: "sans-serif", fontWeight: 800 };
+const subtitle = { fontFamily: "sans-serif", fontWeight: 700 };
 
 type Props = {
   title: string;
@@ -21,9 +23,10 @@ type Props = {
 const Main: React.FC<Props> = ({ title = DEFAULT_TITLE }) => {
   const frame = useCurrentFrame();
   // fitText returns a number-like fontSize (usable directly in style and math).
-  const fontSize = fitText({ text: title, withinWidth: 500, maxFontSize: 72 });
-  const measured = measureText({ text: title, fontSize });
+  const fontSize = fitText({ ...headline, text: title, withinWidth: 500, maxFontSize: 72 });
+  const measured = measureText({ ...headline, text: title, fontSize });
   const fitted = fitTextOnNLines({
+    ...subtitle,
     text: SUBTITLE,
     maxLines: 2,
     maxBoxWidth: 360,
@@ -54,7 +57,7 @@ const Main: React.FC<Props> = ({ title = DEFAULT_TITLE }) => {
             width: 500,
             color: "#ffffff",
             fontSize,
-            fontWeight: 800,
+            ...headline,
             textAlign: "center",
           }}
         >
@@ -77,7 +80,7 @@ const Main: React.FC<Props> = ({ title = DEFAULT_TITLE }) => {
             style={{
               color: "#38bdf8",
               fontSize: fitted.fontSize,
-              fontWeight: 700,
+              ...subtitle,
               textAlign: "center",
             }}
           >

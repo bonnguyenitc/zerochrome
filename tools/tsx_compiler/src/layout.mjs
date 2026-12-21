@@ -11,6 +11,7 @@ import { parseGridTracks, parseGridPlacement, resolveTrackSizes, placeGridItems 
 import { parseSvgPath, parseSvgTransform, scanlineFillSubpaths } from './svg_path.mjs';
 import { clipConvexLayers, clipRadialLayers } from './svg_clip.mjs';
 import { wipePolygon } from './transitions.mjs';
+import { projectLayers } from './project.mjs';
 import { animatedImageIndex, mediaTime, videoIndex } from './media.mjs';
 import { audioFrame } from './audio_timeline.mjs';
 import {
@@ -60,10 +61,11 @@ function matMul(m, n) {
 function matApply(m, x, y) {
   return [m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f];
 }
-function transformMatrix(ops, x, y, w, h) {
+const coordinate = (value,size) => typeof value === 'number' ? value : parseFloat(value)*size/100;
+function transformMatrix(ops, x, y, w, h, origin) {
   let m = IDENTITY;
-  const cx = x + w / 2;
-  const cy = y + h / 2;
+  const cx = x + (origin ? coordinate(origin[0],w) : w/2);
+  const cy = y + (origin ? coordinate(origin[1],h) : h/2);
   for (const op of ops) {
     if (op.fn === 'translate') {
       const tx = op.x.unit === '%' ? (op.x.value / 100) * w : op.x.value;
@@ -412,7 +414,7 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
     if (!pre && rawText.trim() === '') {
       return { kind: 'element', tag, props, style, children: [], yoga: null };
     }
-    if (tag === 'rattle-wipe') {
+    if (tag === 'rattle-wipe' || tag === 'rattle-plane') {
       // Keep the clipping layer when the presentation contains a raw string.
       return {kind:'element',tag,props,style,children:[makeTextLeaf(rawText,textStyle,{},fonts)],yoga:null};
     }
@@ -776,7 +778,7 @@ export function layoutHostTree(hostNodes, opts) {
     ];
   };
 
-  const clipStack = [];
+  const viewport = {width,height,clipStack:[]};
   const intersectRect = (a, b) => {
     const x1 = Math.max(a.x, b.x);
     const y1 = Math.max(a.y, b.y);
@@ -785,13 +787,14 @@ export function layoutHostTree(hostNodes, opts) {
     return { x: x1, y: y1, w: Math.max(0, x2 - x1), h: Math.max(0, y2 - y1) };
   };
 
-  const emitNode = (node, parentM, inheritedAlpha, bgCtx) => {
+  const emitNode = (node, parentM, inheritedAlpha, bgCtx, view = viewport) => {
+    const {width,height,clipStack} = view;
     const style = node.style || {};
     const alphaMul = clamp(inheritedAlpha * (style.opacity ?? 1), 0, 1);
 
     let localM = IDENTITY;
     if (style.transform && style.transform.length) {
-      localM = transformMatrix(style.transform, node.x, node.y, node.w, node.h);
+      localM = transformMatrix(style.transform, node.x, node.y, node.w, node.h, style.transformOrigin);
     }
     if (style.position === 'relative') {
       const left = typeof style.left === 'number' ? style.left : 0;
@@ -800,6 +803,30 @@ export function layoutHostTree(hostNodes, opts) {
     }
     const M = matMul(parentM, localM);
     const geom = computeGeometry(node, M);
+
+    if (node.tag === 'rattle-plane') {
+      if (!geom.axisAligned || M.a<0 || M.d<0) throw new Error('3D transitions require an axis-aligned parent');
+      const face = node.props.face;
+      if (face.progress !== (face.entering ? 1 : 0)) {
+        const first = ops.length;
+        if (!(geom.bbox.w>0 && geom.bbox.h>0)) return;
+        const source = {width:Math.max(1,Math.round(node.w)),height:Math.max(1,Math.round(node.h)),clipStack:[]};
+        if (source.width*source.height>16*1024*1024) throw new Error('3D source layer exceeds 16 megapixels');
+        // Paint the entire unscaled face in its own coordinates. Ancestor clips
+        // stay active on the destination, even when the face starts offscreen.
+        // Placement is already in geom.bbox. Keep decoration and clipping,
+        // but do not apply the same offset or transform in the local surface.
+        const local = {...node,tag:'div',style:{...style,transform:null,position:'static',left:0,top:0}};
+        emitNode(local,{...IDENTITY,e:-node.x,f:-node.y},inheritedAlpha,bgCtx,source);
+        const vertical = face.direction==='from-top' || face.direction==='from-bottom';
+        const perspective = face.perspective * (vertical ? M.d : M.a);
+        const origin = style.transformOrigin;
+        const pivot = origin && (vertical ? coordinate(origin[1],node.h)*M.d : coordinate(origin[0],node.w)*M.a);
+        projectLayers(ops,first,{...face,perspective,pivot},geom.bbox,
+          {width,height,source,frame,fonts,assets,inlinePlanes:opts.inlinePlanes});
+        return;
+      }
+    }
 
     const wipe = node.tag === 'rattle-wipe';
     const radial = wipe && node.props.radial;
@@ -821,7 +848,7 @@ export function layoutHostTree(hostNodes, opts) {
       }
     }
 
-    emitBoxDecor(node, geom, alphaMul, bgCtx);
+    emitBoxDecor(node, geom, alphaMul, bgCtx, view);
 
     // Track the effective opaque background behind this subtree (used only to
     // approximate text opacity, since Rattle's VTEXT directive is opaque).
@@ -870,7 +897,7 @@ export function layoutHostTree(hostNodes, opts) {
         const zb = b.c.style && b.c.style.zIndex !== undefined ? b.c.style.zIndex : 0;
         return za - zb || a.i - b.i;
       });
-    for (const { c } of kids) emitNode(c, M, alphaMul, childBg);
+    for (const { c } of kids) emitNode(c, M, alphaMul, childBg, view);
 
     if (shouldClip) {
       clipStack.pop();
@@ -895,7 +922,7 @@ export function layoutHostTree(hostNodes, opts) {
     }
   };
 
-  const emitBoxDecor = (node, geom, alphaMul, bgCtx) => {
+  const emitBoxDecor = (node, geom, alphaMul, bgCtx, {width,height}) => {
     if (node.w <= 0 || node.h <= 0) return;
     const style = node.style || {};
     const covered = node.skipBg && geom.axisAligned && geom.bbox.x <= 1.5 && geom.bbox.y <= 1.5 && geom.bbox.w >= width - 3 && geom.bbox.h >= height - 3;

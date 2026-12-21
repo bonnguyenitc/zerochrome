@@ -3,6 +3,9 @@ import {AbsoluteFill, Composition, Marker, useCurrentFrame, useVideoConfig} from
 import {TransitionSeries as Series, linearTiming} from '@remotion/transitions';
 import {clockWipe} from '@remotion/transitions/clock-wipe';
 import {iris} from '@remotion/transitions/iris';
+import {pushCut} from '@remotion/transitions/push-cut';
+import {cube} from '@remotion/transitions/cube';
+import {flip} from '@remotion/transitions/flip';
 
 const themes = [
   {title:'Orbit', paper:'#efece2', ink:'#17251f', accent:'#fa4d26', faint:'#cecfc3'},
@@ -55,17 +58,28 @@ function Study({index}:{index:number}) {
   </AbsoluteFill>;
 }
 
-function Aperture() {
+function Aperture({variant = 'radial'}: {variant?: 'radial' | 'push' | '3d'}) {
   const {width,height} = useVideoConfig();
   const timing = linearTiming({durationInFrames:18});
-  return <AbsoluteFill>
-    <Marker from={54} durationInFrames={18} name="Clock wipe"/>
-    <Marker from={108} durationInFrames={18} name="Iris"/>
+  const spatial = variant === '3d';
+  const first = spatial ? cube({direction:'from-right', perspective:1350}) : variant === 'push' ? pushCut({
+    cutProgress: 0.5, outgoingScale: 1.14, incomingStartScale: 1.14, incomingEndScale: 1,
+    transformOrigin: '685px 270px', flashFrames: 3,
+  }) : clockWipe({width,height});
+  const second = spatial ? flip({direction:'from-bottom', perspective:1100}) : iris({width,height});
+  return <AbsoluteFill style={spatial ? {backgroundColor:'#0d1617'} : undefined}>
+    {spatial ? <svg width={width} height={height} style={absolute}>
+      {Array.from({length:16},(_,i)=>
+        <circle key={i} cx={480} cy={270} r={i*36+16} stroke="#20302f" strokeWidth={1} fill="none"/>)}
+      <circle cx={480} cy={270} r={6} fill="#d3f96a"/>
+    </svg> : null}
+    <Marker from={54} durationInFrames={18} name={spatial ? 'Cube' : variant === 'push' ? 'Push cut' : 'Clock wipe'}/>
+    <Marker from={108} durationInFrames={18} name={spatial ? 'Flip' : 'Iris'}/>
     <Series>
       <Series.Sequence durationInFrames={72}><Study index={0}/></Series.Sequence>
-      <Series.Transition timing={timing} presentation={clockWipe({width,height})}/>
+      <Series.Transition timing={timing} presentation={first}/>
       <Series.Sequence durationInFrames={72}><Study index={1}/></Series.Sequence>
-      <Series.Transition timing={timing} presentation={iris({width,height})}/>
+      <Series.Transition timing={timing} presentation={second}/>
       <Series.Sequence durationInFrames={72}><Study index={2}/></Series.Sequence>
     </Series>
   </AbsoluteFill>;

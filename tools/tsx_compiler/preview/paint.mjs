@@ -1,9 +1,9 @@
-// Optional Skia rasterizer of the existing frame IR. No second TSX evaluator
-// and no changes to the Rattle render path. Native-only primitives fail loudly.
+// Skia rasterizer for previews and the source textures of 3D transitions.
+// Native-only primitives fail loudly if they are inside a projected layer.
 import fs from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {createCanvas, ImageData, GlobalFonts} from '@napi-rs/canvas';
+import {canvasBinding} from './binding.mjs';
 import {probeImageSize} from '../src/assets.mjs';
 
 const color = ([r,g,b,a=255]) => 'rgba('+[r,g,b,a/255].join(',')+')';
@@ -13,6 +13,7 @@ const capacity = 96*1024*1024;
 // FFmpeg decodes QOI pictures and PPM movie frames. Share repeat pictures,
 // evicting the oldest ones by decoded byte size as the timeline advances.
 function imageCache() {
+  const {createCanvas,ImageData} = canvasBinding();
   const cache = new Map();
   let bytes = 0;
   return file => {
@@ -65,7 +66,7 @@ function picture(ctx,op,image) {
       else ctx.roundRect(x,y,w,h,op.mask);
       ctx.clip();
     }
-    ctx.imageSmoothingEnabled = op.path.toLowerCase().endsWith('.ppm');
+    ctx.imageSmoothingEnabled = !op.pixels && op.path.toLowerCase().endsWith('.ppm');
     ctx.drawImage(image,x,y,w,h);
   }
   ctx.restore();
@@ -85,7 +86,7 @@ function star(ctx,op) {
 
 function blur(ctx,op,canvas) {
   // Copy before painting to avoid feeding the filtered region into itself.
-  const back = createCanvas(canvas.width,canvas.height);
+  const back = canvasBinding().createCanvas(canvas.width,canvas.height);
   back.getContext('2d').drawImage(canvas,0,0);
   ctx.save();
   ctx.beginPath();
@@ -97,6 +98,8 @@ function blur(ctx,op,canvas) {
 }
 
 export function createPainter(width,height) {
+  const {createCanvas,GlobalFonts,ImageData} = canvasBinding();
+  let plane;
   const canvas = createCanvas(width,height);
   const ctx = canvas.getContext('2d');
   const image = imageCache();
@@ -158,7 +161,11 @@ export function createPainter(width,height) {
           case 'img':
           case 'imgmask':
           case 'sprite':
-            picture(ctx,op,image(op.path));
+            if (op.pixels) {
+              plane ??= createCanvas(width,height);
+              plane.getContext('2d').putImageData(new ImageData(op.pixels,width,height),0,0);
+              picture(ctx,op,plane);
+            } else picture(ctx,op,image(op.path));
             break;
           case 'ttftext':
           case 'text': {

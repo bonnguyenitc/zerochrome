@@ -122,6 +122,55 @@ function present(runtime, tr, side, frame, children, both) {
       const transform = slide(direction,progress,entering);
       return h(fill,{style:{...center,transform,...overrides}},content);
     }
+    case 'cube':
+    case 'flip': {
+      if (presentation.unavailable) throw new Error('cube requires npm ci --prefix tools/tsx_compiler/preview');
+      if (!['from-left','from-right','from-top','from-bottom'].includes(direction)) {
+        throw new Error('Unknown '+presentation.kind+' direction '+direction);
+      }
+      const flip = presentation.kind==='flip';
+      const outer = flip ? (entering ? options.outerEnterStyle : options.outerExitStyle) : undefined;
+      const inner = flip ? (entering ? options.innerEnterStyle : options.innerExitStyle) : undefined;
+      // The React presenter spreads inner styles after its own rotation.
+      // A user-provided transform replaces that rotation, including culling.
+      if (inner && Object.hasOwn(inner,'transform')) {
+        return h(fill,{style:outer},h(fill,{style:inner},content));
+      }
+      const raw = outer?.perspective ?? options.perspective ?? 1000;
+      const px = typeof raw==='string' && /^\s*[+]?(?:\d+\.?\d*|\.\d+)px\s*$/i.test(raw);
+      const perspective = px ? parseFloat(raw) : raw;
+      if (perspective!=='none' && !Number.isFinite(perspective)) throw new Error('Perspective must be a finite number of pixels');
+      const face = {kind:presentation.kind,direction,entering,progress,
+        perspective:perspective==='none' ? Infinity : Math.max(1,perspective),
+        showBack:(inner?.backfaceVisibility ?? inner?.WebkitBackfaceVisibility)==='visible'};
+      const style = {position:'absolute',top:0,left:0,width:'100%',height:'100%',
+        display:'flex',flexDirection:'column',...inner};
+      return h(fill,{style:outer},h('rattle-plane',{face,style},content));
+    }
+    case 'pushCut': {
+      const {cutProgress:cut=5/11,outgoingScale=1.04,incomingStartScale=1.04,
+        incomingEndScale=1.07,transformOrigin='50% 50%',flashColor='#f5f2ed',
+        flashOpacity=0.2,flashFrames=2} = options;
+      const clamp = n=>Math.max(0,Math.min(1,n));
+      // Accelerate into the cut and ease out from the incoming zoom. Keep
+      // the concealed scene mounted so its frame, audio and hooks still run.
+      const remaining = clamp((1-progress)/(1-cut));
+      const scale = entering
+        ? incomingEndScale+(incomingStartScale-incomingEndScale)*remaining**2
+        : 1+(outgoingScale-1)*clamp(progress/cut)**2;
+      const sinceCut = (progress-cut)*tr.length;
+      // Remotion 4.0.551 keeps the outgoing artwork under transparent pixels
+      // for the overlap. flashFrames is the incoming tail only. Set
+      // flashOpacity to zero to also suppress the one-frame lead-in.
+      const flash = flashOpacity*(entering
+        ? (flashFrames===0 ? 0 : clamp(1-sinceCut/flashFrames))
+        : clamp(1+sinceCut));
+      const outer = entering ? options.outerEnterStyle : options.outerExitStyle;
+      const inner = entering ? options.innerEnterStyle : options.innerExitStyle;
+      return h(fill,{style:{opacity:entering && progress<cut ? 0 : 1,overflow:'hidden',...outer}},
+        h(fill,{style:{transform:'scale('+scale+')',transformOrigin,...inner}},content),
+        flash>0 ? h(fill,{style:{backgroundColor:flashColor,opacity:flash}}) : null);
+    }
     case 'iris':
     case 'clockWipe': {
       const {width,height} = options;

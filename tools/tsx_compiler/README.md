@@ -79,7 +79,8 @@ node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
   It reports missing exports and fails for mismatched package versions. The
   `presentations` section compares the installed transitions package's export
   map with the actual TSX loader. It lists direct implementations, approximations
-  such as flip to fade, and missing imports separately.
+  and missing imports separately. Check `requiresSkia` for effects that use
+  the optional preview bindings. Run the report in the environment you render in.
   Add `-- --latest` to check the npm registry for a newer release without installing it.
   A matching export name alone says nothing about visual accuracy or supported props.
 * After installing `preview`, run `npm run check:remotion` for the compiler,
@@ -129,8 +130,8 @@ npm test --prefix preview
 
 `preview` shares the compiler's TSX execution, layout, media clocks, image assets
 and audio windows. It draws the resulting frames on a CPU Skia canvas with
-`@napi-rs/canvas`. This package has a separate lockfile and is loaded only by
-the preview command. It requires a platform supported by its native bindings.
+`@napi-rs/canvas`. This package has a separate lockfile. Previews and 3D
+transitions require a platform supported by its native bindings.
 Use FFmpeg with libx264 and AAC for MP4, or libvpx-vp9 and libopus for WebM.
 
 From the repository root, the unified CLI accepts the output path as its second
@@ -143,7 +144,10 @@ packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Signal.tsx 
 Ranges are end-exclusive. Audio starts relative to the selected range, including
 trimmed clips and delayed tracks. Video is streamed to FFmpeg, then checked for
 size, frame count and audio before replacing an existing output. The JSON result
-identifies this backend as `skia-preview`.
+identifies this backend as `skia-preview`. PNG results include both the file
+digest (`png_sha256`) and a digest of the uncompressed, straight RGBA pixels
+(`raw_sha256`). A `<Still>` can be sampled at any nonnegative safe frame index
+with a representable end. Movies stay within the resolved composition range.
 
 Skia text metrics, sampling, blur, glow and antialiasing may differ from Rattle.
 Skia uses local font paths, including Windows drive paths. On macOS the CLI
@@ -155,9 +159,12 @@ larger than 256 MiB. Native `still` and `render` commands require the Linux engi
 
 [Aperture.tsx](fixtures/Aperture.tsx) animates three dials. At frame 54 a
 clock wipe starts. At frame 108 an iris opens. Each reveal takes 18 frames.
+Pass `--props '{"variant":"push"}'` for a push cut that zooms around the
+center of the dial and flashes at frame 63. Pass `--props '{"variant":"3d"}'`
+to see a cube followed by a vertical flip.
 
 The preview tests compare Remotion's canvas presentations with compiled frames
-for fades, clock wipes, irises, four slide directions and eight wipe directions. They check
+for fades, push cuts, clock wipes, irises, four slide directions and eight wipe directions. They check
 nine points per transition, allowing two levels per color channel and excluding
 partially covered clip edges. Each frame must include at least 97% of its pixels.
 These two-color scenes isolate coverage and timing. They do not establish
@@ -217,9 +224,13 @@ node tools/tsx_compiler/cli.mjs ir          <entry.tsx> --comp <id> [--frame N] 
 Extra flags: `--rattle-bin <path>` (default `build/remotion-rattle`), `--asset-root <dir>`
 (default `/` because compiler-generated asset paths are absolute), `--scene-out <file.rscene>`,
 `--cache-dir <dir>` (asset cache, default `tools/tsx_compiler/.cache/assets`).
-`--frames A-B` is `[A, B)` end-exclusive. `--concurrency N` splits the frame range into
-contiguous chunks rendered by parallel Rattle processes, then streams raw RGB to one ffmpeg
-encoder; each frame is independent so output pixels are identical for any concurrency.
+`--frames A-B` is `[A, B)` end-exclusive. `--concurrency N` allows up to N native
+workers. Image-heavy movies split into smaller batches to keep the estimated
+image cache within 256 MiB across workers, or one whole frame if it exceeds
+that target. This estimate covers image files and decoded QOI buffers, excluding
+the renderer's other allocations. A single FFmpeg process reads the raw chunks
+in order. With multiple chunks, `--scene-out movie.rscene` saves numbered
+scenes such as `movie.0.rscene` and `movie.1.rscene`.
 
 Supported entry idioms:
 
@@ -363,7 +374,27 @@ Extended Remotion ecosystem surface (resolved by the loader, zero browser):
     expands a circle from the center. Pass the dimensions from `useVideoConfig()`.
     Transparent pixels reveal the previous scene. Both support independent inner
     and outer styles for entering and exiting layers.
-  - `none()` draws both layers. `flip()` falls back to a fade with a warning.
+  - [`pushCut()`](https://www.remotion.dev/docs/transitions/presentations/push-cut)
+    supports the cut point, outgoing and incoming zooms, transform origin,
+    flash color, opacity and duration, and separate inner and outer styles.
+    During the overlap, transparent parts of the incoming scene reveal the
+    outgoing scene. As in Remotion 4.0.551, `flashFrames: 0` removes the
+    incoming tail. Use `flashOpacity: 0` to disable the entire flash.
+  - `none()` draws both layers.
+  - [`flip()`](https://www.remotion.dev/docs/transitions/presentations/flip)
+    and [`cube()`](https://www.remotion.dev/docs/transitions/presentations/cube)
+    rotate scenes in all four directions with configurable perspective. Flip
+    supports plain pixel lengths, a custom pivot, and 2D transform overrides
+    that replace the default rotation. Install
+    the optional preview dependencies for both the preview and native paths.
+    Without them, flip keeps its previous fade fallback and warns. Cube reports
+    the missing dependency. Projected scenes use Skia for the source textures,
+    including text. CPU sampling blends premultiplied colors and discards
+    back faces. The preview keeps pixels in memory. Rattle receives ordinary
+    QOI images, which can consume substantial cache space for longer transitions.
+    Use axis-aligned parents, layers supported by Skia and frames and faces of at most
+    16,777,216 pixels. The reference tests check geometry using the values
+    Remotion sends to WebGL. They do not compare live GPU antialiasing or drivers.
 
 JSX elements: `div span p h1..h6 button label section header footer main ul ol li` etc. are
 layout containers; an element whose children are only text becomes a measured text leaf.
@@ -394,7 +425,10 @@ Pure-whitespace text nodes between elements are dropped.
 * **Borders**: uniform rounded borders are emulated as outer border-coloured shape + inner
   background/parent-bg shape; non-uniform widths use edge rects.
 * **Transforms**: `translate(X/Y/%)`, `scale(X/Y)`, `rotate(deg/rad/turn)` composed as 2D
-  affine matrices around the element centre (children inherit the accumulated matrix).
+  affine matrices. Children inherit the accumulated matrix. Scale and rotation
+  use the element center by default. Set `transformOrigin` with keywords,
+  percentages or pixel offsets such as `'bottom left'`, `'25% 80%'` or `'40px 32px'`.
+  A third length has no effect on 2D transforms. Unsupported origins warn and use the center.
   - `<Img>` with rotation/scale → `SPRITE` (native rotated/scaled QOI sprite).
   - Thin rotated boxes (lines/dots) → chain of circles along the rotated axis.
   - Large rotated boxes: axis-aligned rectangle at the transformed centre (warning).
@@ -440,12 +474,14 @@ it into `.rscene` text; `buildFrameRscene()` concatenates `CONFIG` + `RENDER raw
 |---|---|
 | `zod` | the real `zod@3` npm package (`safeParse`/`parse`/`z.object`/`z.string`/`z.number`/`z.enum`/`z.array`/`.default()`/`.optional()`/`.refine()` … all real) |
 | `@remotion/zod-types` | `zColor()` → `z.string().refine(parseColor, {message:'Invalid color'})` tagged for `format:"color"` (`#hex`, `rgb()/rgba()`, `hsl()/hsla()`, CSS named colours); `zTextarea()` → `z.string()`; `zMatrix()` → `z.array(z.number())` |
-| `@remotion/layout-utils` | `measureText` (object or positional; mirrors Rattle vfont metric at integer `size_px`), `fitText({text, withinWidth|maxWidth, maxFontSize|size})` → largest integer font size fitting (returns a `Number` object carrying `.fontSize`, so `const fs = fitText(...)` and `const { fontSize } = fitText(...)` both work), `fitTextOnNLines({text, maxLines|lines|numberOfLines, maxBoxWidth|withinWidth|maxWidth, maxFontSize|size})` → `{fontSize, lines}` (greedy wrap), `fillTextBox({maxBoxWidth, maxLines})` → `{add(word) -> {exceedsBox, newLine}}` |
-| `@remotion/transitions` (+ `/fade`, `/slide`, `/wipe`, `/none`, `/flip`, `/clock-wipe`, `/iris`) | `TransitionSeries` (+ `.Sequence`, `.Transition`, `.Overlay`), `useTransitionProgress`, `linearTiming`, `springTiming`, `fade`, `slide`, `wipe`, `none`, `clockWipe`, `iris`, `flip`→fade |
+| `@remotion/layout-utils` | `measureText` (object or positional; uses the selected font at integer `size_px`), `fitText({text, withinWidth|maxWidth, maxFontSize|size})` → largest integer font size fitting (returns a `Number` object carrying `.fontSize`, so `const fs = fitText(...)` and `const { fontSize } = fitText(...)` both work), `fitTextOnNLines({text, maxLines|lines|numberOfLines, maxBoxWidth|withinWidth|maxWidth, maxFontSize|size})` → `{fontSize, lines}` (greedy wrap), `fillTextBox({maxBoxWidth, maxLines})` → `{add(word) -> {exceedsBox, newLine}}` |
+| `@remotion/transitions` (+ `/fade`, `/slide`, `/wipe`, `/none`, `/flip`, `/cube`, `/clock-wipe`, `/iris`, `/push-cut`) | `TransitionSeries` (+ `.Sequence`, `.Transition`, `.Overlay`), `useTransitionProgress`, `linearTiming`, `springTiming`, `fade`, `slide`, `wipe`, `none`, `clockWipe`, `iris`, `pushCut`, `flip`, `cube` |
 
-Font sizes are rounded to Rattle's integer `size_px` by both the layout pass and the
-measurement helpers, so `fitText`/`fitTextOnNLines` guarantees `measuredWidth <= target`
-against the actually rasterized glyphs.
+Pass the same `fontFamily` and `fontWeight` to the layout helpers and the rendered
+element. The helpers use the renderer's regular or bold sans/mono font metrics
+at integer pixel sizes. With no family or weight, or with TrueType disabled,
+they use the built-in vector metrics. The fit is based on advances. Visible ink
+can differ with rasterization, shaping or glyph overhangs.
 
 ---
 
@@ -601,7 +637,7 @@ stdin:
 - `frameRange` defaults to `[0, durationInFrames)`; must satisfy
   `0 <= start < end <= durationInFrames` (validated against resolved metadata, otherwise
   clean JSON error). Frames stream as raw RGB24 from native Rattle into `ffmpeg -nostdin`
-  (no raw `.rgb24` files on disk; one temp file per concurrency chunk, removed afterwards).
+  through one temporary RGB file per chunk. These files are removed afterwards.
   If the composition has `<Audio>` and `muted` is false, the WAV track is muxed as AAC.
 - `progressFile` (optional): NDJSON lines appended as frames complete:
   `{"renderedFrames":1,"totalFrames":N}` … (first frame, then every ~`max(1, N/20)` frames)
@@ -619,7 +655,15 @@ stdin:
 
 ## 8. Tests
 
-`python3 tools/tsx_compiler/test_p2_tsx.py` (run inside `tools/tsx_compiler/`) verifies:
+From the repository root, run `npm run test:preview-fixtures --prefix tools/tsx_compiler`
+after installing the compiler and preview packages. This requires Python 3 with
+Pillow, FFmpeg and ffprobe. It runs both fixture suites in `--preview` mode,
+including pixel, timeline, props, schema, metadata, delay and determinism checks.
+The scripts print their temporary output and JSON summary paths. The default
+commands below also test native video, audio, the SDK render and cancellation
+paths, and Tier B. Those require the Linux renderer and a system browser.
+
+`python3 tools/tsx_compiler/test_p2_tsx.py` verifies:
 composition discovery (20 comps + folders), validate/line-number errors, all 20 fills
 rendered at 2 frames via Tier A → Rattle, deterministic SHA-256 repeats, pixel/semantic
 checks (frame difference, freeze, loop period, negative `from`, `--props` override, PNG→QOI

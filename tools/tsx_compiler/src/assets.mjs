@@ -100,6 +100,23 @@ function run(bin, args, opts = {}) {
   return res;
 }
 
+// Rattle's DSL allocates one cache slot per layer, even for repeated paths.
+// QOI slots retain both the encoded file and the decoded RGBA plane.
+export function nativeImageBytes(ops, sizes) {
+  let bytes = 0;
+  for (const op of ops) {
+    if (!['img','imgmask','sprite'].includes(op.type)) continue;
+    const file = op.path;
+    if (!sizes.has(file)) {
+      const raw = fs.statSync(file).size;
+      const image = file.toLowerCase().endsWith('.qoi') ? probeImageSize(file) : null;
+      sizes.set(file,raw + (image ? image.width*image.height*4 : 0));
+    }
+    bytes += sizes.get(file);
+  }
+  return bytes;
+}
+
 export function probeImageSize(absPath) {
   const lower = absPath.toLowerCase();
   if (lower.endsWith('.qoi')) {
@@ -359,6 +376,37 @@ export class AssetManager {
     }
     this._imgCache.set(raw, result);
     return result;
+  }
+
+  // Reuse identical results when a projected composition is rendered again.
+  projectedImage(width,height,pixels,inline=false) {
+    const op = {type:'img',x:0,y:0,w:width,h:height,alpha:255};
+    if (!inline) return {...op,path:this.savePlane(width,height,pixels)};
+    // A preview already has the pixels. Only materialize a QOI when a
+    // nested mask or a native IR consumer actually requests its path.
+    let file;
+    Object.defineProperties(op,{
+      pixels:{value:pixels},
+      path:{enumerable:true,get:()=>file ??= this.savePlane(width,height,pixels)},
+    });
+    return op;
+  }
+
+  savePlane(width,height,pixels) {
+    const qoi = encodeQoiRgba(width,height,pixels);
+    const key = crypto.createHash('sha256').update(qoi).digest('hex').slice(0,24);
+    const output = path.join(this.cacheDir,'plane-'+key+'.qoi');
+    if (!fs.existsSync(output)) {
+      const dir = fs.mkdtempSync(path.join(this.cacheDir,'plane-'));
+      try {
+        const staged = path.join(dir,'layer.qoi');
+        fs.writeFileSync(staged,qoi);
+        fs.renameSync(staged,output);
+      } finally {
+        fs.rmSync(dir,{recursive:true,force:true});
+      }
+    }
+    return output;
   }
 
   // Multiple native IMG directives each retain a full decoded image.

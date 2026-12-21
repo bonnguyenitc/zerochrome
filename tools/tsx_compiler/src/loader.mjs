@@ -20,6 +20,7 @@ import { createRuntime, TRANSITION_MARKERS } from './runtime.mjs';
 import { createLayoutUtilsShim } from './layout_utils.mjs';
 import { createMediaUtilsShim } from './audio_reactive.mjs';
 import { parseColor } from './color.mjs';
+import { canvasAvailable } from '../preview/binding.mjs';
 
 const nodeRequire = createRequire(import.meta.url);
 // Keep the package allowlist explicit. Only these modules can be consumed
@@ -126,7 +127,7 @@ export function transpileTsx(source, fileName) {
 
 // Build a fresh table per session so composition code cannot change another
 // composition's imports. The compatibility report inspects this same table.
-export function createPresentationModules() {
+export function createPresentationModules(canProject = canvasAvailable) {
   const makePresentation = (kind, props = {}, approximatedWith) => ({
     __presentation: true,
     kind,
@@ -138,10 +139,15 @@ export function createPresentationModules() {
   const slide = (props = {}) => makePresentation('slide', { direction: 'from-left', ...props });
   const wipe = (props = {}) => makePresentation('wipe', { direction: 'from-left', ...props });
   const none = () => makePresentation('none');
-  const flip = () => makePresentation('fade', {}, 'flip approximated as fade');
+  const flip = (props = {}) => canProject()
+    ? {...makePresentation('flip',props),requiresSkia:true}
+    : makePresentation('fade',{},'flip approximated as fade. Install the optional preview dependencies for 3D projection.');
+  const cube = (props = {}) => ({...makePresentation('cube',props),requiresSkia:true,unavailable:!canProject()});
   const clockWipe = props => makePresentation('clockWipe',props);
   const iris = props => makePresentation('iris',props);
-  const byName = {fade,slide,wipe,none,flip,clockWipe,iris};
+  // Use the pinned package for the same option validation as the editor.
+  const pushCut = props => makePresentation('pushCut',nodeRequire('@remotion/transitions/push-cut').pushCut(props).props);
+  const byName = {fade,slide,wipe,none,flip,clockWipe,iris,pushCut,cube};
   const subpaths = Object.create(null);
   for (const [name,factory] of Object.entries(byName)) {
     const id = name.replace(/[A-Z]/g,letter=>'-'+letter.toLowerCase());
@@ -214,7 +220,7 @@ export function createLoader(opts = {}) {
     return _zodTypesShim;
   }
 
-  const layoutUtilsShim = createLayoutUtilsShim();
+  const layoutUtilsShim = createLayoutUtilsShim(opts.fontRegistry);
   const mediaUtilsShim = createMediaUtilsShim({ runtime, entryDir, publicDir });
   Object.assign(runtime.Remotion, {
     useAudioData: mediaUtilsShim.useAudioData,

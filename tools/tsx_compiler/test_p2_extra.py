@@ -14,16 +14,19 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageStat
+from fixture_checks import check_dependencies, pixels
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE / "fixtures" / "Root.tsx"
 EXTRA = HERE / "fixtures_p2_extra" / "RootExtra.tsx"
 BRIDGE = HERE / "src" / "sdk_bridge_cli.mjs"
-OUT = Path("/tmp/tsx_compiler_extra_test_out")
+OUT = Path(tempfile.mkdtemp(prefix="zc-extra-"))
+PREVIEW = __name__ == "__main__" and sys.argv[1:] == ["--preview"]
 NODE = shutil.which("node") or "/opt/nvm/current/bin/node"
 
 EXPECTED_EXTRA = {
@@ -73,8 +76,6 @@ def check(name, cond, detail=""):
 
 
 def setup():
-    if OUT.exists():
-        shutil.rmtree(OUT)
     (OUT / "stills").mkdir(parents=True)
     (OUT / "mp4").mkdir(parents=True)
     (OUT / "bridge").mkdir(parents=True)
@@ -88,6 +89,7 @@ def setup():
         p.write_text(f"#!/bin/sh\necho \"{name} $@\" >> {marker}\nexit 127\n")
         p.chmod(0o755)
     env = os.environ.copy()
+    env["TMPDIR"] = env["TMP"] = env["TEMP"] = str(OUT)
     env["PATH"] = str(decoy) + ":" + env.get("PATH", "")
     return env, marker
 
@@ -109,6 +111,8 @@ def run_cmd(args, timeout=240, cwd=None, env=None, input_text=None):
 
 
 def cli(args, timeout=240):
+    if PREVIEW and args[0] in ("still", "render"):
+        args = ["preview", *args[1:]]
     return run_cmd([NODE, str(HERE / "cli.mjs")] + [str(a) for a in args], timeout=timeout)
 
 
@@ -150,7 +154,7 @@ def load_rgb(path):
 def count_pred(im, box, pred):
     crop = im.crop(box) if box else im
     n = 0
-    for p in crop.getdata():
+    for p in pixels(crop):
         if pred(p[0], p[1], p[2]):
             n += 1
     return n
@@ -202,7 +206,7 @@ def diff_count(a, b, box=None):
         a = a.crop(box)
         b = b.crop(box)
     d = ImageChops.difference(a, b)
-    return sum(1 for p in d.getdata() if max(p) > 8)
+    return sum(1 for p in pixels(d) if max(p) > 8)
 
 
 def sha256_file(path):
@@ -306,7 +310,7 @@ def test_unit_shims():
         '''import React from "react";
 import { AbsoluteFill, Composition, Easing, interpolateColors } from "remotion";
 import { measureText, fitText, fitTextOnNLines, fillTextBox } from "@remotion/layout-utils";
-import { linearTiming, springTiming, fade, slide, wipe, none, flip, clockWipe } from "@remotion/transitions";
+import { linearTiming, springTiming, fade, slide, wipe, none, flip, cube, clockWipe, iris, pushCut } from "@remotion/transitions";
 import { z } from "zod";
 import { zColor, zTextarea, zMatrix } from "@remotion/zod-types";
 
@@ -363,7 +367,11 @@ assert(st.getProgress({ frame: 30, fps: 30 }) > 0.8, "springTiming_progress", St
 assert(springTiming({ durationInFrames: 12 }).getDurationInFrames({ fps: 30 }) === 12, "springTiming_durationInFrames");
 assert(fade().kind === "fade" && slide({ direction: "from-right" }).kind === "slide" && slide({ direction: "from-right" }).direction === "from-right", "presentations");
 assert(wipe({ direction: "from-top" }).kind === "wipe" && none().kind === "none", "presentations2");
-assert(String(flip().approximatedWith).includes("flip") && String(clockWipe().approximatedWith).includes("clockWipe"), "presentations_fallback");
+const size = {width:320, height:180};
+assert(clockWipe(size).kind === "clockWipe" && iris(size).kind === "iris" && pushCut().kind === "pushCut", "direct_presentations");
+const face = cube({direction:"from-left"});
+assert(face.unavailable ? (flip().kind === "fade" && String(flip().approximatedWith).includes("flip"))
+  : (face.kind === "cube" && flip().kind === "flip"), "projection_or_explicit_fallback");
 
 // --- interpolateColors ------------------------------------------------------
 const c0 = interpolateColors(0, [0, 40], ["#ff0000", "#0000ff"]);
@@ -413,7 +421,7 @@ def test_transition_fade():
     imgs = {}
     for f in (5, 25, 45):
         res, info, p = render_still("TSXTransitionFade", f, f"fade_f{f}.png")
-        if not (res.returncode == 0 and info and info.get("ok") and info.get("warnings") == [] and info.get("stderr") == ""):
+        if not (res.returncode == 0 and info and info.get("ok") and info.get("warnings") == [] and (res.stderr if PREVIEW else info.get("stderr")) == ""):
             check(f"fade: frame {f} renders cleanly", False, (res.stderr or res.stdout)[:250])
             return
         imgs[f] = load_rgb(p)
@@ -863,13 +871,9 @@ def test_final_checks():
             if pat in low:
                 offenders.append(f"{f.name}:{pat}")
     check("static: Tier A source (src/*.mjs + cli.mjs) has zero browser code refs", not offenders, str(offenders))
-    pkg = json.loads((HERE / "package.json").read_text())
-    deps = set(pkg.get("dependencies", {})) | set(pkg.get("optionalDependencies", {}))
-    check("static: deps = typescript, yoga-layout, remotion, zod (optionalDependencies)", deps == {"typescript", "yoga-layout", "remotion", "zod"}, str(deps))
-    check("static: original dependencies map untouched (3 pkgs) for prior test suite", set(pkg.get("dependencies", {})) == {"typescript", "yoga-layout", "remotion"})
-    # no stray tmp render dirs from our runs
-    tmp_dirs = [p.name for p in Path("/tmp").glob("rattle-tsx-render-*")]
-    check("cleanup: no leftover /tmp/rattle-tsx-render-* directories", len(tmp_dirs) == 0, str(tmp_dirs[:5]))
+    check_dependencies(HERE, check)
+    tmp_dirs = [p.name for p in OUT.rglob("*") if p.is_dir() and p.name.startswith(("rattle-tsx-render-", ".zerochrome-render-"))]
+    check("cleanup: no leftover render directories", len(tmp_dirs) == 0, str(tmp_dirs[:5]))
 
 
 def main():
@@ -886,8 +890,11 @@ def main():
     test_still_card()
     test_delay_media()
     test_bridge_compositions()
-    test_bridge_render_media()
-    test_bridge_cancel()
+    if PREVIEW:
+        print("Preview fixture run excludes the native SDK media and cancellation tests.")
+    else:
+        test_bridge_render_media()
+        test_bridge_cancel()
     test_final_checks()
     passed = sum(1 for r in RESULTS if r["ok"])
     failed = len(RESULTS) - passed

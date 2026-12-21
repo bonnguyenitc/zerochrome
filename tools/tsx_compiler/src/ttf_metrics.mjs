@@ -320,6 +320,7 @@ export function createFontRegistry(options = {}) {
   const loadedByPath = new Map();
   const slotFonts = [null, null, null, null];
   const uniqueDecls = [];
+  const hostDecls = [];
   let nextSlotId = 0;
 
   for (let i = 0; i < specs.length; i++) {
@@ -335,6 +336,7 @@ export function createFontRegistry(options = {}) {
       loadedByPath.set(real, font);
       slotFonts[i] = font;
       uniqueDecls.push({ id: font.id, path: font.rscenePath });
+      hostDecls.push({ id: font.id, path: font.path });
       nextSlotId++;
     } catch {
       /* skip unsupported/missing font */
@@ -369,6 +371,6 @@ export function createFontRegistry(options = {}) {
     mono,
     monoBold,
     resolveFont,
-    declarations: () => uniqueDecls,
+    declarations: ({host = false} = {}) => host ? hostDecls : uniqueDecls,
   };
 }
