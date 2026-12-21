@@ -81,6 +81,17 @@ packages/cli/bin/remotion-rattle render examples/flagship/ChromiumKillerShowcase
 
 ## Checks without a native build
 
+After installing both packages above, run the compiler, pixel and audio tests and
+compare the pinned release with npm. Omit `-- --latest` to work offline.
+
+```bash
+npm run check:remotion --prefix tools/tsx_compiler -- --latest
+```
+
+The report separates direct transition support, fallbacks and missing imports.
+The release check fails on version drift. Known feature gaps remain visible in
+the report even when the tests pass.
+
 Run `./scripts/check-portable.sh` with Bash, Python 3, FFmpeg (libx264 and AAC) and FFprobe. The CLI tests use a mock engine and real media tools. The script also checks the composition registry and runs synthetic frame-parity tests with and without Python optimization. Install `jsonschema` to enable the optional schema validation.
 
 ```bash

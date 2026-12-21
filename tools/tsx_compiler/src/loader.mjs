@@ -124,6 +124,32 @@ export function transpileTsx(source, fileName) {
   return { code: result.outputText, diagnostics };
 }
 
+// Build a fresh table per session so composition code cannot change another
+// composition's imports. The compatibility report inspects this same table.
+export function createPresentationModules() {
+  const makePresentation = (kind, props = {}, approximatedWith) => ({
+    __presentation: true,
+    kind,
+    props,
+    direction: props.direction,
+    ...(approximatedWith ? { approximatedWith } : {}),
+  });
+  const fade = (props = {}) => makePresentation('fade', props);
+  const slide = (props = {}) => makePresentation('slide', { direction: 'from-left', ...props });
+  const wipe = (props = {}) => makePresentation('wipe', { direction: 'from-left', ...props });
+  const none = () => makePresentation('none');
+  const flip = () => makePresentation('fade', {}, 'flip approximated as fade');
+  const clockWipe = props => makePresentation('clockWipe',props);
+  const iris = props => makePresentation('iris',props);
+  const byName = {fade,slide,wipe,none,flip,clockWipe,iris};
+  const subpaths = Object.create(null);
+  for (const [name,factory] of Object.entries(byName)) {
+    const id = name.replace(/[A-Z]/g,letter=>'-'+letter.toLowerCase());
+    subpaths[id] = {[name]:factory,default:factory,__esModule:true};
+  }
+  return {subpaths,byName};
+}
+
 export function createLoader(opts = {}) {
   const entryPath = path.resolve(opts.entryPath);
   const entryDir = path.dirname(entryPath);
@@ -202,49 +228,21 @@ export function createLoader(opts = {}) {
 
   // "@remotion/transitions"
   const {linearTiming, springTiming} = nodeRequire('@remotion/transitions');
-  const makePresentation = (kind, props = {}, approximatedWith) => ({
-    __presentation: true,
-    kind,
-    props,
-    direction: props.direction,
-    ...(approximatedWith ? { approximatedWith } : {}),
-  });
-  const fade = (props = {}) => makePresentation('fade', props);
-  const slide = (props = {}) => makePresentation('slide', { direction: 'from-left', ...props });
-  const wipe = (props = {}) => makePresentation('wipe', { direction: 'from-left', ...props });
-  const none = () => makePresentation('none');
-  const flip = () => makePresentation('fade', {}, 'flip approximated as fade');
-  const clockWipe = props => makePresentation('clockWipe',props);
-  const iris = props => makePresentation('iris',props);
+  const {subpaths:TRANSITION_SUBPATHS,byName} = createPresentationModules();
   const TransitionSeries = TRANSITION_MARKERS.TransitionSeries;
   const transitionsShim = {
     TransitionSeries,
     linearTiming,
     springTiming,
-    fade,
-    slide,
-    wipe,
-    none,
-    flip,
-    clockWipe,
-    iris,
+    ...byName,
     useTransitionProgress: () => {
       const entering = runtime.React.useContext(runtime.transitionContexts.entering);
       const exiting = runtime.React.useContext(runtime.transitionContexts.exiting);
       return {isInTransitionSeries:entering != null || exiting != null,
         entering:entering ?? 1, exiting:exiting ?? 0};
     },
-    default: { TransitionSeries, linearTiming, springTiming, fade, slide, wipe, none, flip, clockWipe, iris },
+    default: {TransitionSeries,linearTiming,springTiming,...byName},
     __esModule: true,
-  };
-  const TRANSITION_SUBPATHS = {
-    fade: { fade, default: fade, __esModule: true },
-    slide: { slide, default: slide, __esModule: true },
-    wipe: { wipe, default: wipe, __esModule: true },
-    none: { none, default: none, __esModule: true },
-    flip: { flip, default: flip, __esModule: true },
-    'clock-wipe': { clockWipe, default: clockWipe, __esModule: true },
-    iris: { iris, default: iris, __esModule: true },
   };
 
   const jsxRuntime = {
