@@ -810,10 +810,10 @@ export function layoutHostTree(hostNodes, opts) {
 
     if (!node.captured && needsEffectLayer(node)) {
       if (!(geom.bbox.w>0 && geom.bbox.h>0)) return;
-      const capture = (source,pad,density)=>{
+      const capture = (source,pad,density,w,h)=>{
         if (!geom.axisAligned || M.a<0 || M.d<0) throw new Error('Canvas effects require an axis-aligned parent');
         const first = ops.length;
-        const local = {...node,captured:true,style:{...style,opacity:1,transform:null,position:'static',left:0,top:0}};
+        const local = {...node,w,h,captured:true,style:{...style,opacity:1,transform:null,position:'static',left:0,top:0}};
         emitNode(local,{a:density,b:0,c:0,d:density,e:(pad-node.x)*density,f:(pad-node.y)*density},1,bgCtx,source);
         return ops.splice(first);
       };

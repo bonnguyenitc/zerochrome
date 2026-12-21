@@ -417,8 +417,12 @@ export function createRuntime(opts = {}) {
     if (![width,height].every(v=>Number.isFinite(v) && v>0)) throw new Error('HtmlInCanvas requires positive width and height');
     if (!(Number.isFinite(pixelDensity) && pixelDensity>0)) throw new Error('HtmlInCanvas requires a positive pixelDensity');
     if (!(Number.isFinite(growBounds) && growBounds>=0)) throw new Error('HtmlInCanvas requires non-negative growBounds');
+    // The element participates in normal layout at the CSS size. Lay out
+    // its children separately at the requested capture resolution.
+    const content = createElement('div',{style:{position:'absolute',left:0,top:0,width,height}},children);
     const layer = createElement('rattle-capture',{effects,effectsOutputSize,pixelDensity,growBounds,
-      cropLeft,cropRight,cropTop,cropBottom,onPaint,onInit,className,style:{...ABSOLUTE_FILL_STYLE,width,height,...style}},children);
+      captureWidth:width,captureHeight:height,cropLeft,cropRight,cropTop,cropBottom,
+      onPaint,onInit,className,style:{width,height,...style}},content);
     return createElement(SequenceMarker,{from,durationInFrames,loop,loopBehavior,playbackRate,trimBefore,freeze,layout:'none'},layer);
   }
   // The browser feature probes stay truthful. Capturing a Tier A subtree

@@ -6,6 +6,7 @@ import {createRequire} from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import {after,test} from 'node:test';
+import {Internals} from 'remotion';
 import {createSession} from '../src/compiler.mjs';
 import {previewDefaults} from '../preview/render.mjs';
 import {createPainter} from '../preview/paint.mjs';
@@ -182,4 +183,25 @@ test('the root package and subpaths expose options, schemas and upstream validat
   assert.throws(()=>effectModule('@remotion/effects/blur').blur({radius:NaN}),/radius/);
   assert.throws(()=>effectModule('@remotion/effects/absent'),/Unsupported effect module/);
   assert.throws(()=>effectModule('@remotion/effects/blur/preview'),/Unsupported effect module/);
+});
+
+test('a padded magnifier keeps its origin at the content corner and restores the chain reader',()=>{
+  const {pixels}=fixture(`
+    import {magnify} from '@remotion/effects/magnify';
+    const Scene=({pad})=><HtmlInCanvas width={56} height={40} growBounds={pad}
+      style={{position:'absolute',left:18,top:12}}
+      effects={[magnify({center:[0,0],magnification:200,size:22,feather:0})]}>
+      <AbsoluteFill style={{backgroundColor:'#112334'}}/>
+      <div style={{position:'absolute',top:0,left:0,width:7,height:7,backgroundColor:'#cc2030'}}/>
+    </HtmlInCanvas>;`);
+  const reader=Internals.getEffectChainLink;
+  const baseline=pixels({pad:0});
+  assert.deepEqual(at(baseline,28,21),[204,32,48,255]);
+  for (const pad of [8,12,0]) {
+    const padded=pixels({pad});
+    assert.equal(Internals.getEffectChainLink,reader);
+    for (let y=14;y<48;y++) for(let x=20;x<72;x++) {
+      assert.deepEqual(at(padded,x,y),at(baseline,x,y),'pad '+pad+' at '+x+','+y);
+    }
+  }
 });

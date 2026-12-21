@@ -26,6 +26,53 @@ function fixture(t,code) {
 }
 const at=(data,x,y)=>[...data.slice((y*96+x)*4,(y*96+x)*4+4)];
 
+test('captures flow in flex rows and size their contents independently of display size',t=>{
+  const {ir,pixels}=fixture(t,`
+    const Scene=()=> <AbsoluteFill style={{flexDirection:'row'}}>
+      <HtmlInCanvas width={24} height={32} style={{width:48,height:64}}
+        onPaint={({element,canvas})=>{
+          if(element.clientWidth!==24||element.clientHeight!==32||canvas.width!==24||canvas.height!==32)
+            throw new Error('logical capture size changed');
+          canvas.getContext('2d').drawElementImage(element,0,0);
+        }}>
+        <Solid width={24} height={32} color="#d74563"/>
+      </HtmlInCanvas>
+      <HtmlInCanvas width={48} height={64}>
+        <AbsoluteFill style={{backgroundColor:'#198569'}}/>
+      </HtmlInCanvas>
+    </AbsoluteFill>;`);
+  const layers=ir().ops.filter(op=>op.type==='img');
+  assert.deepEqual(layers.map(o=>[o.x,o.y,o.w,o.h]),[[0,0,48,64],[48,0,48,64]]);
+  const frame=pixels();
+  assert.deepEqual(at(frame,45,59),[215,69,99,255]);
+  assert.deepEqual(at(frame,50,6),[25,133,105,255]);
+});
+
+test('drawing a source rectangle at a destination point keeps its size',t=>{
+  const {pixels}=fixture(t,`
+    const Scene=()=> <HtmlInCanvas width={96} height={64}
+      onPaint={({elementImage,canvas})=>{
+        canvas.getContext('2d').drawElementImage(elementImage,8,4,10,6,40,24);
+      }}>
+      <Solid width={96} height={64} color="#2c7fa5"/>
+    </HtmlInCanvas>;`);
+  const frame=pixels();
+  assert.deepEqual(at(frame,40,24),[44,127,165,255]);
+  assert.deepEqual(at(frame,49,29),[44,127,165,255]);
+  assert.deepEqual(at(frame,50,29),[0,0,0,255]);
+  assert.deepEqual(at(frame,49,30),[0,0,0,255]);
+});
+
+test('a disabled chain preserves overflowing children of a zero-height parent',t=>{
+  const {pixels}=fixture(t,`
+    const ignored=createEffect({type:'test.ignore',label:'Ignore',backend:'2d',schema:{},
+      calculateKey:()=>'',validateParams:()=>{},setup:()=>{},cleanup:()=>{},apply:()=>{}});
+    const Scene=()=> <div style={{height:0}} effects={[ignored({disabled:true})]}>
+      <div style={{position:'absolute',width:28,height:22,backgroundColor:'#c70d8a'}}/>
+    </div>;`);
+  assert.deepEqual(at(pixels(),18,13),[199,13,138,255]);
+});
+
 test('a cropped first layer keeps its own background inside the crop',t=>{
   const {ir,pixels}=fixture(t,`
     const Scene=()=> <AbsoluteFill cropLeft={0.5} style={{backgroundColor:'#df515f'}}/>;`);
@@ -76,7 +123,7 @@ test('custom paint precedes custom 2D effects, obeys local clocks and cleans up 
     });
     const Child=()=> <Solid width={48} height={32} color={R.useCurrentFrame()===0?'#f70340':'#4422aa'}/>;
     const Scene=()=> <HtmlInCanvas width={48} height={32} from={2} durationInFrames={4}
-      style={{left:12,top:10}} pixelDensity={2} effects={[addBlock({color:'#10af42'})]}
+      style={{position:'absolute',left:12,top:10}} pixelDensity={2} effects={[addBlock({color:'#10af42'})]}
       onInit={()=>{if(live)throw new Error('leaked init');live++;return ()=>live--}}
       onPaint={({canvas,elementImage,element,pixelDensity})=>{
         if(live!==1 || canvas.width!==96 || pixelDensity!==2 || element.clientWidth!==48)throw new Error('paint setup');
@@ -109,7 +156,7 @@ test('growBounds makes room around the content without moving it, and crop prese
         state.fillRect(0,0,width,height);
         state.drawImage(source,0,0);
       }});
-    const Scene=()=> <HtmlInCanvas width={32} height={16} growBounds={8} style={{left:20,top:18}}
+    const Scene=()=> <HtmlInCanvas width={32} height={16} growBounds={8} style={{position:'absolute',left:20,top:18}}
       effectsOutputSize={{width:16,height:8}} effects={[expand()]}>
       <Solid width={32} height={16} color="#abc123" cropLeft={0.5}/>
     </HtmlInCanvas>;`);

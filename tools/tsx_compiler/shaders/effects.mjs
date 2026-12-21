@@ -79,6 +79,23 @@ function withCanvasFactory(run) {
   }
 }
 
+// Remotion's single-pass shaders query their canvas for the unpadded
+// content area. Its own chain runner is asynchronous. Supply that same
+// answer for this one synchronous draw, delegating all other queries.
+let effectInternals;
+function withContentRect(target,contentRect,draw) {
+  if (!contentRect.x && !contentRect.y) return draw();
+  effectInternals ??= require(fileURLToPath(import.meta.resolve('remotion'))).Internals;
+  const read = effectInternals.getEffectChainLink;
+  const link = {contentRect,final:true,precise:null,check:null};
+  effectInternals.getEffectChainLink = canvas=>canvas===target ? link : read(canvas);
+  try {
+    return draw();
+  } finally {
+    effectInternals.getEffectChainLink = read;
+  }
+}
+
 function installUploads(gl,ImageBitmap) {
   const upload = gl.texImage2D.bind(gl);
   gl.texImage2D = (...args)=>{
@@ -136,7 +153,8 @@ function effectProgram(canvas,ImageBitmap) {
         if (states.size>=limit) evict(states.keys().next().value);
         states.set(implementation,withCanvasFactory(()=>implementation.setup(canvas)));
       }
-      withCanvasFactory(()=>implementation.apply({...params,target:canvas,state:states.get(implementation),flipSourceY:true}));
+      withCanvasFactory(()=>withContentRect(canvas,params.contentRect,()=>
+        implementation.apply({...params,target:canvas,state:states.get(implementation),flipSourceY:true})));
     },
     cleanup() {
       for (const impl of states.keys()) evict(impl);

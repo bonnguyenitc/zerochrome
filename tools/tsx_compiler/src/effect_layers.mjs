@@ -12,6 +12,7 @@ function customPaint(source,props,width,height) {
   const element = {clientWidth:width,clientHeight:height,style:{}};
   ctx.drawElementImage = (image,...args)=>{
     if (typeof args.at(-1)==='object') args.pop();
+    if (args.length===6) args.push(args[2],args[3]);
     ctx.drawImage(image===element ? source : image,...args);
     return ctx.getTransform();
   };
@@ -30,7 +31,7 @@ function customPaint(source,props,width,height) {
 // A captured layer must keep its own background. Promoting it to the
 // scene background would reveal the original color through cleared pixels.
 export function needsEffectLayer({tag,props:p}) {
-  return tag==='rattle-capture' || (p && (p.effects?.length || p.onCanvasUpdated ||
+  return tag==='rattle-capture' || (p && (p.effects?.some(e=>!e.params.disabled) || p.onCanvasUpdated ||
     (p.cropLeft??0)!==0 || (p.cropRight??0)!==0 || (p.cropTop??0)!==0 || (p.cropBottom??0)!==0));
 }
 
@@ -40,7 +41,7 @@ export function effectLayer(node,geom,{capture,frame,fonts,assets,inlinePlanes,a
   const crop = [p.cropLeft??0,p.cropRight??0,p.cropTop??0,p.cropBottom??0];
   if (!crop.every(n=>Number.isFinite(n) && n>=0 && n<=1)) throw new Error('Canvas crop values must be ratios between 0 and 1');
   if (node.tag!=='rattle-capture' && !effects.length && !p.onCanvasUpdated && !crop.some(Boolean)) return null;
-  const {w,h} = node;
+  const w = p.captureWidth ?? node.w, h = p.captureHeight ?? node.h;
   const pad = p.growBounds ?? 0;
   const density = p.pixelDensity ?? 1;
   const sw = Math.max(1,Math.round((w+2*pad)*density));
@@ -54,7 +55,7 @@ export function effectLayer(node,geom,{capture,frame,fonts,assets,inlinePlanes,a
   const x = pad*width/(w+2*pad), y = pad*height/(h+2*pad);
   const contentRect = {x,y,width:width-2*x,height:height-2*y};
   const source = {width:sw,height:sh,clipStack:[]};
-  const ops = capture(source,pad,density);
+  const ops = capture(source,pad,density,w,h);
   // The layer painter is pooled. Never hand its backing store to a
   // callback which can retain, resize or change the context for later frames.
   const painted = paintLayer(ops,source,frame,fonts,assets);
@@ -79,6 +80,7 @@ export function effectLayer(node,geom,{capture,frame,fonts,assets,inlinePlanes,a
     }
   }
   const op = assets.projectedImage(sw,sh,pixels,inlinePlanes);
-  return Object.assign(op,{x:Math.round(geom.bbox.x-pad*geom.sx),y:Math.round(geom.bbox.y-pad*geom.sy),
-    w:Math.max(1,Math.round(geom.bbox.w+2*pad*geom.sx)),h:Math.max(1,Math.round(geom.bbox.h+2*pad*geom.sy)),alpha});
+  const dx = pad*geom.bbox.w/w, dy = pad*geom.bbox.h/h;
+  return Object.assign(op,{x:Math.round(geom.bbox.x-dx),y:Math.round(geom.bbox.y-dy),
+    w:Math.max(1,Math.round(geom.bbox.w+2*dx)),h:Math.max(1,Math.round(geom.bbox.h+2*dy)),alpha});
 }
