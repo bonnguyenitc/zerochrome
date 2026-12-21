@@ -134,7 +134,8 @@ class RequireParityTests(unittest.TestCase):
 class BenchPerSceneTests(unittest.TestCase):
     FRAME = bytes(range(12))
     FRAMES = (15, 120, 150, 215, 285, 345, 488, 520)
-    RSCENE_TEXT = "CONFIG 2 2 30 60\nBG 0 60 0 0 0 0 0 0\n"
+    # Frames request through 520 (renderer clamps RENDER bounds to duration), so use 540; expected size stays 12.
+    RSCENE_TEXT = "CONFIG 2 2 30 540\nBG 0 540 0 0 0 0 0 0\n"
 
     def setUp(self):
         tmpdir = tempfile.TemporaryDirectory()
@@ -158,7 +159,8 @@ class BenchPerSceneTests(unittest.TestCase):
         self.assertEqual(mock_run.call_count, 16)
 
     def test_first_frame_mismatch_raises_and_stops(self):
-        pairs = [(b"A", b"B")] + [(self.FRAME, self.FRAME)] * 7
+        # Both are 12 bytes with one differing byte (FRAME[-1] is 0x0b vs 0xff), isolating equality from the size check.
+        pairs = [(self.FRAME, self.FRAME[:-1] + b"\xff")] + [(self.FRAME, self.FRAME)] * 7
         with _subprocess_queue_patch(pairs) as mock_run:
             with self.assertRaises(ValueError):
                 mod.bench_per_scene()
@@ -177,6 +179,21 @@ class BenchPerSceneTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mod.bench_per_scene()
             self.assertEqual(mock_run.call_count, 2)
+
+    def test_short_duration_clamps_later_frames_to_empty_and_raises(self):
+        short_tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(short_tmpdir.cleanup)
+        short_scene_path = Path(short_tmpdir.name) / "short_duration.rscene"
+        short_scene_path.write_text("CONFIG 2 2 30 60\nBG 0 60 0 0 0 0 0 0\n")
+        # With a 60-frame duration, frame 15 is valid while frames >= 120 clamp to [60, 60) and return empty stdout with exit 0.
+        # This mirrors the real renderer for out-of-range RENDER raw bounds.
+        pairs = [(self.FRAME, self.FRAME)] + [(b"", b"")] * 7
+        with _subprocess_queue_patch(pairs) as mock_run:
+            with mock.patch.object(mod, "ELEVEN_RSCENE", short_scene_path):
+                with self.assertRaises(ValueError) as ctx:
+                    mod.bench_per_scene()
+            self.assertIn("empty frame", str(ctx.exception))
+            self.assertEqual(mock_run.call_count, 4)
 
 
 class BenchResolutionsTests(unittest.TestCase):
@@ -230,9 +247,10 @@ class BenchResolutionsTests(unittest.TestCase):
             self.assertEqual(mock_run.call_count, 2)
 
     def test_second_resolution_first_pair_mismatch_raises_and_stops(self):
+        # Both 1080p frames are 6,220,800 bytes with one differing byte, isolating equality rather than size.
         pairs = (
             [(F720, F720)] * 5
-            + [(b"A", b"B")]
+            + [(F1080, F1080[:-1] + b"\xff")]
             + [(F1080, F1080)] * 4
             + [(F4K, F4K)] * 5
         )
