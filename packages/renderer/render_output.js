@@ -69,6 +69,10 @@ class RenderOutput {
 
   publish() {
     if (!fs.statSync(this.media).size) throw new Error('Rendered file is empty');
+    // A rename replaces the inode. Carry the previous file's access bits
+    // forward even when the encoder's default mode is more permissive.
+    const previous = fs.statSync(this.target,{throwIfNoEntry:false});
+    if (previous?.isFile()) fs.chmodSync(this.media,previous.mode & 0o777);
     let folder;
     try {
       if (this.entries.length) {

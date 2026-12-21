@@ -178,6 +178,23 @@ test('CLI drains large IR payloads and carries only valid download metadata',t=>
   assert.throws(()=>session.renderSceneIR(0,comp),/downloadBehavior/);
 });
 
+test('replacing a private still or movie preserves its access mode',{skip:process.platform==='win32'},async t=>{
+  const opts = scene(t,timed);
+  const png = path.join(opts.dir,'still.png');
+  for (const [file,mode] of [[opts.out,0o600],[png,0o640]]) {
+    fs.writeFileSync(file,'previous');
+    fs.chmodSync(file,mode);
+  }
+  await renderStill({...opts,outPng:png,frame:8});
+  await renderVideo({...opts,frames:{start:8,end:10}});
+  assert.equal(fs.statSync(opts.out).mode & 0o777,0o600);
+  assert.equal(fs.statSync(png).mode & 0o777,0o640);
+  for (const file of [opts.out,png]) {
+    assert.ok(fs.statSync(file).size>8);
+    assert.equal(fs.statSync(file+'.artifacts').mode & 0o077,0);
+  }
+});
+
 test('invalid staged movies and failed final renames leave no published artifacts',async t=>{
   const opts = scene(t,timed);
   const existing = path.join(opts.dir,'occupied.png');
