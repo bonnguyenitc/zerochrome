@@ -123,6 +123,12 @@ function videoPlan({codec,width,height,pixelFormat,crf}) {
   return {args:[...args,'-threads','4','-pix_fmt',format],format,video:codec==='h265'?'hevc':codec,audio};
 }
 
+// FFmpeg normally chooses random WebM track IDs. Apply this at every
+// final mux, including a second pass that adds an Opus soundtrack.
+function containerArgs(file) {
+  return path.extname(file).toLowerCase()==='.webm' ? ['-fflags','+bitexact'] : [];
+}
+
 function verifyVideo(file,width,height,count,audio,plan) {
   const metadata = JSON.parse(execFileSync('ffprobe',['-v','error','-count_packets','-show_entries',
     'stream=codec_type,codec_name,pix_fmt,nb_read_packets,width,height','-of','json',file],{encoding:'utf8'}));
@@ -139,4 +145,4 @@ function verifyVideo(file,width,height,count,audio,plan) {
   return video.pix_fmt;
 }
 
-module.exports = {availableEncoders,imageType,stillFormat,videoFormat,numeric,scaleFactor,outputSize,imageQuality,videoPlan,verifyVideo};
+module.exports = {availableEncoders,imageType,stillFormat,videoFormat,numeric,scaleFactor,outputSize,imageQuality,videoPlan,containerArgs,verifyVideo};

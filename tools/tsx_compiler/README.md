@@ -94,6 +94,13 @@ node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
   also check the registry. The preview suite uses Python 3 for a unified CLI test
   and renders the first, middle and last frames of the bundled examples with
   host fonts. Known missing APIs are reported without failing the test run.
+* On macOS with Xcode Command Line Tools, `npm run check:mac` runs the
+  export suite and decodes the H.264, HEVC and ProRes fixtures again with
+  AVFoundation. ImageIO checks the format, size and pixels of PNG, JPEG
+  and WebP stills. The video decoder checks eight frames at 24 fps, the color change
+  halfway through the cut and 14,700 samples per channel at 44.1 kHz.
+  FFmpeg with libx264 is required. The suite reports missing optional
+  encoders as skips. Other checks do not require Swift.
 * `npm run test:parity` checks compiled frame operations, shape geometry against
   upstream server-rendered SVG, timing, math and the bundled compositions.
   Media tests generate short local clips, verify decoded pixels and PCM samples,
@@ -209,6 +216,11 @@ selected frames contain tracks and `--muted` is absent.
 - `--scale 0.5` halves both output dimensions after drawing the frame.
   The logical dimensions and thumbnail artifacts stay unchanged.
   Source and output canvases are limited to 33,554,432 pixels each.
+- For Mac apps using AVFoundation, choose H.264 MP4 or ProRes MOV.
+  WebM export and verification use FFmpeg. A Mac can encode WebM even
+  when its system decoder cannot play that container. The exporter asks
+  FFmpeg to use stable track IDs to avoid changes on otherwise identical
+  repeat exports. Encoded bytes can still differ across encoder versions.
 
 ### Shader transitions
 

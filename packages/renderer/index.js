@@ -1232,7 +1232,7 @@ async function stitchFramesToVideo(options) {
   args.push('-r',String(fps),'-frames:v',String(fileNames.length));
   const staged = new RenderOutput(outputLocation);
   try {
-    args.push('-an',staged.media);
+    args.push('-an',...formats.containerArgs(staged.media),staged.media);
     await new Promise((resolve, reject) => {
       const ff = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
       let stderr = '';

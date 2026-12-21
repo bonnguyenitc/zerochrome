@@ -72,6 +72,9 @@ packages/cli/bin/remotion-rattle still tools/tsx_compiler/fixtures/Signal.tsx bu
 
 See [export formats](tools/tsx_compiler/README.md#export-formats) for HEVC,
 AV1 and WebM. The default for `render` and `still` remains native Rattle.
+For local playback in Mac apps, start with H.264 MP4. WebM export works on
+macOS, but Apple's playback framework can reject the file. Use a player
+with WebM support for those exports.
 
 Try the six-second [Aperture demo](tools/tsx_compiler/fixtures/Aperture.tsx) to see
 the dials rotate through a cube transition and a flip on macOS or Linux.
@@ -127,6 +130,11 @@ compare the pinned release with npm. Omit `-- --latest` to work offline.
 ```bash
 npm run check:remotion --prefix tools/tsx_compiler -- --latest
 ```
+
+On a Mac with Xcode Command Line Tools, also run
+`npm run check:mac --prefix tools/tsx_compiler`. This checks exported
+movies with Apple's AVFoundation decoder and stills with ImageIO. It verifies
+frame timing, colors and audio in both channels.
 
 The report separates direct transition support, fallbacks and missing imports.
 The shader tests run automatically when the optional bindings load.
