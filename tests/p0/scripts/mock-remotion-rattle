@@ -13,6 +13,7 @@ Output bytes depend on start, end, full scene text, and referenced asset content
 
 Env fault injection for tests:
   MOCK_FAIL=1        exit 3 with NDJSON error on stderr
+  MOCK_FAIL_AUDIO=1  fail only the scene audio pass
   MOCK_TRUNCATE=1    drop the last output byte (triggers byte mismatch checks)
 """
 
@@ -285,6 +286,8 @@ def main():
     else:
         emit_error(3, "ERR_PARSE", "unsupported mock request", 1, 1)
 
+    if mode == "audio" and os.environ.get("MOCK_FAIL_AUDIO") == "1":
+        emit_error(3, "ERR_MOCK_AUDIO", "injected audio failure")
     asset_records = validate_and_hash_assets(scene_bytes, asset_root)
     w, h, fps, dur = parse_config(scene_bytes)
     if w < 1 or h < 1 or fps < 1 or dur < 1:

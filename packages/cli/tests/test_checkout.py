@@ -121,6 +121,24 @@ class CheckoutTests(unittest.TestCase):
         self.assertIn("remotion-rattle", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
+    def test_requested_audio_must_succeed(self):
+        args = ("render", self.repo / SCENE, "out.mp4", "--engine-bin", MOCK,
+                "--frames", "0-2", "--asset-root", self.repo)
+        result = self.cli(*args, MOCK_FAIL_AUDIO="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ERR_MOCK_AUDIO", result.stderr)
+        self.assertFalse((self.cwd / "out.mp4").exists())
+        muted = self.cli(*args, "--muted", MOCK_FAIL_AUDIO="1")
+        self.assertEqual(muted.returncode, 0, muted.stderr)
+
+    def test_truncated_audio_is_rejected_before_encoding(self):
+        result = self.cli("render", self.repo / SCENE, "out.mp4", "--engine-bin", MOCK,
+                          "--frames", "0-2", "--asset-root", self.repo, MOCK_TRUNCATE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("truncated audio", result.stderr)
+        self.assertFalse((self.cwd / "out.mp4").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
