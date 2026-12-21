@@ -67,6 +67,18 @@ test('CLI writes a real PNG at the requested frame with no Rattle dependency',t=
   assert.equal(rgba.length,64*48*4);
 });
 
+test('the unified CLI runs from outside the repo without a native executable',t=>{
+  const {dir,args} = project(t,solid);
+  const command = fileURLToPath(new URL('../../../packages/cli/bin/remotion-rattle',import.meta.url));
+  const input = args[2];
+  const report = JSON.parse(execFileSync(process.platform==='win32'?'python':'python3',
+    [command,'preview',input,'my preview.png','--composition','Preview','--frame','3','--cache-dir','local cache'],
+    {cwd:dir,encoding:'utf8',env:{...process.env,REMOTION_RATTLE_BIN:'/no/native/engine'}}));
+  assert.equal(report.engine,'skia-preview');
+  assert.equal(report.start,3);
+  assert.ok(fs.statSync(path.join(dir,'my preview.png')).size>0);
+});
+
 test('a partial MP4 keeps frame order and delays audible samples relative to the requested start',async t=>{
   const {dir,preview} = project(t,`const Scene=()=> <R.AbsoluteFill style={{backgroundColor:'#000'}}>
     <div style={{width:12,height:48,backgroundColor:'#fff',position:'absolute',left:R.useCurrentFrame()*4}}/>

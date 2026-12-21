@@ -3,6 +3,7 @@
 
 Subcommands:
   studio        Launch Remotion Studio server
+  preview       Preview TSX as PNG, MP4 or WebM using the optional Skia package
   render        Render a .rscene/.json/.tsx composition to video
   still         Render a single frame to PNG/JPEG/WebP via the C bridge
   compositions  List composition descriptors as JSON
@@ -268,6 +269,29 @@ def _encode_props_video(binary: str, payload: bytes, ff_args: list[str],
             if pipe_closed:
                 _die("render pipeline closed before all data was written")
         staged.replace(out)
+
+
+def cmd_preview(args: argparse.Namespace) -> int:
+    """Use the TSX host renderer explicitly, without probing for a Linux ELF."""
+    if not _is_tsx_input(args.input):
+        _die("preview requires a .tsx, .jsx or .ts entry file", 2)
+    helper = ROOT / "tools" / "tsx_compiler" / "cli.mjs"
+    if not helper.is_file():
+        _die(f"TSX compiler missing at {helper}")
+    node = shutil.which("node")
+    if not node:
+        _die("preview requires Node.js 20+ on PATH")
+    argv = [node, str(helper), "preview", args.input, "--out", args.output, "--comp", args.comp]
+    for key in ("frame", "frames", "props", "cache_dir", "public_dir", "delay_timeout",
+                "font_sans", "font_sans_bold", "font_mono", "font_mono_bold"):
+        value = getattr(args, key)
+        if value is not None:
+            argv.extend(["--" + key.replace("_", "-"), str(value)])
+    if args.muted:
+        argv.append("--muted")
+    if args.no_ttf:
+        argv.append("--no-ttf")
+    return subprocess.run(argv).returncode
 
 
 def cmd_render(args: argparse.Namespace) -> int:
@@ -908,7 +932,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="remotion-rattle",
         description="Unified CLI for the native remotion-rattle video engine",
         epilog=(
-            "Subcommands: studio, render, still, compositions, benchmark, "
+            "Subcommands: studio, preview, render, still, compositions, benchmark, "
             "transcribe, export-otio, verify, test"
         ),
     )
@@ -920,6 +944,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--auth-token", default=None, help="Bearer auth token for /api/*")
     p.add_argument("extra", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_studio)
+
+    p = sub.add_parser("preview", help="Render a browser-free TSX preview without native Rattle",
+                       epilog="Install with npm ci --prefix tools/tsx_compiler and npm ci --prefix tools/tsx_compiler/preview")
+    p.add_argument("input", help="Input .tsx, .jsx or .ts")
+    p.add_argument("output", help="Output .png, .mp4 or .webm")
+    p.add_argument("--comp", "--composition", required=True, help="Composition id")
+    frames = p.add_mutually_exclusive_group()
+    frames.add_argument("--frame", type=int, help="Frame index for PNG (default 0)")
+    frames.add_argument("--frames", metavar="START-END", help="Video range [start, end)")
+    p.add_argument("--props", help="JSON input props")
+    p.add_argument("--muted", action="store_true", help="Skip audio")
+    p.add_argument("--cache-dir", help="Directory for decoded assets")
+    p.add_argument("--public-dir", help="Directory for staticFile() assets")
+    p.add_argument("--delay-timeout", type=int, help="delayRender timeout in milliseconds")
+    p.add_argument("--no-ttf", action="store_true", help="Use fallback font metrics")
+    for font in ("sans", "sans-bold", "mono", "mono-bold"):
+        p.add_argument("--font-" + font, metavar="PATH", help=f"Local {font} TrueType font")
+    p.set_defaults(func=cmd_preview)
 
     p = sub.add_parser("render", help="Render a .rscene/.json/.tsx composition to video")
     p.add_argument("input", help="Input .rscene, .json, or .tsx")

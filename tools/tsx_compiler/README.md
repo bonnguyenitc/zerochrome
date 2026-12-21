@@ -76,9 +76,17 @@ node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
 
 * `npm run parity` compares names exposed by the Tier A runtime with the installed
   [Remotion release](https://github.com/remotion-dev/remotion/tree/v4.0.551).
-  It reports missing exports and fails for mismatched package versions.
+  It reports missing exports and fails for mismatched package versions. The
+  `presentations` section compares the installed transitions package's export
+  map with the actual TSX loader. It lists direct implementations, approximations
+  such as flip to fade, and missing imports separately.
   Add `-- --latest` to check the npm registry for a newer release without installing it.
   A matching export name alone says nothing about visual accuracy or supported props.
+* After installing `preview`, run `npm run check:remotion` for the compiler,
+  preview and offline compatibility checks together. Append `-- --latest` to
+  also check the registry. The preview suite uses Python 3 for a unified CLI test
+  and renders the first, middle and last frames of the bundled examples with
+  host fonts. Known missing APIs are reported without failing the test run.
 * `npm run test:parity` checks compiled frame operations, shape geometry against
   upstream server-rendered SVG, timing, math and the bundled compositions.
   Media tests generate short local clips, verify decoded pixels and PCM samples,
@@ -123,6 +131,13 @@ and audio windows. It draws the resulting frames on a CPU Skia canvas with
 `@napi-rs/canvas`. This package has a separate lockfile and is loaded only by
 the preview command. It requires a platform supported by its native bindings.
 Use FFmpeg with libx264 and AAC for MP4, or libvpx-vp9 and libopus for WebM.
+
+From the repository root, the unified CLI accepts the output path as its second
+positional argument. It needs Python 3 in addition to the dependencies above.
+
+```sh
+packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Signal.tsx build/clip.mp4 --comp Signal --frames 10-50
+```
 
 Ranges are end-exclusive. Audio starts relative to the selected range, including
 trimmed clips and delayed tracks. Video is streamed to FFmpeg, then checked for

@@ -47,13 +47,14 @@ For full architecture, per-gate test results, and known limitations, see [`docs/
 
 ### Render your first TSX preview
 
-Use Node.js 20+, npm and FFmpeg with FFprobe and libx264. This example draws a
+Use Python 3, Node.js 20+, npm and FFmpeg with FFprobe and libx264. This example draws a
 waveform, rotates a star and changes the caption halfway through the clip.
 
 ```bash
 npm ci --prefix tools/tsx_compiler
 npm ci --prefix tools/tsx_compiler/preview
-node tools/tsx_compiler/cli.mjs preview tools/tsx_compiler/fixtures/Signal.tsx --comp Signal --out build/signal.mp4
+packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Signal.tsx build/signal.mp4 --comp Signal
+packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Signal.tsx build/reply.png --comp Signal --frame 30
 ```
 
 ### Render with native Rattle
@@ -79,6 +80,17 @@ packages/cli/bin/remotion-rattle render examples/flagship/ChromiumKillerShowcase
 ```
 
 ## Checks without a native build
+
+After installing both packages above, run the compiler, pixel and audio tests and
+compare the pinned release with npm. Omit `-- --latest` to work offline.
+
+```bash
+npm run check:remotion --prefix tools/tsx_compiler -- --latest
+```
+
+The report separates direct transition support, fallbacks and missing imports.
+The release check fails on version drift. Known feature gaps remain visible in
+the report even when the tests pass.
 
 Run `./scripts/check-portable.sh` with Bash, Python 3, FFmpeg (libx264 and AAC) and FFprobe. The CLI tests use a mock engine and real media tools. The script also checks the composition registry and runs synthetic frame-parity tests with and without Python optimization. Install `jsonschema` to enable the optional schema validation.
 

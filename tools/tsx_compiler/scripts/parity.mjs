@@ -3,6 +3,7 @@
 import {createRequire} from 'node:module';
 import {execFileSync} from 'node:child_process';
 import {createRuntime} from '../src/runtime.mjs';
+import {createPresentationModules} from '../src/loader.mjs';
 
 const require = createRequire(import.meta.url);
 const upstream = require('remotion');
@@ -13,16 +14,34 @@ const pinned = require('../package.json').dependencies;
 const packages = Object.keys(pinned).filter(name => name === 'remotion' || name.startsWith('@remotion/'));
 const mismatched = packages.filter(name => pinned[name] !== upstream.VERSION
   || require(name + '/package.json').version !== upstream.VERSION);
+// Read the installed package's export map and the loader's actual resolution
+// table. A presentation that substitutes a different effect is a separate gap.
+const subpaths = Object.keys(require('@remotion/transitions/package.json').exports)
+  .filter(key=>key.startsWith('./') && key!=='./package.json').map(key=>key.slice(2)).sort();
+const {subpaths:modules} = createPresentationModules();
+const presentations = {upstream:subpaths.length,direct:[],fallbacks:{},missing:[]};
+for (const name of subpaths) {
+  if (!Object.hasOwn(modules,name)) {
+    presentations.missing.push(name);
+    continue;
+  }
+  const descriptor = modules[name].default({width:128,height:72});
+  if (descriptor.approximatedWith) presentations.fallbacks[name] = descriptor.kind;
+  else presentations.direct.push(name);
+}
 const report = {
   reference: upstream.VERSION,
   coreExports: names.length,
   namesPresent: names.length - missing.length,
   missing,
+  presentations,
   mismatched,
 };
 if (process.argv.includes('--latest')) {
-  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  report.latest = JSON.parse(execFileSync(npm, ['view', 'remotion', 'version', '--json'],
+  const npmCli = process.platform==='win32' && process.env.npm_execpath;
+  const command = npmCli ? process.execPath : 'npm';
+  const args = [...(npmCli ? [npmCli] : []),'view','remotion','version','--json'];
+  report.latest = JSON.parse(execFileSync(command, args,
     {encoding: 'utf8', timeout: 30000})).trim();
 }
 console.log(JSON.stringify(report, null, 2));

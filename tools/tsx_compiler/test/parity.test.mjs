@@ -34,6 +34,21 @@ function project(t, body, imports = '') {
 }
 const byColor = (ir, red) => ir.ops.filter(op => op.color?.[0] === red);
 
+test('the offline compatibility report accounts for every transition exactly once',()=>{
+  const report = JSON.parse(execFileSync(process.execPath,[path.join(here,'scripts/parity.mjs')],{encoding:'utf8'}));
+  assert.equal(report.reference,upstream.VERSION);
+  assert.deepEqual(report.mismatched,[]);
+  assert.equal(report.namesPresent+report.missing.length,Object.keys(upstream).length);
+  const {direct,missing,fallbacks} = report.presentations;
+  assert.ok(direct.includes('iris') && direct.includes('clock-wipe'));
+  assert.equal(fallbacks.flip,'fade');
+  const actual = [...direct,...missing,...Object.keys(fallbacks)].sort();
+  const expected = Object.keys(require('@remotion/transitions/package.json').exports)
+    .filter(key=>key.startsWith('./') && key!=='./package.json').map(key=>key.slice(2)).sort();
+  assert.deepEqual(actual,expected);
+  assert.equal(report.presentations.upstream,expected.length);
+});
+
 test('existing composition sets compile at the start, midpoint and last frame', async () => {
   for (const file of ['fixtures/Root.tsx', 'fixtures_p2_extra/RootExtra.tsx']) {
     const session = createSession(path.join(here, file), {ttf: false});
