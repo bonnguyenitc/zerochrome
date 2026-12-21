@@ -18,6 +18,7 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const BINARY = process.env.REMOTION_RATTLE_BIN || path.join(ROOT, 'build', 'remotion-rattle');
 const tsxBridge = require(path.join(__dirname, 'tsx_bridge.js'));
 const { RenderOutput, validateArtifactNames } = require('./render_output.js');
+const formats = require('./preview_formats.js');
 
 let nativeModule = null;
 let nativeLoadError = null;
@@ -300,24 +301,6 @@ function normalizeFrameRange(frameRange, duration) {
 /* ffmpeg helpers                                                       */
 /* ------------------------------------------------------------------ */
 
-let encoderCache = null;
-function availableEncoders() {
-  if (encoderCache) return encoderCache;
-  const set = new Set();
-  try {
-    const res = spawnSync('ffmpeg', ['-hide_banner', '-encoders'], { encoding: 'utf8' });
-    const text = `${res.stdout || ''}\n${res.stderr || ''}`;
-    for (const line of text.split(/\r?\n/)) {
-      const m = /^\s*[VAS][A-Z.]{5}\s+(\S+)/.exec(line);
-      if (m) set.add(m[1]);
-    }
-  } catch (err) {
-    // leave empty; caller falls back
-  }
-  encoderCache = set;
-  return set;
-}
-
 function pickEncoder(codec) {
   const map = {
     h264: { encoder: 'libx264', pixelFormat: 'yuv420p', codec: 'h264' },
@@ -330,7 +313,7 @@ function pickEncoder(codec) {
   };
   const selected = map[String(codec || 'h264').toLowerCase()];
   if (!selected) throw new Error(`Unsupported codec: ${codec}`);
-  const avail = availableEncoders();
+  const avail = formats.availableEncoders();
   if (avail.size > 0 && !avail.has(selected.encoder)) {
     if (selected.encoder === 'libx265') {
       console.warn(`[remotion-rattle] encoder ${selected.encoder} unavailable; falling back to libx264`);
@@ -534,25 +517,25 @@ async function renderStillTsx(options, src) {
   const frame = options.frame !== undefined ? Number(options.frame) : 0;
   if (!Number.isInteger(frame) || frame < 0) throw new Error('frame must be a non-negative integer');
   const comp = tsxComposition(options, src);
-  const imageFormat = String(options.imageFormat || 'png').toLowerCase();
-  const scale = options.scale;
+  const output = options.output || options.out || null;
+  const imageFormat = preview ? formats.stillFormat(output,options.imageFormat) : String(options.imageFormat || 'png').toLowerCase();
+  const scale = preview ? formats.scaleFactor(options.scale) : options.scale;
+  if (preview) formats.imageQuality(imageFormat,options.quality);
   if (scale != null && (!Number.isFinite(Number(scale)) || Number(scale) <= 0)) {
     throw new Error('scale must be a positive number');
   }
-  const output = options.output || options.out || null;
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'remotion-rattle-tsx-still-'));
   let staged;
   try {
-    const source = path.join(tmpBase, preview ? 'frame.png' : 'frame.mp4');
+    const source = path.join(tmpBase, preview ? 'frame.'+imageFormat : 'frame.mp4');
     const result = await tsxBridge.renderMediaBridge({
       entry: src.entryPoint,
       id: comp.id,
       inputProps: options.inputProps || {},
-      ...(preview ? {previewOutput: source, still: true} : {outMp4: source}),
+      ...(preview ? {previewOutput:source,still:true,scale,quality:options.quality}
+        : {outMp4:source,codec:'h264',crf:options.crf ?? 18}),
       cancelSignal,
       frameRange: [frame, frame + 1],
-      codec: 'h264',
-      crf: options.crf !== undefined && options.crf !== null ? options.crf : 18,
       muted: true,
       concurrency: 1,
     });
@@ -561,15 +544,15 @@ async function renderStillTsx(options, src) {
     }
     const width = Number(result.width || (comp && comp.width) || 640);
     const height = Number(result.height || (comp && comp.height) || 360);
-    const outW = scale !== undefined && scale !== null && Number(scale) !== 1
+    const outW = !preview && scale !== undefined && scale !== null && Number(scale) !== 1
       ? Math.max(1, Math.round(width * Number(scale))) : width;
-    const outH = scale !== undefined && scale !== null && Number(scale) !== 1
+    const outH = !preview && scale !== undefined && scale !== null && Number(scale) !== 1
       ? Math.max(1, Math.round(height * Number(scale))) : height;
     const extMap = { png: 'png', jpeg: 'jpg', jpg: 'jpg', webp: 'webp' };
     const ext = extMap[imageFormat] || 'png';
     if (output) staged = new RenderOutput(String(output));
     const outTarget = staged ? staged.media : path.join(tmpBase, `still.${ext}`);
-    if (preview && imageFormat === 'png' && (scale == null || Number(scale) === 1)) {
+    if (preview) {
       fs.copyFileSync(source, outTarget);
     } else {
       await extractFrameFromVideo(source, outTarget, imageFormat, scale, width, height, options.quality);
@@ -577,7 +560,7 @@ async function renderStillTsx(options, src) {
     if (cancelSignal?.aborted) throw abortError();
     const buf = fs.readFileSync(outTarget);
     const res = { width: outW, height: outH, bytes: buf.length };
-    if (preview) Object.assign(res, {engine: result.engine, warnings: result.warnings});
+    if (preview) Object.assign(res, {engine:result.engine,warnings:result.warnings,imageFormat});
     if (options.gl) res.gl = String(options.gl);
     // The source frame lives in a temporary directory. Preserve its files
     // next to the final still, or return their bytes for an in-memory render.
@@ -625,10 +608,10 @@ async function renderPreviewExport(request, outputPath) {
 async function renderMediaTsx(options, src) {
   const preview = wantsPreview(options.engine);
   const target = options.outputLocation || options.output;
-  const webm = preview && String(target).toLowerCase().endsWith('.webm');
-  const codec = String(options.codec || (webm ? 'vp9' : 'h264')).toLowerCase();
-  const outputPath = path.resolve(String(target || (preview && codec === 'vp9' ? 'out.webm' : 'out.mp4')));
-  if (codec !== 'h264' && codec !== 'vp9') {
+  const movie = preview && formats.videoFormat(target,options.codec);
+  const codec = preview ? movie.codec : String(options.codec || 'h264').toLowerCase();
+  const outputPath = path.resolve(String(target || (preview ? 'out'+movie.extension : 'out.mp4')));
+  if (!preview && codec !== 'h264' && codec !== 'vp9') {
     throw new Error(`TSX renderMedia supports codecs: h264, vp9 (got ${options.codec})`);
   }
   const cancelSignal = options.cancelSignal || options.signal || null;
@@ -642,9 +625,7 @@ async function renderMediaTsx(options, src) {
   if (preview && options.concurrency != null && Number(options.concurrency) !== 1) {
     throw new Error('Skia previews use a single rendering worker');
   }
-  if (preview && options.crf != null && (!Number.isFinite(Number(options.crf)) || Number(options.crf)<0 || Number(options.crf)>51)) {
-    throw new Error('crf must be a number from 0 to 51');
-  }
+  if (preview && options.crf!=null) formats.numeric(options.crf,'crf');
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   const request = {
     entry: src.entryPoint,
@@ -652,6 +633,7 @@ async function renderMediaTsx(options, src) {
     inputProps: options.inputProps || {},
     frameRange,
     codec,
+    ...(preview ? {scale:formats.scaleFactor(options.scale),pixelFormat:options.pixelFormat} : {}),
     crf: options.crf !== undefined && options.crf !== null ? options.crf : null,
     muted: options.muted === true || options.muted === 'true',
     concurrency: options.concurrency || 1,
@@ -676,7 +658,7 @@ async function renderMediaTsx(options, src) {
     fps: Number(result.fps || comp.fps || (src.config && src.config.fps) || 30),
     codec,
     sha256: result.sha256 || null,
-    ...(preview ? {engine: result.engine, warnings: result.warnings, audio: result.audio} : {}),
+    ...(preview ? {engine:result.engine,warnings:result.warnings,audio:result.audio,pixelFormat:result.pixelFormat} : {}),
     ...(result.artifacts ? { artifactsDir: result.artifactsDir, artifacts: result.artifacts } : {}),
   };
   if (options.gl) out.gl = String(options.gl);
@@ -1029,7 +1011,7 @@ async function renderFramesTsx(options, src) {
   const outputDir = path.resolve(String(options.outputDir || options.output || 'frames'));
   const result = await renderPreviewExport({
     entry:src.entryPoint,id:comp.id,inputProps:options.inputProps,frameRange,
-    sequence:true,muted:true,cancelSignal:options.cancelSignal || options.signal,
+    sequence:true,muted:true,scale:formats.scaleFactor(options.scale),cancelSignal:options.cancelSignal || options.signal,
     onProgress:typeof options.onProgress==='function' ? options.onProgress : undefined,
   },outputDir);
   const frames = Array.from({length:result.frames},(_,index)=>{
@@ -1191,6 +1173,20 @@ async function renderFrames(options) {
   });
 }
 
+function frameSize(file) {
+  const fd = fs.openSync(file,'r');
+  const header = Buffer.alloc(24);
+  try {
+    if (fs.readSync(fd,header,0,24,0)!==24 ||
+        header.subarray(0,16).toString('hex')!=='89504e470d0a1a0a0000000d49484452') {
+      throw new Error('Incomplete PNG frame: '+file);
+    }
+    return {width:header.readUInt32BE(16),height:header.readUInt32BE(20)};
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 async function stitchFramesToVideo(options) {
   if (!options || typeof options !== 'object') {
     throw new Error('stitchFramesToVideo requires an options object');
@@ -1208,26 +1204,32 @@ async function stitchFramesToVideo(options) {
     const expected = 'frame-'+String(startNumber+i).padStart(5,'0')+'.png';
     if (!names.has(expected)) throw new Error('Missing frame in the PNG sequence: '+expected);
   }
-  const fps = Number(options.fps || 30);
-  const outputLocation = path.resolve(String(options.outputLocation || options.output || 'out.mp4'));
+  const fps = formats.numeric(options.fps ?? 30,'fps');
+  if (fps<=0) throw new Error('fps must be positive');
+  const target = options.outputLocation || options.output;
+  // Generic stitching also supports muxers such as Matroska. Let FFmpeg
+  // validate those instead of imposing the TSX preview filename rules.
+  const {codec,extension} = formats.videoFormat(target,options.codec,wantsPreview(options.engine));
+  const outputLocation = path.resolve(String(target || 'out'+extension));
+  const first = path.join(framesDir,'frame-'+String(startNumber).padStart(5,'0')+'.png');
+  const source = frameSize(first);
+  const scale = formats.scaleFactor(options.scale);
+  const width = scale===1 ? source.width : Number(options.width ?? source.width);
+  const height = scale===1 ? source.height : Number(options.height ?? source.height);
+  const size = formats.outputSize(width,height,scale);
+  const plan = formats.videoPlan({codec,...size,crf:options.crf,pixelFormat:options.pixelFormat});
   fs.mkdirSync(path.dirname(outputLocation), { recursive: true });
-  const codec = options.codec || 'h264';
   const args = [
     '-nostdin', '-y', '-loglevel', 'error',
     '-xerror', '-nostats', '-progress', 'pipe:1', '-framerate', String(fps),
     '-start_number', String(startNumber),
     '-i', path.join(framesDir.replaceAll('%','%%'), 'frame-%05d.png'),
   ];
-  args.push(...videoOutputArgs({
-    codec,
-    crf: options.crf,
-    pixelFormat: options.pixelFormat,
-    scale: options.scale,
-    totalFrames: fileNames.length,
-    fps,
-    width: options.width || 0,
-    height: options.height || 0,
-  }));
+  args.push(...plan.args);
+  if (size.width!==source.width || size.height!==source.height) {
+    args.push('-vf','scale='+size.width+':'+size.height);
+  }
+  args.push('-r',String(fps),'-frames:v',String(fileNames.length));
   const staged = new RenderOutput(outputLocation);
   try {
     args.push('-an',staged.media);
@@ -1251,9 +1253,11 @@ async function stitchFramesToVideo(options) {
       });
     });
     if (signal?.aborted) throw abortError();
+    const pixelFormat = formats.verifyVideo(staged.media,size.width,size.height,fileNames.length,false,plan);
     const sizeInBytes = fs.statSync(staged.media).size;
     staged.publish();
-    return { outputLocation, outputPath: outputLocation, sizeInBytes, frames: fileNames.length };
+    return { outputLocation, outputPath:outputLocation,sizeInBytes,frames:fileNames.length,
+      ...size,codec,pixelFormat };
   } finally {
     staged.close();
   }

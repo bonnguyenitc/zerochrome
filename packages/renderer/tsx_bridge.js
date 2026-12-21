@@ -183,6 +183,9 @@ async function renderMediaBridge({
   previewOutput,
   still = false,
   sequence = false,
+  scale,
+  quality,
+  pixelFormat,
   frameRange,
   codec,
   crf,
@@ -197,7 +200,7 @@ async function renderMediaBridge({
   // a native movie for an explicit preview request.
   const command = previewOutput ? 'render-preview' : 'render-media';
   const codecName = String(codec || 'h264').toLowerCase();
-  if (codecName !== 'h264' && codecName !== 'vp9') {
+  if (!previewOutput && codecName !== 'h264' && codecName !== 'vp9') {
     throw new Error(`TSX renderMedia supports codecs: h264, vp9 (got ${codec})`);
   }
   if (cancelSignal && cancelSignal.aborted) {
@@ -215,10 +218,10 @@ async function renderMediaBridge({
     entry: entryAbs,
     id: id === undefined || id === null ? null : String(id),
     inputProps: inputProps && typeof inputProps === 'object' ? inputProps : {},
-    ...(previewOutput ? {out: outAbs, still, sequence} : {outMp4: outAbs}),
+    ...(previewOutput ? {out:outAbs,still,sequence,scale,quality,pixelFormat} : {outMp4:outAbs}),
     frameRange: Array.isArray(frameRange) && frameRange.length === 2
       ? [Number(frameRange[0]), Number(frameRange[1])] : null,
-    codec: codecName,
+    codec: previewOutput ? codec : codecName,
     crf: crf === undefined || crf === null ? null : Number(crf),
     muted: !!muted,
     concurrency: Number(concurrency) > 0 ? Number(concurrency) : 1,

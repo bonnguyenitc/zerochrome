@@ -6,6 +6,8 @@ import {pipeline} from 'node:stream/promises';
 import {assembleAudio} from '../src/audio_timeline.mjs';
 import {RenderOutput,artifactBytes} from '../src/artifacts.mjs';
 import {createPainter} from './paint.mjs';
+import {canvasBinding} from './binding.mjs';
+import formats from '../../../packages/renderer/preview_formats.js';
 
 // The Skia binding runs on the Node host. Keep Windows drive paths intact
 // instead of translating them to the Linux paths used by the Rattle binary.
@@ -43,7 +45,7 @@ async function encode(args,frames) {
 
 // Frame windows, gain curves, embedded audio and loop points are resolved
 // only once by the same compiler path used by the native mixer.
-function mux(video,destination,tracks,start,end,fps,webm) {
+function mux(video,destination,tracks,start,end,fps,audio) {
   const args = ['-nostdin','-v','error','-y','-i',video];
   const filters = [];
   const sample = frame=>Math.round(frame*44100/fps);
@@ -56,40 +58,42 @@ function mux(video,destination,tracks,start,end,fps,webm) {
   const inputs = tracks.map((_,i)=>'[a'+i+']').join('');
   filters.push(inputs+'amix=inputs='+tracks.length+':normalize=0,apad,atrim=end_sample='+sample(end-start)+'[mix]');
   args.push('-filter_complex',filters.join(';'),'-map','0:v:0','-map','[mix]','-c:v','copy',
-    '-c:a',webm?'libopus':'aac','-b:a','160k',destination);
+    '-c:a',audio==='opus'?'libopus':audio);
+  if (audio!=='pcm_s16le') args.push('-b:a','160k');
+  args.push(destination);
   execFileSync('ffmpeg',args,{stdio:['ignore','ignore','pipe']});
 }
 
-function verify(file,width,height,count,audio) {
-  const metadata = JSON.parse(execFileSync('ffprobe',['-v','error','-count_packets','-show_entries',
-    'stream=codec_type,nb_read_packets,width,height','-of','json',file],{encoding:'utf8'}));
-  const video = metadata.streams.find(s=>s.codec_type==='video');
-  const hasAudio = metadata.streams.some(s=>s.codec_type==='audio' && Number(s.nb_read_packets)>0);
-  if (video?.width!==width || video.height!==height || Number(video.nb_read_packets)!==count || hasAudio!==audio) {
-    throw new Error('Incomplete preview. Check FFmpeg output and available disk space.');
-  }
-}
-
 export async function renderPreview({session,comp,props={},out,start=0,end,muted=false,delayRenderTimeoutMs,
-  crf,onProgress,checkCancelled,sequence=false}) {
-  const ext = path.extname(out).toLowerCase();
-  const still = !sequence && ext==='.png';
-  const webm = ext==='.webm';
-  if (!sequence && !still && !webm && ext!=='.mp4') throw new Error('Preview output must end in .png, .mp4 or .webm');
-  const {width,height,fps,durationInFrames} = comp;
+  codec,crf,pixelFormat,quality,scale,onProgress,checkCancelled,sequence=false,
+  still=!sequence && !!formats.imageType(out)}) {
+  const {fps,durationInFrames} = comp;
+  const {width,height} = formats.outputSize(comp.width,comp.height,scale);
+  const imageFormat = still ? formats.stillFormat(out) : null;
+  if (still || sequence) {
+    if (codec!=null || crf!=null || pixelFormat!=null) throw new Error('codec, crf and pixelFormat are for video output');
+  }
+  if (!still && quality!=null) throw new Error('quality is only supported for JPEG or WebP');
+  const imageQuality = still ? formats.imageQuality(imageFormat,quality) : null;
+  const movie = still || sequence ? null : formats.videoFormat(out,codec);
+  const plan = movie && formats.videoPlan({...movie,width,height,crf,pixelFormat});
   end ??= still ? start+1 : durationInFrames;
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start<0 || start>=end ||
       (end>durationInFrames && !(still && comp.isStill)) || (still && end!==start+1)) {
     throw new Error('Invalid preview frame range ['+start+','+end+') outside composition '+comp.id);
   }
   checkCancelled?.();
-  const paint = createPainter(width,height);
+  const paint = createPainter(comp.width,comp.height);
+  const scaled = width!==comp.width || height!==comp.height ? canvasBinding().createCanvas(width,height) : null;
+  const ctx = scaled?.getContext('2d');
+  if (ctx) ctx.imageSmoothingQuality='high';
   const output = new RenderOutput(out);
   const warnings = new Set();
   const audioEvents = [];
   let barrierWaitMs = 0;
   let attempts = 1;
   let stillInfo;
+  let encodedFormat;
   const draw = async f=>{
     checkCancelled?.();
     const ir = await session.renderSceneIRAsync(f,comp,props,{
@@ -101,6 +105,12 @@ export async function renderPreview({session,comp,props={},out,start=0,end,muted
     attempts = Math.max(attempts,ir.attempts || 1);
     const canvas = paint(ir);
     output.writeArtifacts(ir.artifacts,artifact=>artifactBytes(artifact,format=>canvas.toBuffer('image/'+format)));
+    // A thumbnail artifact always describes the original composition frame.
+    if (scaled) {
+      ctx.clearRect(0,0,width,height);
+      ctx.drawImage(canvas,0,0,width,height);
+      return scaled;
+    }
     return canvas;
   };
   const {dir,media:staged} = output;
@@ -118,15 +128,18 @@ export async function renderPreview({session,comp,props={},out,start=0,end,muted
       }
     } else if (still) {
       const canvas = await draw(start);
-      const png = canvas.toBuffer('image/png');
-      fs.writeFileSync(staged,png);
-      const digest = data=>createHash('sha256').update(data).digest('hex');
-      // canvas.data() holds premultiplied channels. PNG decoders return straight RGBA.
-      const pixels = canvas.getContext('2d').getImageData(0,0,width,height).data;
-      stillInfo = {frame:start,isStill:!!comp.isStill,png_bytes:png.length,
-        raw_pixel_format:'rgba',raw_sha256:digest(pixels),png_sha256:digest(png)};
+      const bytes = imageFormat==='png' ? canvas.toBuffer('image/png') : canvas.toBuffer('image/'+imageFormat,imageQuality);
+      fs.writeFileSync(staged,bytes);
+      stillInfo = {frame:start,isStill:!!comp.isStill,imageFormat};
+      if (imageFormat==='png') {
+        const digest = data=>createHash('sha256').update(data).digest('hex');
+        // canvas.data() holds premultiplied channels. PNG decoders return straight RGBA.
+        const pixels = canvas.getContext('2d').getImageData(0,0,width,height).data;
+        Object.assign(stillInfo,{raw_pixel_format:'rgba',raw_sha256:digest(pixels),
+          png_bytes:bytes.length,png_sha256:digest(bytes)});
+      }
     } else {
-      const video = path.join(dir,'silent'+ext);
+      const video = path.join(dir,'silent'+movie.extension);
       async function* frames() {
         for (let f=start;f<end;f++) {
           // Skia reuses the canvas while FFmpeg consumes the preceding frame.
@@ -134,24 +147,22 @@ export async function renderPreview({session,comp,props={},out,start=0,end,muted
           if (f+1<end) onProgress?.(f+1-start,end-start);
         }
       }
-      const codec = webm ? ['-c:v','libvpx-vp9','-b:v','0','-crf',String(crf ?? 24),'-row-mt','1']
-        : ['-c:v','libx264','-preset','veryfast','-crf',String(crf ?? 16)];
       await encode(['-f','rawvideo','-pixel_format','rgba','-video_size',width+'x'+height,
-        '-framerate',String(fps),'-i','pipe:0','-an',...codec,'-threads','4','-pix_fmt',
-        width%2 || height%2 ? 'yuv444p' : 'yuv420p',video],frames());
+        '-framerate',String(fps),'-i','pipe:0','-an',...plan.args,video],frames());
       checkCancelled?.();
       const tracks = assembleAudio(audioEvents,fps,session.assets.cacheDir);
       audio = tracks.length>0;
-      if (audio) mux(video,staged,tracks,start,end,fps,webm);
+      if (audio) mux(video,staged,tracks,start,end,fps,plan.audio);
       else fs.renameSync(video,staged);
-      verify(staged,width,height,end-start,audio);
+      encodedFormat = formats.verifyVideo(staged,width,height,end-start,audio,plan);
     }
     const bytes = sequence ? sequenceBytes : fs.statSync(staged).size;
     if (!bytes) throw new Error('Preview output is empty');
     checkCancelled?.();
     const files = output.publish({sequence,frames:end-start});
     return {ok:true,engine:'skia-preview',comp:comp.id,out,width,height,fps,start,frames:end-start,audio,bytes,
-      barrierWaitMs,attempts,...stillInfo,...files,warnings:[...warnings]};
+      barrierWaitMs,attempts,...stillInfo,...(movie ? {codec:movie.codec,pixelFormat:encodedFormat} : {}),
+      ...files,warnings:[...warnings]};
   } finally {
     output.close();
   }
