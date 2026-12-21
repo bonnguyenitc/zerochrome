@@ -22,7 +22,8 @@ function parseArgs(argv) {
   const flags = {};
   const takesValue = new Set([
     'props', 'comp', 'out', 'frame', 'frames', 'codec', 'concurrency',
-    'rattle-bin', 'asset-root', 'scene-out', 'cache-dir', 'fps', 'width', 'height', 'crf', 'progress-file', 'cancel-file', 'delay-timeout',
+    'rattle-bin', 'asset-root', 'public-dir', 'scene-out', 'cache-dir', 'fps', 'width', 'height', 'crf', 'progress-file', 'cancel-file', 'delay-timeout',
+    'font-sans', 'font-sans-bold', 'font-mono', 'font-mono-bold',
   ]);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -69,8 +70,16 @@ function parseFrameRange(str, comp) {
 }
 
 function makeSession(flags, entry) {
+  const fonts = {};
+  if (flags['font-sans']) fonts.sans = flags['font-sans'];
+  if (flags['font-sans-bold']) fonts.sansBold = flags['font-sans-bold'];
+  if (flags['font-mono']) fonts.mono = flags['font-mono'];
+  if (flags['font-mono-bold']) fonts.monoBold = flags['font-mono-bold'];
   return createSession(entry, {
     cacheDir: flags['cache-dir'] || undefined,
+    publicDir: flags['public-dir'] || undefined,
+    ttf: !flags['no-ttf'],
+    fonts: Object.keys(fonts).length ? fonts : undefined,
     cwd: process.cwd(),
   });
 }

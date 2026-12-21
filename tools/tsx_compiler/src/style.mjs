@@ -474,8 +474,16 @@ function normalizeRaw(raw, warn) {
         break;
       }
       case 'className': case 'class': case 'children': case 'key': case 'ref':
-      case 'src': case 'style': case 'alt': case 'whiteSpace': case 'letterSpacing':
-      case 'fontFamily': case 'fontStyle': case 'textDecoration': case 'cursor':
+      case 'whiteSpace': {
+        if (val != null) o.whiteSpace = String(val).trim().toLowerCase();
+        break;
+      }
+      case 'fontFamily': {
+        if (val != null) o.fontFamily = String(val).trim();
+        break;
+      }
+      case 'src': case 'style': case 'alt': case 'letterSpacing':
+      case 'fontStyle': case 'textDecoration': case 'cursor':
       case 'userSelect': case 'pointerEvents': case 'transformOrigin': case 'filter':
       case 'mixBlendMode': case 'WebkitLineClamp': case 'objectFit':
         break;
@@ -532,6 +540,8 @@ export function getInheritedText(inherited, style) {
     textTransform: style.textTransform ?? inherited.textTransform ?? 'none',
     lineHeight: style.lineHeight ?? inherited.lineHeight ?? null,
     fontWeight: style.fontWeight ?? inherited.fontWeight ?? 400,
+    fontFamily: style.fontFamily ?? inherited.fontFamily ?? 'sans-serif',
+    whiteSpace: style.whiteSpace ?? inherited.whiteSpace ?? 'normal',
   };
 }
 
@@ -542,6 +552,8 @@ export const DEFAULT_INHERITED_TEXT = {
   textTransform: 'none',
   lineHeight: null,
   fontWeight: 400,
+  fontFamily: 'sans-serif',
+  whiteSpace: 'normal',
 };
 
 export { mixColor };

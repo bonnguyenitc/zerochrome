@@ -18,6 +18,13 @@ export function measureVtextWidth(text, size) {
   return (len - 1) * adv + glyphW;
 }
 
+export function measureTextWidth(text, size, font = null) {
+  if (font && typeof font.measureWidth === 'function') {
+    return font.measureWidth(text, size);
+  }
+  return measureVtextWidth(text, size);
+}
+
 export function defaultLineHeight(size) {
   return Math.max(1, Math.round(size * 1.2));
 }
@@ -26,11 +33,11 @@ export function defaultLineHeight(size) {
  * Greedy word-wrap `text` to `maxWidth` px (0 / Infinity means no wrap).
  * Returns an array of lines (at least [""] for empty text).
  */
-export function wrapText(text, size, maxWidth) {
+export function wrapText(text, size, maxWidth, font = null) {
   const str = String(text);
   const paragraphs = str.split('\n');
   const out = [];
-  const fits = (s) => maxWidth <= 0 || !Number.isFinite(maxWidth) || measureVtextWidth(s, size) <= maxWidth;
+  const fits = (s) => maxWidth <= 0 || !Number.isFinite(maxWidth) || measureTextWidth(s, size, font) <= maxWidth;
   for (const para of paragraphs) {
     if (para === '' || fits(para)) {
       out.push(para);
@@ -76,12 +83,12 @@ export function wrapText(text, size, maxWidth) {
  * Measure a text block for Yoga's measure function.
  * Returns {width, height}.
  */
-export function measureTextBlock(text, size, maxWidth, lineHeightPx) {
+export function measureTextBlock(text, size, maxWidth, lineHeightPx, font = null) {
   const lh = lineHeightPx && lineHeightPx > 0 ? lineHeightPx : defaultLineHeight(size);
-  const lines = wrapText(text, size, maxWidth);
+  const lines = wrapText(text, size, maxWidth, font);
   let widest = 0;
   for (const line of lines) {
-    const w = measureVtextWidth(line, size);
+    const w = measureTextWidth(line, size, font);
     if (w > widest) widest = w;
   }
   return { width: widest, height: Math.max(lh, lines.length * lh) };

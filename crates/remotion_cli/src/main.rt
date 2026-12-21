@@ -12,6 +12,7 @@ mod dsl;
 mod io;
 mod props;
 mod scenes;
+mod ttf_text;
 
 use dsl::{DEFAULT_MAX_PIXELS, DslOutputMode, parse_dsl, run_dsl};
 use props::{RenderMode, RenderProps, parse_props};

@@ -18,6 +18,7 @@ import { createLoader } from './loader.mjs';
 import { createRuntime, discoverCompositions, renderCompositionTree, renderCompositionTreeAsync } from './runtime.mjs';
 import { layoutHostTree } from './layout.mjs';
 import { AssetManager } from './assets.mjs';
+import { createFontRegistry } from './ttf_metrics.mjs';
 import { compileTsx } from './compile_entry.mjs';
 import { zodToJsonSchema, formatZodIssues } from './zod_schema.mjs';
 
@@ -27,8 +28,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const COMPILER_DIR = path.resolve(HERE, '..');
 export const REPO_ROOT = path.resolve(COMPILER_DIR, '..', '..');
 
-function directiveText(text) {
-  return String(text)
+function directiveText(text, preserveSpace = false) {
+  const s = String(text)
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/[·•]/g, '-')
     .replace(/→/g, '->')
@@ -39,9 +40,15 @@ function directiveText(text) {
     .replace(/…/g, '...')
     .replace(/×/g, 'x')
     .replace(/"/g, "'")
-    .replace(/[^\x20-\x7E]/g, '?')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .replace(/[^\x20-\x7E]/g, '?');
+  return preserveSpace ? s : s.replace(/\s+/g, ' ').trim();
+}
+function directiveUtf8Text(text, preserveSpace = false) {
+  const s = String(text)
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/"/g, "'")
+    .replace(/[\x00-\x1F\x7F]/g, '');
+  return preserveSpace ? s : s.replace(/\s+/g, ' ').trim();
 }
 function directivePath(p) {
   return String(p).replace(/"/g, "'").replace(/[\r\n]/g, '');
@@ -61,10 +68,19 @@ export function irToRscene(ir, opts = {}) {
   if (opts.withConfig !== false) {
     lines.push(`# Tier A compiled scene IR (frame ${f}) — ${ir.compositionId || 'composition'}`);
     lines.push(`CONFIG ${num(ir.width, 1)} ${num(ir.height, 1)} ${num(ir.fps, 30)} ${num(ir.durationInFrames, 1)}`);
+    for (const fd of ir.fonts || []) {
+      lines.push(`FONT ${num(fd.id, 0)} "${directivePath(fd.path)}"`);
+    }
   }
   const emitLayer = (op) => {
     const c = op.color || [255, 255, 255, 255];
     switch (op.type) {
+      case 'clip':
+        lines.push(`CLIP ${f} ${dur} ${num(op.x)} ${num(op.y)} ${num(op.w)} ${num(op.h)}`);
+        break;
+      case 'unclip':
+        lines.push(`UNCLIP ${f} ${dur}`);
+        break;
       case 'bg':
         lines.push(`BG ${f} ${dur} ${num(op.top[0])} ${num(op.top[1])} ${num(op.top[2])} ${num(op.bottom[0])} ${num(op.bottom[1])} ${num(op.bottom[2])}`);
         break;
@@ -80,8 +96,17 @@ export function irToRscene(ir, opts = {}) {
             `${num(c[0])} ${num(c[1])} ${num(c[2])} ${num(c[3], 255)} 0`,
         );
         break;
+      case 'ttftext': {
+        const t = directiveUtf8Text(op.text, !!op.preserveSpace);
+        if (!t) break;
+        lines.push(
+          `TTFTEXT ${f} ${dur} ${num(op.fontId, 0)} ${num(op.x)} ${num(op.y)} ${Math.max(4, num(op.sizePx, 16))} ` +
+            `${num(c[0])} ${num(c[1])} ${num(c[2])} ${num(c[3], 255)} ${num(op.align, 0)} "${t}"`,
+        );
+        break;
+      }
       case 'text': {
-        const t = directiveText(op.text);
+        const t = directiveText(op.text, !!op.preserveSpace);
         if (!t) break;
         lines.push(
           `VTEXT ${f} ${dur} ${num(op.cx)} ${num(op.y)} ${num(op.y)} ${Math.max(1, num(op.sizePx, 16))} ` +
@@ -228,6 +253,11 @@ export function createSession(entryPath, options = {}) {
     cwd: options.cwd || process.cwd(),
     cacheDir: options.cacheDir || path.join(COMPILER_DIR, '.cache', 'assets'),
   });
+  const fonts = createFontRegistry({
+    ttf: options.ttf !== false,
+    fonts: options.fonts,
+    wslPaths: options.wslPaths,
+  });
 
   const compById = new Map(compiled.compositions.map((c) => [c.id, c]));
 
@@ -251,6 +281,7 @@ export function createSession(entryPath, options = {}) {
       inputProps: inputProps || {},
       ops: layout.ops,
       audioOps: layout.audioOps,
+      fonts: fonts.declarations(),
       warnings,
       barrierWaitMs: Number(treeOut.barrierWaitMs) || 0,
       attempts: Number(treeOut.attempts) || 1,
@@ -280,8 +311,10 @@ export function createSession(entryPath, options = {}) {
       height: comp.height,
       frame,
       assets,
+      fonts,
       onWarning: (w) => {
-        compiled.warningsSet.add(w);
+        if (compiled.warningsSet) compiled.warningsSet.add(w);
+        else if (Array.isArray(compiled.warnings) && !compiled.warnings.includes(w)) compiled.warnings.push(w);
       },
     });
     return finishIR(comp, frame, layout, treeOut, inputProps);
@@ -311,8 +344,10 @@ export function createSession(entryPath, options = {}) {
       height: comp.height,
       frame,
       assets,
+      fonts,
       onWarning: (w) => {
-        compiled.warningsSet.add(w);
+        if (compiled.warningsSet) compiled.warningsSet.add(w);
+        else if (Array.isArray(compiled.warnings) && !compiled.warnings.includes(w)) compiled.warnings.push(w);
       },
     });
     return finishIR(comp, frame, layout, treeOut, inputProps);
@@ -331,6 +366,9 @@ export function createSession(entryPath, options = {}) {
     lines.push(`# Tier A rscene — composition ${comp.id} frames [${start}, ${end})`);
     lines.push(`CONFIG ${comp.width} ${comp.height} ${comp.fps} ${Math.max(comp.durationInFrames, end)}`);
     lines.push(`RENDER raw ${start} ${end}`);
+    for (const fd of fonts.declarations()) {
+      lines.push(`FONT ${num(fd.id, 0)} "${directivePath(fd.path)}"`);
+    }
     let audioOps = [];
     const warnings = new Set();
     for (let f = start; f < end; f++) {
@@ -369,6 +407,9 @@ export function createSession(entryPath, options = {}) {
     lines.push(`# Tier A rscene — composition ${comp.id} frames [${start}, ${end})`);
     lines.push(`CONFIG ${comp.width} ${comp.height} ${comp.fps} ${Math.max(comp.durationInFrames, end)}`);
     lines.push(`RENDER raw ${start} ${end}`);
+    for (const fd of fonts.declarations()) {
+      lines.push(`FONT ${num(fd.id, 0)} "${directivePath(fd.path)}"`);
+    }
     let audioOps = [];
     const warnings = new Set();
     let barrierWaitMs = 0;

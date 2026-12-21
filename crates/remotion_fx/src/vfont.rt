@@ -6,7 +6,7 @@ use remotion_animate::fixed::clamp_i64;
 use remotion_render::canvas::Canvas;
 use remotion_render::color::Rgba;
 
-const VFONT_SEGS: &[u16; 268] = &[
+const VFONT_SEGS: &[u16; 336] = &[
     0x1E61, 0x61BE, 0x3A9A, // 'A'
     0x212E, 0x2171, 0x7192, 0x9295, 0x9577, 0x2787, 0x87A9, 0xA9AC, 0xAC8E, 0x8E2E, // 'B'
     0xA381, 0x8141, 0x4123, 0x2316, 0x1619, 0x192C, 0x2C4E, 0x4E8E, 0x8EAC, // 'C'
@@ -56,18 +56,32 @@ const VFONT_SEGS: &[u16; 268] = &[
     0x2341, 0x4181, 0x81A3, 0xA3A5, 0xA568, 0x686A, 0x6D6E, // '?'
     0x8154, 0x5448, 0x485C, 0x5C8F, // '('
     0x4174, 0x7488, 0x887C, 0x7C4F, // ')'
+    0x26A6, 0x2AAA, // '='
+    0xA328, 0x28AD, // '<'
+    0x23A8, 0xA82D, // '>'
+    0x8141, 0x414E, 0x4E8E, // '['
+    0x4181, 0x818E, 0x8E4E, // ']'
+    0x9162, 0x6266, 0x6638, 0x386A, 0x6A6D, 0x6D9E, // '{'
+    0x3162, 0x6266, 0x6698, 0x986A, 0x6A6D, 0x6D3E, // '}'
+    0xA482, 0x8242, 0x4224, 0x2426, 0x2648, 0x4889, 0x89AB, 0xABAC, 0xAC8D, 0x8D4D, 0x4D2B, 0x616F, // '$'
+    0x423D, 0x928D, 0x16B6, 0x1ABA, // '#'
+    0x5565, 0x6C5F, // ';'
+    0x6165, // '''
+    0x4145, 0x8185, // '"'
+    0x616E, // '|'
+    0x626A, 0x24A8, 0xA428, // '*'
+    0x21AE, // '\'
+    0x1947, 0x4789, 0x89B7, // '~'
+    0x8A5A, 0x5A48, 0x4856, 0x5686, 0x868A, 0x8AA9, 0xA9A4, 0xA482, 0x8242, 0x4224, 0x242B, 0x2B4D, 0x4D9D, // '@'
+    0x2662, 0x62A6, // '^'
 ];
 
-const VFONT_OFFSETS: &[u16; 49] = &[
-    0, 3, 13, 22, 30, 34, 37, 48, 51, 54, 59, 62, 64, 68, 71, 83, 89, 102, 109, 120, 122,
-    129, 131, 135, 137, 140, 143, 152, 155, 161, 172, 175, 183, 194, 196, 211, 222, 223,
-    224, 226, 227, 229, 231, 240, 241, 252, 253, 260, 264,
+const VFONT_OFFSETS: &[u16; 67] = &[
+    0, 3, 13, 22, 30, 34, 37, 48, 51, 54, 59, 62, 64, 68, 71, 83, 89, 102, 109, 120, 122, 129, 131, 135, 137, 140, 143, 152, 155, 161, 172, 175, 183, 194, 196, 211, 222, 223, 224, 226, 227, 229, 231, 240, 241, 252, 253, 260, 264, 268, 270, 272, 274, 277, 280, 286, 292, 304, 308, 310, 311, 313, 314, 317, 318, 321, 334,
 ];
 
-const VFONT_COUNTS: &[u8; 49] = &[
-    3, 10, 9, 8, 4, 3, 11, 3, 3, 5, 3, 2, 4, 3, 12, 6, 13, 7, 11, 2, 7,
-    2, 4, 2, 3, 3, 9, 3, 6, 11, 3, 8, 11, 2, 15, 11, 1, 1,
-    2, 1, 2, 2, 9, 1, 11, 1, 7, 4, 4,
+const VFONT_COUNTS: &[u8; 67] = &[
+    3, 10, 9, 8, 4, 3, 11, 3, 3, 5, 3, 2, 4, 3, 12, 6, 13, 7, 11, 2, 7, 2, 4, 2, 3, 3, 9, 3, 6, 11, 3, 8, 11, 2, 15, 11, 1, 1, 2, 1, 2, 2, 9, 1, 11, 1, 7, 4, 4, 2, 2, 2, 3, 3, 6, 6, 12, 4, 2, 1, 2, 1, 3, 1, 3, 13, 2,
 ];
 
 #[derive(Copy, Clone)]
@@ -123,6 +137,24 @@ fn symbol_index(ch: u8) -> i32 {
     else if ch == 63 { 46 }
     else if ch == 40 { 47 }
     else if ch == 41 { 48 }
+    else if ch == 61 { 49 }
+    else if ch == 60 { 50 }
+    else if ch == 62 { 51 }
+    else if ch == 91 { 52 }
+    else if ch == 93 { 53 }
+    else if ch == 123 { 54 }
+    else if ch == 125 { 55 }
+    else if ch == 36 { 56 }
+    else if ch == 35 { 57 }
+    else if ch == 59 { 58 }
+    else if ch == 39 { 59 }
+    else if ch == 34 { 60 }
+    else if ch == 124 { 61 }
+    else if ch == 42 { 62 }
+    else if ch == 92 { 63 }
+    else if ch == 126 { 64 }
+    else if ch == 64 { 65 }
+    else if ch == 94 { 66 }
     else { -1 }
 }
 
@@ -182,7 +214,7 @@ fn cov_from_dist2(d2: i64, inner2: i64, outer: i64, outer2: i64, span: i64) -> i
 #[total]
 fn load_glyph_segs(idx: usize, x: i32, y: i32, size_px: i32, is_lower: bool) -> GlyphSegs {
     let mut g = GlyphSegs { x0: [0; 16], y0: [0; 16], x1: [0; 16], y1: [0; 16], len: 0 };
-    if idx >= 49 {
+    if idx >= 67 {
         return g;
     }
     let start = VFONT_OFFSETS[idx] as usize;
@@ -195,7 +227,7 @@ fn load_glyph_segs(idx: usize, x: i32, y: i32, size_px: i32, is_lower: bool) -> 
     let mut k: usize = 0;
     while k < cnt {
         let si = start + k;
-        if si < 268 {
+        if si < 336 {
             let p = VFONT_SEGS[si] as u32;
             let gx0 = ((p >> 12) & 15) as i64;
             let gy0 = ((p >> 8) & 15) as i64;

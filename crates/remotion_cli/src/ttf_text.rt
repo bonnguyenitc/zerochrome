@@ -1,0 +1,687 @@
+//! Pure-Rattle TrueType (`.ttf`) string rasterizer with a 1024x1024 shelf-packed
+//! glyph alpha atlas cache, UTF-8 decoding, kerning, and clip-aware alpha blitting.
+//!
+//! Uses only `remotion_fonts` (SFNT/cmap/glyf/aa/atlas) and `PageArena` scratch
+//! buffers allocated lazily when a scene declares one or more `FONT` directives.
+
+use remotion_fonts::{
+    aa_fill_alpha, advance_width, atlas_cache_key, atlas_new, atlas_place,
+    decode_glyph, find_table, flatten_contours, kern_adjust, parse_head,
+    parse_hhea, parse_maxp, select_cmap_subtable, sfnt_info, transform_points,
+    unicode_to_gid, AtlasState, DecodeState, FlattenResult, GlyfCtx,
+    TAG_CMAP, TAG_GLYF, TAG_HEAD, TAG_HHEA, TAG_HMTX, TAG_KERN, TAG_LOCA, TAG_MAXP,
+};
+use remotion_render::{Canvas, Rgba};
+use std::arena::{AllocBuf, PageArena, byte_slice, byte_view, view_mut};
+use std::fs;
+
+pub const MAX_TTF_FONTS: usize = 16;
+const ATLAS_W: usize = 1024;
+const ATLAS_H: usize = 1024;
+const CACHE_CAP: usize = 4096;
+const CACHE_MASK: usize = 4095;
+const MAX_GLYPH_DIM: i64 = 256;
+const GLYPH_TMP_BYTES: usize = 256 * 256;
+const MAX_TTF_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Copy, Clone)]
+pub struct TtfFace {
+    pub loaded: bool,
+    pub ok: bool,
+    pub raw: AllocBuf,
+    pub raw_len: usize,
+    pub ctx: GlyfCtx,
+    pub hmtx_off: u32,
+    pub num_hmetrics: u32,
+    pub upem: u32,
+    pub num_glyphs: u32,
+    pub cmap_sub_off: u32,
+    pub kern_off: u32,
+    pub kern_found: bool,
+    pub ascent: i64,
+    pub descent: i64,
+}
+
+#[derive(Copy, Clone)]
+pub struct GlyphEntry {
+    pub occupied: bool,
+    pub key: u64,
+    pub ax: u16,
+    pub ay: u16,
+    pub gw: u16,
+    pub gh: u16,
+    pub off_x: i16,
+    pub off_y: i16,
+    pub adv_q16: i64,
+}
+
+#[derive(Copy, Clone)]
+pub struct TtfEngine {
+    pub ready: bool,
+    pub faces: [TtfFace; 16],
+    pub atlas: AllocBuf,
+    pub atlas_state: AtlasState,
+    pub cache: AllocBuf,
+    pub pts: AllocBuf,
+    pub starts: AllocBuf,
+    pub px_x: AllocBuf,
+    pub px_y: AllocBuf,
+    pub poly_x: AllocBuf,
+    pub poly_y: AllocBuf,
+    pub poly_starts: AllocBuf,
+    pub meta: AllocBuf,
+    pub cross_x: AllocBuf,
+    pub cross_dir: AllocBuf,
+    pub row_acc: AllocBuf,
+    pub glyph_tmp: AllocBuf,
+}
+
+fn empty_alloc() -> AllocBuf {
+    AllocBuf { ptr_addr: 0, len: 0 }
+}
+
+fn empty_face() -> TtfFace {
+    TtfFace {
+        loaded: false,
+        ok: false,
+        raw: empty_alloc(),
+        raw_len: 0,
+        ctx: GlyfCtx { loca_off: 0, loca_len: 0, loc_fmt: 0, glyf_off: 0, num_glyphs: 0 },
+        hmtx_off: 0,
+        num_hmetrics: 0,
+        upem: 0,
+        num_glyphs: 0,
+        cmap_sub_off: 0,
+        kern_off: 0,
+        kern_found: false,
+        ascent: 0,
+        descent: 0,
+    }
+}
+
+fn empty_entry() -> GlyphEntry {
+    GlyphEntry {
+        occupied: false,
+        key: 0,
+        ax: 0,
+        ay: 0,
+        gw: 0,
+        gh: 0,
+        off_x: 0,
+        off_y: 0,
+        adv_q16: 0,
+    }
+}
+
+pub fn empty_engine() -> TtfEngine {
+    TtfEngine {
+        ready: false,
+        faces: [empty_face(); 16],
+        atlas: empty_alloc(),
+        atlas_state: atlas_new(ATLAS_W as i64, ATLAS_H as i64, 1),
+        cache: empty_alloc(),
+        pts: empty_alloc(),
+        starts: empty_alloc(),
+        px_x: empty_alloc(),
+        px_y: empty_alloc(),
+        poly_x: empty_alloc(),
+        poly_y: empty_alloc(),
+        poly_starts: empty_alloc(),
+        meta: empty_alloc(),
+        cross_x: empty_alloc(),
+        cross_dir: empty_alloc(),
+        row_acc: empty_alloc(),
+        glyph_tmp: empty_alloc(),
+    }
+}
+
+fn clear_cache_table(eng: &mut TtfEngine) {
+    let entries = unsafe { view_mut::<GlyphEntry>(eng.cache.ptr_addr as *mut GlyphEntry, CACHE_CAP) };
+    let mut i: usize = 0;
+    while i < CACHE_CAP {
+        entries[i] = empty_entry();
+        i += 1;
+    }
+    eng.atlas_state = atlas_new(ATLAS_W as i64, ATLAS_H as i64, 1);
+}
+
+pub fn init_engine(arena: &mut PageArena, needed: bool) -> Option<TtfEngine> {
+    if !needed {
+        return Some(empty_engine());
+    }
+    let atlas = arena.alloc_bytes(ATLAS_W * ATLAS_H);
+    let cache_ptr = arena.alloc_typed::<GlyphEntry>(CACHE_CAP);
+    let pts = arena.alloc_bytes(4 * 2048 * 8);
+    let starts = arena.alloc_bytes(512 * 4);
+    let px_x = arena.alloc_bytes(2048 * 8);
+    let px_y = arena.alloc_bytes(2048 * 8);
+    let poly_x = arena.alloc_bytes(8192 * 8);
+    let poly_y = arena.alloc_bytes(8192 * 8);
+    let poly_starts = arena.alloc_bytes(512 * 4);
+    let meta = arena.alloc_bytes(8 * 4);
+    let cross_x = arena.alloc_bytes(2048 * 8);
+    let cross_dir = arena.alloc_bytes(2048);
+    let row_acc = arena.alloc_bytes(512 * 8);
+    let glyph_tmp = arena.alloc_bytes(GLYPH_TMP_BYTES);
+
+    if atlas.ptr_addr == 0
+        || cache_ptr.is_null()
+        || pts.ptr_addr == 0
+        || starts.ptr_addr == 0
+        || px_x.ptr_addr == 0
+        || px_y.ptr_addr == 0
+        || poly_x.ptr_addr == 0
+        || poly_y.ptr_addr == 0
+        || poly_starts.ptr_addr == 0
+        || meta.ptr_addr == 0
+        || cross_x.ptr_addr == 0
+        || cross_dir.ptr_addr == 0
+        || row_acc.ptr_addr == 0
+        || glyph_tmp.ptr_addr == 0
+    {
+        return None;
+    }
+
+    let mut eng = TtfEngine {
+        ready: true,
+        faces: [empty_face(); 16],
+        atlas,
+        atlas_state: atlas_new(ATLAS_W as i64, ATLAS_H as i64, 1),
+        cache: AllocBuf { ptr_addr: cache_ptr as usize, len: CACHE_CAP },
+        pts,
+        starts,
+        px_x,
+        px_y,
+        poly_x,
+        poly_y,
+        poly_starts,
+        meta,
+        cross_x,
+        cross_dir,
+        row_acc,
+        glyph_tmp,
+    };
+    clear_cache_table(&mut eng);
+    Some(eng)
+}
+
+fn face_bytes<'a>(face: &TtfFace) -> &'a [u8] {
+    if !face.ok || face.raw.ptr_addr == 0 || face.raw_len == 0 {
+        return b"";
+    }
+    let full = unsafe { byte_view(face.raw) };
+    let n = if face.raw_len <= full.len() { face.raw_len } else { full.len() };
+    full.split_at(n).0
+}
+
+pub fn ensure_face_loaded(
+    eng: &mut TtfEngine,
+    slot_id: usize,
+    path: &[u8],
+    root_fd: u32,
+    arena: &mut PageArena,
+) -> bool {
+    if !eng.ready || slot_id >= MAX_TTF_FONTS {
+        return false;
+    }
+    if eng.faces[slot_id].loaded {
+        return eng.faces[slot_id].ok;
+    }
+    eng.faces[slot_id].loaded = true;
+    eng.faces[slot_id].ok = false;
+
+    let sz = match fs::asset_file_size(root_fd, path) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if sz < 12 || sz > MAX_TTF_FILE_BYTES {
+        return false;
+    }
+    let need = sz as usize;
+    let rawb = arena.alloc_bytes(need);
+    if rawb.ptr_addr == 0 || rawb.len < need {
+        return false;
+    }
+    let full = unsafe { byte_slice(rawb) };
+    let dst = full.split_at_mut(need).0;
+    let got = match fs::read_asset_into(root_fd, path, dst) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    if got < 12 {
+        return false;
+    }
+    let ro = unsafe { byte_view(rawb) };
+    let input = ro.split_at(got).0;
+
+    let info = sfnt_info(input, 0);
+    if !info.valid {
+        return false;
+    }
+    let head_rec = find_table(input, info.offset, TAG_HEAD);
+    let maxp_rec = find_table(input, info.offset, TAG_MAXP);
+    let hhea_rec = find_table(input, info.offset, TAG_HHEA);
+    let hmtx_rec = find_table(input, info.offset, TAG_HMTX);
+    let loca_rec = find_table(input, info.offset, TAG_LOCA);
+    let glyf_rec = find_table(input, info.offset, TAG_GLYF);
+    let cmap_rec = find_table(input, info.offset, TAG_CMAP);
+    let kern_rec = find_table(input, info.offset, TAG_KERN);
+    if !head_rec.found || !maxp_rec.found || !hhea_rec.found || !hmtx_rec.found
+        || !loca_rec.found || !glyf_rec.found || !cmap_rec.found
+    {
+        return false;
+    }
+    let head = parse_head(input, head_rec.offset);
+    let maxp = parse_maxp(input, maxp_rec.offset);
+    let hhea = parse_hhea(input, hhea_rec.offset);
+    let sub = select_cmap_subtable(input, cmap_rec.offset);
+    if !head.valid || !maxp.valid || !hhea.valid || !sub.found || head.units_per_em == 0 {
+        return false;
+    }
+
+    eng.faces[slot_id] = TtfFace {
+        loaded: true,
+        ok: true,
+        raw: rawb,
+        raw_len: got,
+        ctx: GlyfCtx {
+            loca_off: loca_rec.offset,
+            loca_len: loca_rec.length,
+            loc_fmt: head.index_to_loc_format,
+            glyf_off: glyf_rec.offset,
+            num_glyphs: maxp.num_glyphs,
+        },
+        hmtx_off: hmtx_rec.offset,
+        num_hmetrics: hhea.num_hmetrics,
+        upem: head.units_per_em,
+        num_glyphs: maxp.num_glyphs,
+        cmap_sub_off: sub.offset,
+        kern_off: kern_rec.offset,
+        kern_found: kern_rec.found,
+        ascent: hhea.ascent,
+        descent: hhea.descent,
+    };
+    true
+}
+
+fn floor_q16(v: i64) -> i64 {
+    if v >= 0 {
+        v / 65536
+    } else {
+        -(((-v) + 65535) / 65536)
+    }
+}
+
+fn ceil_q16(v: i64) -> i64 {
+    floor_q16(v + 65535)
+}
+
+fn round_q16(v: i64) -> i64 {
+    floor_q16(v + 32768)
+}
+
+fn hash_slot(key: u64) -> usize {
+    let h = key.wrapping_mul(0x9E3779B97F4A7C15u64);
+    ((h >> 52) as usize) & CACHE_MASK
+}
+
+fn lookup_cached(entries: &[GlyphEntry], key: u64) -> (bool, usize) {
+    let start = hash_slot(key);
+    let mut step: usize = 0;
+    while step < 64 {
+        let idx = (start + step) & CACHE_MASK;
+        let e = entries[idx];
+        if !e.occupied {
+            return (false, idx);
+        }
+        if e.key == key {
+            return (true, idx);
+        }
+        step += 1;
+    }
+    (false, start)
+}
+
+fn next_utf8_cp(bytes: &[u8], pos: usize) -> (u32, usize) {
+    if pos >= bytes.len() {
+        return (0, pos);
+    }
+    let b0 = bytes[pos] as u32;
+    if b0 < 128 {
+        return (b0, pos + 1);
+    }
+    if (b0 & 0xE0) == 0xC0 && pos + 1 < bytes.len() {
+        let b1 = bytes[pos + 1] as u32;
+        if (b1 & 0xC0) == 0x80 {
+            return (((b0 & 0x1F) << 6) | (b1 & 0x3F), pos + 2);
+        }
+    }
+    if (b0 & 0xF0) == 0xE0 && pos + 2 < bytes.len() {
+        let b1 = bytes[pos + 1] as u32;
+        let b2 = bytes[pos + 2] as u32;
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+            return (((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), pos + 3);
+        }
+    }
+    if (b0 & 0xF8) == 0xF0 && pos + 3 < bytes.len() {
+        let b1 = bytes[pos + 1] as u32;
+        let b2 = bytes[pos + 2] as u32;
+        let b3 = bytes[pos + 3] as u32;
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+            return (
+                ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F),
+                pos + 4,
+            );
+        }
+    }
+    (63, pos + 1)
+}
+
+fn zero_slice(buf: &mut [u8], n: usize) {
+    let lim = if n <= buf.len() { n } else { buf.len() };
+    let mut i: usize = 0;
+    while i < lim {
+        buf[i] = 0;
+        i += 1;
+    }
+}
+
+fn get_or_rasterize_glyph(
+    eng: &mut TtfEngine,
+    font_id: usize,
+    gid: u32,
+    size_px: u32,
+    scale_q16: i64,
+) -> GlyphEntry {
+    let key = atlas_cache_key(font_id as u32, gid, size_px);
+    {
+        let entries = unsafe { view_mut::<GlyphEntry>(eng.cache.ptr_addr as *mut GlyphEntry, CACHE_CAP) };
+        let (hit, idx) = lookup_cached(entries, key);
+        if hit {
+            return entries[idx];
+        }
+    }
+
+    let face = eng.faces[font_id];
+    let bytes = face_bytes(&face);
+    let adv_fu = advance_width(bytes, face.hmtx_off, face.num_hmetrics, gid);
+    let adv_q16 = adv_fu * scale_q16;
+
+    let mut entry = GlyphEntry {
+        occupied: true,
+        key,
+        ax: 0,
+        ay: 0,
+        gw: 0,
+        gh: 0,
+        off_x: 0,
+        off_y: 0,
+        adv_q16,
+    };
+
+    if gid < face.num_glyphs {
+        let pts = unsafe { view_mut::<i64>(eng.pts.ptr_addr as *mut i64, 4 * 2048) };
+        let starts = unsafe { view_mut::<u32>(eng.starts.ptr_addr as *mut u32, 512) };
+        let st = decode_glyph(
+            bytes,
+            face.ctx,
+            gid,
+            0,
+            DecodeState { n_pts: 0, n_contours: 0, ok: true },
+            pts,
+            starts,
+        );
+        if st.ok && st.n_contours > 0 && st.n_pts > 0 {
+            let mut min_x: i64 = (pts[0] * scale_q16) / 65536;
+            let mut max_x: i64 = min_x;
+            let mut min_y: i64 = -((pts[1] * scale_q16) / 65536);
+            let mut max_y: i64 = min_y;
+            let mut i: usize = 1;
+            while i < st.n_pts as usize {
+                let rx = (pts[i * 4] * scale_q16) / 65536;
+                let ry = -((pts[i * 4 + 1] * scale_q16) / 65536);
+                if rx < min_x { min_x = rx; }
+                if rx > max_x { max_x = rx; }
+                if ry < min_y { min_y = ry; }
+                if ry > max_y { max_y = ry; }
+                i += 1;
+            }
+            let bx0 = floor_q16(min_x) - 1;
+            let by0 = floor_q16(min_y) - 1;
+            let bx1 = ceil_q16(max_x) + 1;
+            let by1 = ceil_q16(max_y) + 1;
+            let mut gw = bx1 - bx0;
+            let mut gh = by1 - by0;
+            if gw > MAX_GLYPH_DIM { gw = MAX_GLYPH_DIM; }
+            if gh > MAX_GLYPH_DIM { gh = MAX_GLYPH_DIM; }
+
+            if gw > 0 && gh > 0 {
+                let px_x = unsafe { view_mut::<i64>(eng.px_x.ptr_addr as *mut i64, 2048) };
+                let px_y = unsafe { view_mut::<i64>(eng.px_y.ptr_addr as *mut i64, 2048) };
+                let poly_x = unsafe { view_mut::<i64>(eng.poly_x.ptr_addr as *mut i64, 8192) };
+                let poly_y = unsafe { view_mut::<i64>(eng.poly_y.ptr_addr as *mut i64, 8192) };
+                let poly_starts = unsafe { view_mut::<u32>(eng.poly_starts.ptr_addr as *mut u32, 512) };
+                let meta = unsafe { view_mut::<u32>(eng.meta.ptr_addr as *mut u32, 8) };
+                let cross_x = unsafe { view_mut::<i64>(eng.cross_x.ptr_addr as *mut i64, 2048) };
+                let cross_dir = unsafe { byte_slice(eng.cross_dir) };
+                let row_acc = unsafe { view_mut::<i64>(eng.row_acc.ptr_addr as *mut i64, 512) };
+                let glyph_tmp = unsafe { byte_slice(eng.glyph_tmp) };
+
+                let ok_t = transform_points(
+                    pts,
+                    st.n_pts,
+                    scale_q16,
+                    -(bx0 * 65536),
+                    -(by0 * 65536),
+                    px_x,
+                    px_y,
+                );
+                let mut res = FlattenResult { n_poly: 0, n_contours: 0, ok: false };
+                if ok_t {
+                    res = flatten_contours(
+                        px_x, px_y, pts, st.n_pts, starts, st.n_contours,
+                        poly_x, poly_y, poly_starts, meta, 8192,
+                    );
+                }
+                if res.ok && res.n_poly >= 3 && res.n_contours > 0 {
+                    let tile_bytes = (gw as usize) * (gh as usize);
+                    zero_slice(glyph_tmp, tile_bytes);
+                    let filled = aa_fill_alpha(
+                        glyph_tmp, gw as u32, gh as u32,
+                        poly_x, poly_y, poly_starts,
+                        res.n_poly, res.n_contours,
+                        cross_x, cross_dir, row_acc,
+                    );
+                    if filled {
+                        let mut pl = atlas_place(eng.atlas_state, gw, gh);
+                        if !pl.ok {
+                            clear_cache_table(eng);
+                            pl = atlas_place(eng.atlas_state, gw, gh);
+                        }
+                        if pl.ok {
+                            eng.atlas_state = pl.state;
+                            let atlas_buf = unsafe { byte_slice(eng.atlas) };
+                            let ax = pl.x as usize;
+                            let ay = pl.y as usize;
+                            let uw = gw as usize;
+                            let uh = gh as usize;
+                            let mut ry_i: usize = 0;
+                            while ry_i < uh {
+                                let src_row = ry_i * uw;
+                                let dst_row = (ay + ry_i) * ATLAS_W + ax;
+                                let mut rx_i: usize = 0;
+                                while rx_i < uw {
+                                    atlas_buf[dst_row + rx_i] = glyph_tmp[src_row + rx_i];
+                                    rx_i += 1;
+                                }
+                                ry_i += 1;
+                            }
+                            entry.ax = ax as u16;
+                            entry.ay = ay as u16;
+                            entry.gw = uw as u16;
+                            entry.gh = uh as u16;
+                            entry.off_x = bx0 as i16;
+                            entry.off_y = by0 as i16;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let entries = unsafe { view_mut::<GlyphEntry>(eng.cache.ptr_addr as *mut GlyphEntry, CACHE_CAP) };
+    let (_, slot) = lookup_cached(entries, key);
+    entries[slot] = entry;
+    entry
+}
+
+fn measure_utf8_q16(
+    eng: &TtfEngine,
+    font_id: usize,
+    text: &[u8],
+    scale_q16: i64,
+) -> i64 {
+    let face = eng.faces[font_id];
+    let bytes = face_bytes(&face);
+    let mut pos: usize = 0;
+    let mut pen_q16: i64 = 0;
+    let mut prev_gid: u32 = 0;
+    let mut has_prev = false;
+    while pos < text.len() {
+        let (cp, next_pos) = next_utf8_cp(text, pos);
+        pos = next_pos;
+        let gid = unicode_to_gid(bytes, face.cmap_sub_off, cp);
+        if has_prev && face.kern_found {
+            let k = kern_adjust(bytes, face.kern_off, prev_gid, gid);
+            pen_q16 += k * scale_q16;
+        }
+        let adv_fu = advance_width(bytes, face.hmtx_off, face.num_hmetrics, gid);
+        pen_q16 += adv_fu * scale_q16;
+        prev_gid = gid;
+        has_prev = true;
+    }
+    pen_q16
+}
+
+fn blit_glyph_clipped(
+    canvas: &mut Canvas<'_>,
+    atlas_ro: &[u8],
+    e: GlyphEntry,
+    dest_x: i32,
+    dest_y: i32,
+    col: Rgba,
+) {
+    if e.gw == 0 || e.gh == 0 || col.a == 0 {
+        return;
+    }
+    let gw = e.gw as i32;
+    let gh = e.gh as i32;
+    let c_left = canvas.clip.x;
+    let c_top = canvas.clip.y;
+    let c_right = canvas.clip.right();
+    let c_bottom = canvas.clip.bottom();
+
+    let x0 = if dest_x < c_left { c_left } else { dest_x };
+    let y0 = if dest_y < c_top { c_top } else { dest_y };
+    let x1 = if dest_x + gw > c_right { c_right } else { dest_x + gw };
+    let y1 = if dest_y + gh > c_bottom { c_bottom } else { dest_y + gh };
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let ax = e.ax as usize;
+    let ay = e.ay as usize;
+    let ca = col.a as u32;
+    let mut py = y0;
+    while py < y1 {
+        let src_row = (ay + ((py - dest_y) as usize)) * ATLAS_W + ax;
+        let mut px = x0;
+        while px < x1 {
+            let a_byte = atlas_ro[src_row + ((px - dest_x) as usize)] as u32;
+            if a_byte > 0 {
+                let eff_a = if ca == 255 {
+                    a_byte as u8
+                } else {
+                    ((a_byte * ca + 127) / 255) as u8
+                };
+                if eff_a > 0 {
+                    canvas.blend_pixel(px, py, Rgba::rgba(col.r, col.g, col.b, eff_a));
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+pub fn draw_ttf_text(
+    canvas: &mut Canvas<'_>,
+    eng: &mut TtfEngine,
+    font_id: usize,
+    text: &[u8],
+    anchor_x: i32,
+    top_y: i32,
+    size_px_raw: i32,
+    col: Rgba,
+    align: i32,
+) {
+    if !eng.ready || font_id >= MAX_TTF_FONTS || text.len() == 0 || col.a == 0 {
+        return;
+    }
+    let face = eng.faces[font_id];
+    if !face.ok || face.upem == 0 {
+        return;
+    }
+    let size_px: u32 = if size_px_raw < 4 {
+        4
+    } else if size_px_raw > 240 {
+        240
+    } else {
+        size_px_raw as u32
+    };
+    let scale_q16: i64 = ((size_px as i64) * 65536) / (face.upem as i64);
+    let baseline_y: i32 = top_y + (round_q16(face.ascent * scale_q16) as i32);
+
+    // Quick vertical reject against active canvas clip rect.
+    let line_top = top_y - 4;
+    let line_bot = baseline_y + (round_q16((-face.descent) * scale_q16) as i32) + 8;
+    if line_bot < canvas.clip.y || line_top >= canvas.clip.bottom() {
+        return;
+    }
+
+    let mut pen_q16: i64 = (anchor_x as i64) * 65536;
+    if align == 1 {
+        let total_w = measure_utf8_q16(eng, font_id, text, scale_q16);
+        pen_q16 -= total_w / 2;
+    } else if align == 2 {
+        let total_w = measure_utf8_q16(eng, font_id, text, scale_q16);
+        pen_q16 -= total_w;
+    }
+
+    let mut pos: usize = 0;
+    let mut prev_gid: u32 = 0;
+    let mut has_prev = false;
+    while pos < text.len() {
+        let (cp, next_pos) = next_utf8_cp(text, pos);
+        pos = next_pos;
+        let gid = {
+            let bytes = face_bytes(&eng.faces[font_id]);
+            unicode_to_gid(bytes, eng.faces[font_id].cmap_sub_off, cp)
+        };
+        if has_prev && eng.faces[font_id].kern_found {
+            let bytes = face_bytes(&eng.faces[font_id]);
+            let k = kern_adjust(bytes, eng.faces[font_id].kern_off, prev_gid, gid);
+            pen_q16 += k * scale_q16;
+        }
+        let e = get_or_rasterize_glyph(eng, font_id, gid, size_px, scale_q16);
+        if e.gw > 0 && e.gh > 0 {
+            let dest_x = (round_q16(pen_q16) as i32) + (e.off_x as i32);
+            let dest_y = baseline_y + (e.off_y as i32);
+            let atlas_ro = unsafe { byte_view(eng.atlas) };
+            blit_glyph_clipped(canvas, atlas_ro, e, dest_x, dest_y, col);
+        }
+        pen_q16 += e.adv_q16;
+        prev_gid = gid;
+        has_prev = true;
+    }
+}

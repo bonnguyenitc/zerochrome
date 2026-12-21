@@ -168,48 +168,50 @@ export const random = official ? official.random : fallbackRandom;
 export const interpolate = official ? official.interpolate : fallbackInterpolate;
 export const Easing = official ? official.Easing : fallbackEasing;
 export const spring = official ? official.spring : function springFallback(opts) {
-  // Damped harmonic oscillator fallback (same physics as Remotion's springCalculation).
-  const { frame, fps, config = {}, from = 0, to = 1, durationInFrames, delay = 0, reverse = false } = opts || {};
-  const damping = config.damping ?? 10;
-  const mass = config.mass ?? 1;
-  const stiffness = config.stiffness ?? 100;
+  // Exact closed-form damped harmonic oscillator matching Remotion's springCalculation.
+  const { frame, fps = 30, config = {}, from = 0, to = 1, durationInFrames, delay = 0, reverse = false } = opts || {};
+  const c = config.damping ?? 10;
+  const m = config.mass ?? 1;
+  const k = config.stiffness ?? 100;
   let f = frame;
   if (reverse) f = (durationInFrames ?? 60) - f;
   f -= delay;
   if (f <= 0) return from;
-  const c = damping;
-  const m = mass;
-  const k = stiffness;
-  const zeta = c / (2 * Math.sqrt(k * m));
   const omega0 = Math.sqrt(k / m);
-  let cur = 0;
-  let vel = 0;
-  const steps = Math.floor(f);
-  for (let i = 0; i <= steps; i++) {
-    const t = 1 / fps;
+  const zeta = c / (2 * Math.sqrt(k * m));
+  const evalAt = (t) => {
+    let val;
     if (zeta < 1) {
       const omega1 = omega0 * Math.sqrt(1 - zeta * zeta);
-      const env = Math.exp(-zeta * omega0 * t);
-      const pos = 1 - env * ((vel + zeta * omega0 * (1 - cur)) / omega1 * Math.sin(omega1 * t) + (1 - cur) * Math.cos(omega1 * t));
-      const v = zeta * omega0 * (1 - pos) - env * (Math.cos(omega1 * t) * (vel + zeta * omega0 * (1 - cur)) - omega1 * (1 - cur) * Math.sin(omega1 * t));
-      cur = pos;
-      vel = v;
+      val = 1 - Math.exp(-zeta * omega0 * t) * (Math.cos(omega1 * t) + ((zeta * omega0) / omega1) * Math.sin(omega1 * t));
     } else {
-      const env = Math.exp(-omega0 * t);
-      const pos = 1 - env * ((1 - cur) + (vel + omega0 * (1 - cur)) * t);
-      const v = env * (vel * (t * omega0 - 1) + t * (1 - cur) * omega0 * omega0);
-      cur = pos;
-      vel = v;
+      // Remotion clamps overdamped configs (e.g. damping: 200) to critical damping (zeta = 1).
+      val = 1 - Math.exp(-omega0 * t) * (1 + omega0 * t);
     }
+    if (config.overshootClamping && val > 1) val = 1;
+    return val;
+  };
+  let t = f / fps;
+  if (durationInFrames && durationInFrames > 0) {
+    let settled = 0;
+    for (let i = 1; i < 6000; i++) {
+      if (Math.abs(evalAt(i / fps) - 1) < 0.005) {
+        settled = i;
+        break;
+      }
+    }
+    if (settled > 0) t = ((f * settled) / durationInFrames) / fps;
   }
-  if (config.overshootClamping) cur = Math.min(cur, 1);
-  return from + cur * (to - from);
+  return from + evalAt(t) * (to - from);
 };
-export const measureSpring = official ? official.measureSpring : function measureSpringFallback() {
+export const measureSpring = official ? official.measureSpring : function measureSpringFallback(opts = {}) {
+  const fps = opts.fps ?? 30;
+  const config = opts.config ?? {};
+  const threshold = opts.threshold ?? 0.005;
   let f = 0;
-  while (f < 600) {
-    const v = spring({ frame: f, fps: 30 });
-    if (Math.abs(v - 1) < 0.005) return f;
+  while (f < 6000) {
+    const v = spring({ frame: f, fps, config });
+    if (Math.abs(v - 1) < threshold) return f;
     f++;
   }
   return f;

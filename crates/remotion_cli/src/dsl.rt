@@ -6,6 +6,8 @@
 //! asset-root escape; pure pixel kernels operate over caller-owned slices.
 
 use crate::io;
+use crate::ttf_text::{self, MAX_TTF_FONTS, TtfEngine};
+use remotion_core::layout::Rect;
 use remotion_3d::{MeshKind, ProjTri, draw_mesh_3d_scratch};
 use remotion_animate::{Easing, SCALE, SpringConfig, ease, interpolate_clamped, spring};
 use remotion_animate::trig::TURN_Q16;
@@ -80,6 +82,9 @@ pub enum DslKind {
     Waveform,
     Rain,
     Sparkle,
+    Clip,
+    Unclip,
+    TtfText,
 }
 
 #[derive(Copy, Clone)]
@@ -101,6 +106,18 @@ pub struct DslCaption {
     pub end_frame: u32,
     pub str_off: u32,
     pub str_len: u32,
+}
+
+#[derive(Copy, Clone)]
+pub struct DslFont {
+    pub present: bool,
+    pub str_off: u32,
+    pub str_len: u32,
+    pub line_no: u32,
+}
+
+fn empty_dsl_font() -> DslFont {
+    DslFont { present: false, str_off: 0, str_len: 0, line_no: 0 }
 }
 
 #[derive(Copy, Clone)]
@@ -145,6 +162,8 @@ pub struct DslScene<'a> {
     pub audio_count: usize,
     pub audio_files: &'a mut [DslAudioFile],
     pub audio_file_count: usize,
+    pub fonts: [DslFont; 16],
+    pub font_count: u32,
     pub pool: AllocBuf,
     pub pool_len: usize,
     pub issues: &'a mut [DslIssue],
@@ -177,6 +196,7 @@ pub struct RenderEnv<'a> {
     pub blur: AllocBuf,
     pub star: AllocBuf,
     pub proj: AllocBuf,
+    pub ttf: TtfEngine,
 }
 
 fn empty_alloc() -> AllocBuf {
@@ -919,8 +939,46 @@ fn parse_score_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize) -> u32 {
     0
 }
 
+fn parse_font_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 1];
+    let (n, p1, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    if n < 1 { return ISSUE_ARGS; }
+    if v[0] < 0 || v[0] >= (MAX_TTF_FONTS as i64) { return ISSUE_ARGS; }
+    let (off, len, qe) = finish_quoted_str(scene, line, p1);
+    if qe != 0 { return qe; }
+    let idx = v[0] as usize;
+    if !scene.fonts[idx].present {
+        scene.font_count += 1;
+    }
+    scene.fonts[idx] = DslFont { present: true, str_off: off, str_len: len, line_no };
+    0
+}
+
+fn parse_ttftext_cmd(scene: &mut DslScene<'_>, line: &[u8], pos: usize, line_no: u32) -> u32 {
+    let mut v = [0i64; 11];
+    let (n, p1, bad) = parse_ints(line, pos, &mut v);
+    if bad { return ISSUE_INT; }
+    if n < 11 { return ISSUE_ARGS; }
+    let (off, len, qe) = finish_quoted_str(scene, line, p1);
+    if qe != 0 { return qe; }
+    let mut l = empty_layer();
+    l.kind = DslKind::TtfText;
+    l.from = to_u32_nonneg(v[0]);
+    l.dur = to_u32_nonneg(v[1]);
+    l.str_off = off;
+    l.str_len = len;
+    l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), to_i32(v[10]), 0, 0, 0];
+    l.c = [clamp_u8_i64(v[6]), clamp_u8_i64(v[7]), clamp_u8_i64(v[8]), clamp_u8_i64(v[9]), 0, 0];
+    push_layer(scene, l, line_no)
+}
+
 fn parse_line_v5(scene: &mut DslScene<'_>, cmd: &[u8], line: &[u8], p1: usize, line_no: u32) -> u32 {
-    if bytes_eq(cmd, b"MESH_BG") {
+    if bytes_eq(cmd, b"FONT") {
+        parse_font_cmd(scene, line, p1, line_no)
+    } else if bytes_eq(cmd, b"TTFTEXT") {
+        parse_ttftext_cmd(scene, line, p1, line_no)
+    } else if bytes_eq(cmd, b"MESH_BG") {
         parse_cinema_a(scene, 0, line, p1, line_no)
     } else if bytes_eq(cmd, b"ORB") {
         parse_orb_cmd(scene, line, p1, line_no)
@@ -1002,6 +1060,27 @@ fn parse_line_geom_b(scene: &mut DslScene<'_>, cmd: &[u8], line: &[u8], p1: usiz
         parse_bar_blur(scene, true, line, p1, line_no)
     } else if bytes_eq(cmd, b"BLUR") {
         parse_bar_blur(scene, false, line, p1, line_no)
+    } else if bytes_eq(cmd, b"CLIP") {
+        let mut v = [0i64; 6];
+        let (n, _p2, bad) = parse_ints(line, p1, &mut v);
+        if bad { return ISSUE_INT; }
+        if n < 6 { return ISSUE_ARGS; }
+        let mut l = empty_layer();
+        l.kind = DslKind::Clip;
+        l.from = to_u32_nonneg(v[0]);
+        l.dur = to_u32_nonneg(v[1]);
+        l.p = [to_i32(v[2]), to_i32(v[3]), to_i32(v[4]), to_i32(v[5]), 0, 0, 0, 0];
+        push_layer(scene, l, line_no)
+    } else if bytes_eq(cmd, b"UNCLIP") {
+        let mut v = [0i64; 2];
+        let (n, _p2, bad) = parse_ints(line, p1, &mut v);
+        if bad { return ISSUE_INT; }
+        if n < 2 { return ISSUE_ARGS; }
+        let mut l = empty_layer();
+        l.kind = DslKind::Unclip;
+        l.from = to_u32_nonneg(v[0]);
+        l.dur = to_u32_nonneg(v[1]);
+        push_layer(scene, l, line_no)
     } else {
         parse_line_geom_c(scene, cmd, line, p1, line_no)
     }
@@ -1077,7 +1156,7 @@ fn build_scene_skeleton<'a>(
         width: 640, height: 360, fps: 30, duration: 120,
         score_enabled: false, score_start: 0, score_dur: 0, score_bpm: 124, score_vol_pct: 100,
         layers, layer_count: 0, captions, caption_count: 0, audio, audio_count: 0,
-        audio_files, audio_file_count: 0, pool, pool_len: 0,
+        audio_files, audio_file_count: 0, fonts: [empty_dsl_font(); 16], font_count: 0, pool, pool_len: 0,
         issues, issue_count: 0, error_count: 0, max_pixels,
     })
 }
@@ -1544,6 +1623,31 @@ fn render_fx_layer(canvas: &mut Canvas<'_>, l: &DslLayer, local: u32, dur: u32) 
     }
 }
 
+fn render_ttftext_layer(
+    canvas: &mut Canvas<'_>,
+    scene: &DslScene<'_>,
+    l: &DslLayer,
+    env: &mut RenderEnv<'_>,
+) -> bool {
+    let mut fid = if l.p[0] < 0 { 0usize } else { l.p[0] as usize };
+    if fid >= MAX_TTF_FONTS || !scene.fonts[fid].present {
+        if scene.fonts[0].present {
+            fid = 0;
+        } else {
+            return true;
+        }
+    }
+    let fdef = scene.fonts[fid];
+    let fpath = pool_slice(scene, fdef.str_off, fdef.str_len);
+    if !ttf_text::ensure_face_loaded(&mut env.ttf, fid, fpath, env.root_fd, env.arena) {
+        return false;
+    }
+    let txt = pool_slice(scene, l.str_off, l.str_len);
+    let col = Rgba::rgba(l.c[0], l.c[1], l.c[2], l.c[3]);
+    ttf_text::draw_ttf_text(canvas, &mut env.ttf, fid, txt, l.p[1], l.p[2], l.p[3], col, l.p[4]);
+    true
+}
+
 fn render_text_layer(canvas: &mut Canvas<'_>, scene: &DslScene<'_>, l: &DslLayer, t_q16: i64, vector: bool) {
     let txt = pool_slice(scene, l.str_off, l.str_len);
     let y = lerp_i32_q16(l.p[1], l.p[2], t_q16);
@@ -1649,6 +1753,15 @@ fn render_layer(
         DslKind::Grain => { render_grain_layer(canvas, l, frame); true }
         DslKind::Text => { render_text_layer(canvas, scene, l, t_q16, false); true }
         DslKind::VText => { render_text_layer(canvas, scene, l, t_q16, true); true }
+        DslKind::TtfText => render_ttftext_layer(canvas, scene, l, env),
+        DslKind::Clip => {
+            canvas.set_clip(Rect::new(l.p[0], l.p[1], l.p[2], l.p[3]));
+            true
+        }
+        DslKind::Unclip => {
+            canvas.clear_clip();
+            true
+        }
         DslKind::Mesh3D => render_mesh3d_layer(canvas, l, local, env),
         DslKind::Noise | DslKind::Leak | DslKind::Lut => { render_fx_layer(canvas, l, local, dur); true }
         DslKind::MeshBg | DslKind::PinwheelOrb | DslKind::HexRadar
@@ -1718,6 +1831,7 @@ fn render_dsl_frame(
         }
         i += 1;
     }
+    canvas.clear_clip();
     render_dsl_captions(&mut canvas, scene, frame);
     true
 }
@@ -1783,12 +1897,27 @@ fn preflight_audio_files(scene: &DslScene<'_>, root_fd: u32) -> u32 {
     0
 }
 
+fn preflight_fonts(scene: &DslScene<'_>, root_fd: u32) -> u32 {
+    let mut i: usize = 0;
+    while i < MAX_TTF_FONTS {
+        let f = scene.fonts[i];
+        if f.present {
+            let rc = check_asset_regular(root_fd, pool_slice(scene, f.str_off, f.str_len), f.line_no);
+            if rc != 0 { return rc; }
+        }
+        i += 1;
+    }
+    0
+}
+
 fn preflight_assets(scene: &DslScene<'_>, root_fd: u32) -> u32 {
     let r1 = preflight_static_layers(scene, root_fd);
     if r1 != 0 { return r1; }
     let r2 = preflight_video_layers(scene, root_fd);
     if r2 != 0 { return r2; }
-    preflight_audio_files(scene, root_fd)
+    let r3 = preflight_audio_files(scene, root_fd);
+    if r3 != 0 { return r3; }
+    preflight_fonts(scene, root_fd)
 }
 
 fn mix_dsl_audio_files(
@@ -1905,6 +2034,10 @@ fn build_render_env<'a>(
     if blur.ptr_addr == 0 || star.ptr_addr == 0 || proj.ptr_addr == 0 {
         return None;
     }
+    let ttf = match ttf_text::init_engine(arena, scene.font_count > 0) {
+        Some(e) => e,
+        None => return None,
+    };
     Some(RenderEnv {
         arena,
         slots,
@@ -1912,6 +2045,7 @@ fn build_render_env<'a>(
         blur,
         star,
         proj,
+        ttf,
     })
 }
 
