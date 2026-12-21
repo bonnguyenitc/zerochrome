@@ -361,6 +361,39 @@ export function createRuntime(opts = {}) {
       isReadOnlyStudio: false, isClientSideRendering: false,
     };
   }
+  function canvasMedia({src, width, height, fit = 'fill', style, className, hidden, effects, onCanvasUpdated, onError,
+    cropLeft, cropRight, cropTop, cropBottom, from, durationInFrames, trimBefore, loop,
+    loopBehavior = 'loop', playbackRate, freeze}, animated) {
+    if (hidden) return null;
+    for (const [name,value] of Object.entries({width,height})) {
+      if (value != null && (!Number.isSafeInteger(value) || value<=0)) {
+        throw new Error('Canvas ' + name + ' must be a positive integer');
+      }
+    }
+    if (!['fill','contain','cover'].includes(fit)) throw new Error('Invalid canvas fit: ' + fit);
+    if (!['loop','pause-after-finish','clear-after-finish','repeat','extend'].includes(loopBehavior)) {
+      throw new Error('Invalid AnimatedImage loopBehavior: ' + loopBehavior);
+    }
+    if (effects?.length || cropLeft || cropRight || cropTop || cropBottom || onCanvasUpdated) {
+      throw new Error('Tier A does not support canvas effects, cropping or onCanvasUpdated');
+    }
+    // Resolve an implicit loop after the asset is mounted. Its period
+    // depends on the decoded image, not the parent composition's duration.
+    const intrinsicLoop = animated && loop && durationInFrames == null
+      ? {trimBefore,playbackRate,freeze} : null;
+    const canvas = createElement('rattle-canvas', {
+      src, width, height, fit, style, className, animated, loopBehavior, onError, intrinsicLoop,
+    });
+    if (intrinsicLoop) return createElement(SequenceMarker,{from,layout:'none'},canvas);
+    return createElement(SequenceMarker, {
+      from, durationInFrames, trimBefore, loop, playbackRate, freeze, layout:'none',
+      loopBehavior:loopBehavior==='extend' ? 'extend' : 'repeat',
+    }, canvas);
+  }
+
+  function AnimatedImage(props) { return canvasMedia(props,true); }
+  function CanvasImage(props) { return canvasMedia(props,false); }
+
   function Solid({ width, height, color = 'transparent', className, style, effects, hidden, from, durationInFrames,
     loop, loopBehavior, playbackRate, trimBefore, freeze, cropLeft, cropRight, cropTop, cropBottom }) {
     if (hidden) return null;
@@ -456,6 +489,8 @@ export function createRuntime(opts = {}) {
     VERSION: remotionVersion,
     Marker,
     Solid,
+    AnimatedImage,
+    CanvasImage,
     Html5Video: Video,
     getStaticFiles,
     getRemotionEnvironment,
@@ -522,7 +557,7 @@ export function createRuntime(opts = {}) {
 // Host tree expansion
 // ---------------------------------------------------------------------------
 function makeHost(tag, props, runtime) {
-  if (tag === 'video' || tag === '#audio') {
+  if (tag === 'video' || tag === '#audio' || tag === 'rattle-canvas') {
     const {frameStack, videoConfig, freezeDepth} = runtime.state;
     props = {...props, __localFrame:frameStack.at(-1), __fps:videoConfig.fps,
       __frozen:freezeDepth > 0, __audioClock:runtime.state.audioClock};
