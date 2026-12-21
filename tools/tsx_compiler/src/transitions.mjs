@@ -122,6 +122,27 @@ function present(runtime, tr, side, frame, children, both) {
       const transform = slide(direction,progress,entering);
       return h(fill,{style:{...center,transform,...overrides}},content);
     }
+    case 'pushCut': {
+      const {cutProgress:cut=5/11,outgoingScale=1.04,incomingStartScale=1.04,
+        incomingEndScale=1.07,transformOrigin='50% 50%',flashColor='#f5f2ed',
+        flashOpacity=0.2,flashFrames=2} = options;
+      const clamp = n=>Math.max(0,Math.min(1,n));
+      // Accelerate into the cut and ease out from the incoming zoom. Keep
+      // the concealed scene mounted so its frame, audio and hooks still run.
+      const remaining = clamp((1-progress)/(1-cut));
+      const scale = entering
+        ? incomingEndScale+(incomingStartScale-incomingEndScale)*remaining**2
+        : 1+(outgoingScale-1)*clamp(progress/cut)**2;
+      const sinceCut = (progress-cut)*tr.length;
+      const flash = flashOpacity*(entering
+        ? (flashFrames===0 ? 0 : clamp(1-sinceCut/flashFrames))
+        : clamp(1+sinceCut));
+      const outer = entering ? options.outerEnterStyle : options.outerExitStyle;
+      const inner = entering ? options.innerEnterStyle : options.innerExitStyle;
+      return h(fill,{style:{opacity:entering && progress<cut ? 0 : 1,overflow:'hidden',...outer}},
+        h(fill,{style:{transform:'scale('+scale+')',transformOrigin,...inner}},content),
+        flash>0 ? h(fill,{style:{backgroundColor:flashColor,opacity:flash}}) : null);
+    }
     case 'iris':
     case 'clockWipe': {
       const {width,height} = options;

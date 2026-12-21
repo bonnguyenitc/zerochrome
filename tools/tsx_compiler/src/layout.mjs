@@ -60,10 +60,11 @@ function matMul(m, n) {
 function matApply(m, x, y) {
   return [m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f];
 }
-function transformMatrix(ops, x, y, w, h) {
+function transformMatrix(ops, x, y, w, h, origin) {
   let m = IDENTITY;
-  const cx = x + w / 2;
-  const cy = y + h / 2;
+  const coordinate = (value,size) => typeof value === 'number' ? value : parseFloat(value)*size/100;
+  const cx = x + (origin ? coordinate(origin[0],w) : w/2);
+  const cy = y + (origin ? coordinate(origin[1],h) : h/2);
   for (const op of ops) {
     if (op.fn === 'translate') {
       const tx = op.x.unit === '%' ? (op.x.value / 100) * w : op.x.value;
@@ -791,7 +792,7 @@ export function layoutHostTree(hostNodes, opts) {
 
     let localM = IDENTITY;
     if (style.transform && style.transform.length) {
-      localM = transformMatrix(style.transform, node.x, node.y, node.w, node.h);
+      localM = transformMatrix(style.transform, node.x, node.y, node.w, node.h, style.transformOrigin);
     }
     if (style.position === 'relative') {
       const left = typeof style.left === 'number' ? style.left : 0;

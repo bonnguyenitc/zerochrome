@@ -127,6 +127,27 @@ function parseBackdropFilter(val) {
   return { blur: px };
 }
 
+// transform-origin coordinates refer to the transformed box itself. Keep
+// percentages unresolved until Yoga has produced the border box dimensions.
+function parseOrigin(value) {
+  const parts = String(value).trim().toLowerCase().split(/\s+/);
+  const length = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:px|%)?$/;
+  if (parts.length>3 || (parts.length===3 && (!length.test(parts[2]) || parts[2].endsWith('%')))) return;
+  let [x,y='center'] = parts;
+  const horizontal = token=>token==='left' || token==='right';
+  const vertical = token=>token==='top' || token==='bottom';
+  if ((vertical(x) && (horizontal(y) || y==='center')) || (x==='center' && horizontal(y))) [x,y] = [y,x];
+  function axis(token,start,end) {
+    if (token===start) return 0;
+    if (token==='center') return '50%';
+    if (token===end) return '100%';
+    if (length.test(token) && Number.isFinite(parseFloat(token))) return parseLength(token);
+  }
+  const left = axis(x,'left','right');
+  const top = axis(y,'top','bottom');
+  if (left!==undefined && top!==undefined) return [left,top];
+}
+
 function parseTransform(val) {
   if (!val || typeof val !== 'string') return null;
   const ops = [];
@@ -405,6 +426,12 @@ function normalizeRaw(raw, warn) {
         o.backdropFilter = parseBackdropFilter(val);
         break;
       }
+      case 'transformOrigin': {
+        const origin = parseOrigin(val);
+        if (origin) o.transformOrigin = origin;
+        else warn?.(`style: unsupported transformOrigin '${val}', using center`);
+        break;
+      }
       case 'transform': {
         const t = parseTransform(val);
         if (t) o.transform = t;
@@ -485,7 +512,7 @@ function normalizeRaw(raw, warn) {
       }
       case 'src': case 'style': case 'alt': case 'letterSpacing':
       case 'fontStyle': case 'textDecoration': case 'cursor':
-      case 'userSelect': case 'pointerEvents': case 'transformOrigin': case 'filter':
+      case 'userSelect': case 'pointerEvents': case 'filter':
       case 'mixBlendMode': case 'WebkitLineClamp': case 'objectFit':
         break;
       default: {

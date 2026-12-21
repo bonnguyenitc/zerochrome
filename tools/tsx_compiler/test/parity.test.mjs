@@ -40,7 +40,7 @@ test('the offline compatibility report accounts for every transition exactly onc
   assert.deepEqual(report.mismatched,[]);
   assert.equal(report.namesPresent+report.missing.length,Object.keys(upstream).length);
   const {direct,missing,fallbacks} = report.presentations;
-  assert.ok(direct.includes('iris') && direct.includes('clock-wipe'));
+  assert.ok(direct.includes('iris') && direct.includes('clock-wipe') && direct.includes('push-cut'));
   assert.equal(fallbacks.flip,'fade');
   const actual = [...direct,...missing,...Object.keys(fallbacks)].sort();
   const expected = Object.keys(require('@remotion/transitions/package.json').exports)

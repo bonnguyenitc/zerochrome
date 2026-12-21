@@ -3,6 +3,7 @@ import {AbsoluteFill, Composition, Marker, useCurrentFrame, useVideoConfig} from
 import {TransitionSeries as Series, linearTiming} from '@remotion/transitions';
 import {clockWipe} from '@remotion/transitions/clock-wipe';
 import {iris} from '@remotion/transitions/iris';
+import {pushCut} from '@remotion/transitions/push-cut';
 
 const themes = [
   {title:'Orbit', paper:'#efece2', ink:'#17251f', accent:'#fa4d26', faint:'#cecfc3'},
@@ -55,15 +56,19 @@ function Study({index}:{index:number}) {
   </AbsoluteFill>;
 }
 
-function Aperture() {
+function Aperture({push = false}: {push?: boolean}) {
   const {width,height} = useVideoConfig();
   const timing = linearTiming({durationInFrames:18});
+  const first = push ? pushCut({
+    cutProgress: 0.5, outgoingScale: 1.14, incomingStartScale: 1.14, incomingEndScale: 1,
+    transformOrigin: '685px 270px', flashFrames: 3,
+  }) : clockWipe({width,height});
   return <AbsoluteFill>
-    <Marker from={54} durationInFrames={18} name="Clock wipe"/>
+    <Marker from={54} durationInFrames={18} name={push ? 'Push cut' : 'Clock wipe'}/>
     <Marker from={108} durationInFrames={18} name="Iris"/>
     <Series>
       <Series.Sequence durationInFrames={72}><Study index={0}/></Series.Sequence>
-      <Series.Transition timing={timing} presentation={clockWipe({width,height})}/>
+      <Series.Transition timing={timing} presentation={first}/>
       <Series.Sequence durationInFrames={72}><Study index={1}/></Series.Sequence>
       <Series.Transition timing={timing} presentation={iris({width,height})}/>
       <Series.Sequence durationInFrames={72}><Study index={2}/></Series.Sequence>

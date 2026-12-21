@@ -31,6 +31,7 @@ function project(t, body) {
     import {slide} from '@remotion/transitions/slide';
     import {clockWipe} from '@remotion/transitions/clock-wipe';
     import {iris} from '@remotion/transitions/iris';
+    import {pushCut} from '@remotion/transitions/push-cut';
     ${body}
     export const Root = () => <R.Composition {...${JSON.stringify(video)}} component={Scene}/>;`);
   return createSession(file,{ttf:false,cacheDir:path.join(dir,'cache')});
@@ -175,6 +176,42 @@ test('each wipe keeps both scenes and their foreground bands under complementary
         assert.deepEqual(sample(ops,x,y),incoming?[0,v,0]:[v,0,0],direction+' '+[f,x,y]);
       }
     }
+  }
+});
+
+test('transformOrigin resolves against the element for scales and rotations',t=>{
+  const s = project(t,`const Scene=()=> <div style={{position:'absolute',left:30,top:20,width:20,height:10,
+    backgroundColor:'#aa4433',transform:'scale(2)',...R.getInputProps()}}/>;`);
+  const cases = [[undefined,20,15],['top left',30,20],['right bottom',10,10],
+    ['bottom',20,10],['top center',20,20],['center right',10,15],['left',30,15],
+    ['25% 80%',25,12],['-3px 6px',33,14],['0 0 2px',30,20],[5,25,15]];
+  for (const [transformOrigin,x,y] of cases) {
+    const ir = s.renderSceneIR(0,'Scene',{transformOrigin});
+    const op = ir.ops.find(op=>op.type==='rect');
+    assert.deepEqual([op.x,op.y,op.w,op.h],[x,y,40,20],String(transformOrigin));
+  }
+  const rotated = s.renderSceneIR(0,'Scene',{transform:'rotate(180deg)',transformOrigin:'left top'});
+  const rect = rotated.ops.find(o=>o.type==='rect');
+  assert.deepEqual([rect.x,rect.y,rect.w,rect.h],[10,10,20,10]);
+  assert.match(s.renderSceneIR(0,'Scene',{transformOrigin:'left right'}).warnings.join(' '),/transformOrigin/);
+});
+
+test('pushCut applies both zoom curves around the chosen pivot and respects presentation styles',t=>{
+  const s = pair(t,'presentation={pushCut({cutProgress:0.5,outgoingScale:2,incomingStartScale:2,'+
+    'incomingEndScale:1,transformOrigin:"left top",flashOpacity:0,...R.getInputProps()})}');
+  const bar = (f,channel,props={})=>s.renderSceneIR(f,'Scene',props).ops.find(
+    op=>op.type==='rect' && op.color[channel]===119 && op.color[3]>0);
+  assert.equal(bar(9,0).w,100);
+  assert.equal(bar(9,1),undefined);
+  assert.equal(bar(10,1).w,160);
+  assert.equal(bar(10,1).x,0);
+  assert.equal(bar(11,1).w,100);
+  assert.equal(bar(12,1).w,80);
+  assert.equal(bar(10,1,{transformOrigin:'right bottom'}).x,-80);
+  assert.equal(bar(10,1,{innerEnterStyle:{transform:'scale(1.5)'}}).w,120);
+  assert.equal(bar(10,1,{outerEnterStyle:{opacity:0.5}}).color[3],128);
+  for (const opt of [{cutProgress:1},{flashFrames:-1},{incomingStartScale:0},{flashOpacity:2}]) {
+    assert.throws(()=>s.renderSceneIR(9,'Scene',opt),/pushCut/);
   }
 });
 

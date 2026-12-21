@@ -155,9 +155,11 @@ larger than 256 MiB. Native `still` and `render` commands require the Linux engi
 
 [Aperture.tsx](fixtures/Aperture.tsx) animates three dials. At frame 54 a
 clock wipe starts. At frame 108 an iris opens. Each reveal takes 18 frames.
+Pass `--props '{"push":true}'` to replace the first wipe with a push cut that
+zooms around the center of the dial and flashes at frame 63.
 
 The preview tests compare Remotion's canvas presentations with compiled frames
-for fades, clock wipes, irises, four slide directions and eight wipe directions. They check
+for fades, push cuts, clock wipes, irises, four slide directions and eight wipe directions. They check
 nine points per transition, allowing two levels per color channel and excluding
 partially covered clip edges. Each frame must include at least 97% of its pixels.
 These two-color scenes isolate coverage and timing. They do not establish
@@ -363,6 +365,9 @@ Extended Remotion ecosystem surface (resolved by the loader, zero browser):
     expands a circle from the center. Pass the dimensions from `useVideoConfig()`.
     Transparent pixels reveal the previous scene. Both support independent inner
     and outer styles for entering and exiting layers.
+  - [`pushCut()`](https://www.remotion.dev/docs/transitions/presentations/push-cut)
+    supports the cut point, outgoing and incoming zooms, transform origin,
+    flash color, opacity and duration, and separate inner and outer styles.
   - `none()` draws both layers. `flip()` falls back to a fade with a warning.
 
 JSX elements: `div span p h1..h6 button label section header footer main ul ol li` etc. are
@@ -394,7 +399,10 @@ Pure-whitespace text nodes between elements are dropped.
 * **Borders**: uniform rounded borders are emulated as outer border-coloured shape + inner
   background/parent-bg shape; non-uniform widths use edge rects.
 * **Transforms**: `translate(X/Y/%)`, `scale(X/Y)`, `rotate(deg/rad/turn)` composed as 2D
-  affine matrices around the element centre (children inherit the accumulated matrix).
+  affine matrices. Children inherit the accumulated matrix. Scale and rotation
+  use the element center by default. Set `transformOrigin` with keywords,
+  percentages or pixel offsets such as `'bottom left'`, `'25% 80%'` or `'40px 32px'`.
+  A third length has no effect on 2D transforms. Unsupported origins warn and use the center.
   - `<Img>` with rotation/scale → `SPRITE` (native rotated/scaled QOI sprite).
   - Thin rotated boxes (lines/dots) → chain of circles along the rotated axis.
   - Large rotated boxes: axis-aligned rectangle at the transformed centre (warning).
@@ -441,7 +449,7 @@ it into `.rscene` text; `buildFrameRscene()` concatenates `CONFIG` + `RENDER raw
 | `zod` | the real `zod@3` npm package (`safeParse`/`parse`/`z.object`/`z.string`/`z.number`/`z.enum`/`z.array`/`.default()`/`.optional()`/`.refine()` … all real) |
 | `@remotion/zod-types` | `zColor()` → `z.string().refine(parseColor, {message:'Invalid color'})` tagged for `format:"color"` (`#hex`, `rgb()/rgba()`, `hsl()/hsla()`, CSS named colours); `zTextarea()` → `z.string()`; `zMatrix()` → `z.array(z.number())` |
 | `@remotion/layout-utils` | `measureText` (object or positional; mirrors Rattle vfont metric at integer `size_px`), `fitText({text, withinWidth|maxWidth, maxFontSize|size})` → largest integer font size fitting (returns a `Number` object carrying `.fontSize`, so `const fs = fitText(...)` and `const { fontSize } = fitText(...)` both work), `fitTextOnNLines({text, maxLines|lines|numberOfLines, maxBoxWidth|withinWidth|maxWidth, maxFontSize|size})` → `{fontSize, lines}` (greedy wrap), `fillTextBox({maxBoxWidth, maxLines})` → `{add(word) -> {exceedsBox, newLine}}` |
-| `@remotion/transitions` (+ `/fade`, `/slide`, `/wipe`, `/none`, `/flip`, `/clock-wipe`, `/iris`) | `TransitionSeries` (+ `.Sequence`, `.Transition`, `.Overlay`), `useTransitionProgress`, `linearTiming`, `springTiming`, `fade`, `slide`, `wipe`, `none`, `clockWipe`, `iris`, `flip`→fade |
+| `@remotion/transitions` (+ `/fade`, `/slide`, `/wipe`, `/none`, `/flip`, `/clock-wipe`, `/iris`, `/push-cut`) | `TransitionSeries` (+ `.Sequence`, `.Transition`, `.Overlay`), `useTransitionProgress`, `linearTiming`, `springTiming`, `fade`, `slide`, `wipe`, `none`, `clockWipe`, `iris`, `pushCut`, `flip`→fade |
 
 Font sizes are rounded to Rattle's integer `size_px` by both the layout pass and the
 measurement helpers, so `fitText`/`fitTextOnNLines` guarantees `measuredWidth <= target`

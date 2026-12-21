@@ -141,7 +141,9 @@ export function createPresentationModules() {
   const flip = () => makePresentation('fade', {}, 'flip approximated as fade');
   const clockWipe = props => makePresentation('clockWipe',props);
   const iris = props => makePresentation('iris',props);
-  const byName = {fade,slide,wipe,none,flip,clockWipe,iris};
+  // Use the pinned package for the same option validation as the editor.
+  const pushCut = props => makePresentation('pushCut',nodeRequire('@remotion/transitions/push-cut').pushCut(props).props);
+  const byName = {fade,slide,wipe,none,flip,clockWipe,iris,pushCut};
   const subpaths = Object.create(null);
   for (const [name,factory] of Object.entries(byName)) {
     const id = name.replace(/[A-Z]/g,letter=>'-'+letter.toLowerCase());
