@@ -202,8 +202,11 @@ async function main() {
       throw new Error('Preview requires --comp <id> and --out <file.png|file.mp4|file.webm>');
     }
     const still = /\.png$/i.test(flags.out);
-    if (still && flags.frames!==undefined || !still && flags.frame!==undefined) {
+    if ((still && flags.frames!==undefined) || (!still && flags.frame!==undefined)) {
       throw new Error('Use --frame for a PNG or --frames for video');
+    }
+    if (still && flags.frame!==undefined && !/^\d+$/.test(String(flags.frame))) {
+      throw new Error('--frame must be a non-negative integer');
     }
     const {renderPreview} = await import('./preview/render.mjs');
     const props = parseJsonFlag(flags, 'props');

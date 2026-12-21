@@ -1,7 +1,9 @@
 # ZeroChrome
 
 > [!WARNING]
-> **Experimental prototype — not production-ready.** Linux x86-64 only today; arbitrary DOM/CSS outside the Tier A Tailwind/Grid/SVG subset is incomplete. Expect rough edges and breaking changes.
+> **Experimental prototype.** The native Rattle renderer requires Linux x86-64.
+> An [optional Skia preview](tools/tsx_compiler/README.md#browser-free-previews) can render TSX on other supported platforms.
+> Arbitrary DOM and CSS outside the Tier A subset remain incomplete.
 
 **Remotion rewritten from scratch in Rattle — zero Chromium, zero Node.js runtime, formally verified.**
 
@@ -43,6 +45,19 @@ For full architecture, per-gate test results, and known limitations, see [`docs/
 
 ## Quick Start
 
+### Render your first TSX preview
+
+Use Node.js 20+, npm and FFmpeg with FFprobe and libx264. This example draws a
+waveform, rotates a star and changes the caption halfway through the clip.
+
+```bash
+npm ci --prefix tools/tsx_compiler
+npm ci --prefix tools/tsx_compiler/preview
+node tools/tsx_compiler/cli.mjs preview tools/tsx_compiler/fixtures/Signal.tsx --comp Signal --out build/signal.mp4
+```
+
+### Render with native Rattle
+
 ```bash
 # Run from the repository root. Inspect a scene with Python 3 before building.
 packages/cli/bin/remotion-rattle compositions examples/product_launch.rscene
@@ -71,6 +86,9 @@ Run `./scripts/check-portable.sh` with Bash, Python 3, FFmpeg (libx264 and AAC) 
 # Validate the TSX fixture compositions after npm ci --prefix tools/tsx_compiler
 npm run validate --prefix tools/tsx_compiler
 npm run test:parity --prefix tools/tsx_compiler
+
+# Compare preview pixels with upstream canvas transitions after installing the preview
+npm test --prefix tools/tsx_compiler/preview
 
 # Exercise distributed rendering, resume and fault handling on GNU/Linux
 bash tests/p0/scripts/run-tests.sh
