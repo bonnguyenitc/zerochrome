@@ -1,5 +1,5 @@
-// Asset pipeline for Tier A: image -> lossless RGBA QOI, video -> PPM frame
-// sequence, audio -> 44.1kHz stereo 16-bit WAV. Uses ffmpeg/ffprobe with
+// Asset pipeline for Tier A: images and transparent video -> lossless RGBA
+// QOI, opaque video -> PPM, audio -> 44.1kHz stereo PCM. Uses ffmpeg/ffprobe with
 // `-nostdin` and stdin ignored (devbox PTY safety).
 
 import fs from 'node:fs';
@@ -131,8 +131,9 @@ function probeImageSize(absPath) {
   return null;
 }
 
-function ppmFrames(dir) {
-  return fs.readdirSync(dir).filter(name => /^\d+\.ppm$/i.test(name))
+function frameFiles(dir, extension = 'ppm') {
+  const pattern = extension === 'qoi' ? /^\d+\.qoi$/i : /^\d+\.ppm$/i;
+  return fs.readdirSync(dir).filter(name => pattern.test(name))
     .sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
 }
 
@@ -141,8 +142,33 @@ function ratio(value) {
   return b > 0 && a > 0 ? a / b : 0;
 }
 
-function videoTimeline(src) {
-  const result = run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries',
+// Some demuxers expose a poster frame and auxiliary alpha as separate
+// streams. Select the same color track for both the clock and the pixels.
+function rgbaStreams(src, still) {
+  const probe = run('ffprobe', ['-v','error','-select_streams','v','-show_entries',
+    'stream=codec_name,nb_frames,width,height,pix_fmt:stream_tags=alpha_mode,title:format_tags=major_brand',
+    '-of','json',src], {encoding:'utf8'});
+  if (probe.status !== 0) throw new Error('Cannot probe image streams: ' + probe.stderr.slice(0,160));
+  const {streams,format} = JSON.parse(probe.stdout);
+  const brand = format?.tags?.major_brand;
+  let color = 0;
+  if (brand === 'avis' && !still) {
+    color = streams.findIndex(s=>Number(s.nb_frames)>1 && s.tags?.title!=='Alpha');
+    if (color<0) throw new Error('FFmpeg could not expose the animated AVIF track for ' + src);
+  }
+  const source = streams[color];
+  if (!source) throw new Error('No image stream in ' + src);
+  const next = streams[color+1];
+  const separateAlpha = (brand==='avif' || brand==='avis') && next?.pix_fmt?.startsWith('gray') &&
+    next.width===source.width && next.height===source.height && next.nb_frames===source.nb_frames;
+  // Native VP8/9 decoders can silently drop WebM's BlockAdditional alpha.
+  const hasAlpha = (source.tags?.alpha_mode ?? source.tags?.ALPHA_MODE) === '1';
+  const codec = hasAlpha && ({vp9:'libvpx-vp9',vp8:'libvpx'})[source.codec_name];
+  return {color, alpha:separateAlpha ? color+1 : null, codec, width:source.width, height:source.height};
+}
+
+function videoTimeline(src, color) {
+  const result = run('ffprobe', ['-v', 'error', '-select_streams', 'v:'+color, '-show_entries',
     'stream=avg_frame_rate,time_base,width,height,duration:frame=best_effort_timestamp_time,duration_time,pkt_duration_time',
     '-of', 'json', src], { encoding: 'utf8' });
   if (result.status !== 0) throw new Error('Cannot read video timing: ' + result.stderr.slice(0, 160));
@@ -168,21 +194,49 @@ function videoTimeline(src) {
     times:regular ? times.map((_,i) => i / fps) : times};
 }
 
-function extractVideo(src, dir) {
+function canvasFilter(width, height, fit) {
+  const scale = `format=rgba,scale=${width}:${height}`;
+  if (fit === 'contain') {
+    return scale + `:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0`;
+  }
+  if (fit === 'cover') {
+    return scale + `:force_original_aspect_ratio=increase,crop=${width}:${height}`;
+  }
+  return scale;
+}
+
+function extractVideo(src, dir, {rgba, still, width, height, fit}) {
+  const extension = rgba ? 'qoi' : 'ppm';
   const manifest = path.join(dir, 'timeline.json');
   if (fs.existsSync(manifest)) {
     const info = JSON.parse(fs.readFileSync(manifest, 'utf8'));
-    const files = ppmFrames(dir);
-    if (files.length === info.totalFrames && files.every((name,i) => name === String(i).padStart(4,'0')+'.ppm')) {
+    const files = frameFiles(dir,extension);
+    if (files.length === info.totalFrames && files.every((name,i) => name === String(i).padStart(4,'0')+'.'+extension)) {
       return info;
     }
   }
-  const info = videoTimeline(src);
+  const {color, alpha, codec, width:iw, height:ih} = rgba ? rgbaStreams(src,still) : {color:0};
+  const input = still ? {width:iw, height:ih, totalFrames:1, times:[0]} : videoTimeline(src,color);
+  if (!input.width || !input.height) throw new Error('Cannot determine media dimensions for ' + src);
+  const info = {...input, extension, width:width ?? input.width, height:height ?? input.height};
+  const resize = info.width !== input.width || info.height !== input.height
+    ? canvasFilter(info.width,info.height,fit) : null;
+  const args = codec ? ['-c:v',codec] : [];
+  args.push('-i',src);
+  if (alpha != null) {
+    const filter = `[0:v:${color}]format=rgba[c];[0:v:${alpha}]format=gray[a];[c][a]alphamerge`;
+    args.push('-filter_complex',filter + (resize ? ','+resize : '') + '[out]','-map','[out]');
+  } else {
+    args.push('-map','0:v:'+color);
+    if (resize) args.push('-vf',resize);
+  }
+  if (still) args.push('-frames:v','1');
+  if (rgba) args.push('-c:v','qoi','-pix_fmt','rgba');
   const tmp = fs.mkdtempSync(dir + '.');
   try {
-    const res = run('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-i', src, '-map', '0:v:0',
-      '-fps_mode', 'passthrough', '-start_number', '0', path.join(tmp, '%04d.ppm')], {timeout:180000});
-    if (res.status !== 0 || ppmFrames(tmp).length !== info.totalFrames) {
+    const res = run('ffmpeg', ['-nostdin', '-v', 'error', '-y',
+      ...args, '-fps_mode', 'passthrough', '-start_number', '0', path.join(tmp, '%04d.'+extension)], {timeout:180000});
+    if (res.status !== 0 || frameFiles(tmp,extension).length !== info.totalFrames) {
       throw new Error('Incomplete video extraction for ' + src + ': ' + String(res.stderr).slice(0,160));
     }
     // Publish the manifest last. Interrupted decodes cannot become cache hits.
@@ -306,12 +360,13 @@ export class AssetManager {
     return result;
   }
 
-  resolveVideo(src) {
+  resolveVideo(src, options = {}) {
     if (!src) throw new Error('Missing video source');
     let raw = String(src).trim();
     if (raw.startsWith('file://')) raw = raw.slice(7);
     raw = raw.split('?')[0];
-    if (this._videoCache.has(raw)) return this._videoCache.get(raw);
+    const key = JSON.stringify([raw,options]);
+    if (this._videoCache.has(key)) return this._videoCache.get(key);
     let result = null;
     for (const cand of this._candidatePaths(raw)) {
       let st = null;
@@ -321,21 +376,22 @@ export class AssetManager {
         continue;
       }
       if (st.isDirectory()) {
-        const files = ppmFrames(cand);
+        if (options.fit) continue;
+        const files = frameFiles(cand);
         if (files.length) {
           result = { prefix: cand + path.sep, files, totalFrames: files.length,
             ...probeImageSize(path.join(cand, files[0])) };
           break;
         }
       } else if (st.isFile()) {
-        const hash = crypto.createHash('sha1').update(JSON.stringify([cand,st.size,st.mtimeMs,'pts-v2'])).digest('hex').slice(0, 16);
+        const hash = crypto.createHash('sha1').update(JSON.stringify([cand,st.size,st.mtimeMs,'pts-v3',options])).digest('hex').slice(0, 16);
         const framesDir = path.join(this.cacheDir, `${sanitizeStem(path.basename(cand, path.extname(cand)))}_frames_${hash}`);
-        result = { prefix: framesDir + path.sep, ...extractVideo(cand, framesDir) };
+        result = { prefix: framesDir + path.sep, ...extractVideo(cand, framesDir, options) };
         break;
       }
     }
     if (!result) throw new Error(`Video asset not found: '${raw}'. Tier A requires a local file or PPM directory.`);
-    this._videoCache.set(raw, result);
+    this._videoCache.set(key, result);
     return result;
   }
 
