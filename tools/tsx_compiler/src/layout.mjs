@@ -10,6 +10,8 @@ import { parseColor, parseLinearGradient, sampleGradientStops, mixColor } from '
 import { parseGridTracks, parseGridPlacement, resolveTrackSizes, placeGridItems } from './grid.mjs';
 import { parseSvgPath, parseSvgTransform, scanlineFillSubpaths } from './svg_path.mjs';
 import { clipRotatedSvg } from './svg_clip.mjs';
+import { mediaTime, videoIndex } from './media.mjs';
+import { audioFrame } from './audio_timeline.mjs';
 import {
   measureVtextWidth,
   measureTextWidth,
@@ -347,12 +349,20 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
   }
 
   if (tag === 'video') {
+    if (props.hidden || props.__localFrame < (props.from ?? 0)) return null;
+    if (props.effects?.length) throw new Error('Tier A does not support Video effects');
     const src = props.src ?? '';
     const video = assets.resolveVideo(src);
+    if (!video) return null;
+    const duration = video.seconds != null ? video.seconds * props.__fps : video.totalFrames;
+    const time = mediaTime(props, duration);
+    if (!time) return null;
+    const index = videoIndex(video, time.frame, props.__fps);
+    if (!video.files) ctx.audioProps.push({...props, __embedded:true, __videoDuration:duration, __videoOrigin:video.origin});
     const st = { ...style };
     if (st.width === undefined) st.width = props.width ?? canvasWidth;
     if (st.height === undefined) st.height = props.height ?? canvasHeight;
-    return { kind: 'video', props, style: st, video, children: [], yoga: null };
+    return { kind: 'video', props, style: st, video, index, children: [], yoga: null };
   }
 
   if (tag === 'svg') {
@@ -1463,20 +1473,9 @@ export function layoutHostTree(hostNodes, opts) {
   };
 
   const emitVideo = (node, geom, alphaMul) => {
-    if (!node.video) return;
-    const props = node.props || {};
-    const prefix = node.video.prefix;
-    const total = node.video.totalFrames || 1;
-    const localFrame = typeof props.__localFrame === 'number' ? props.__localFrame : 0;
-    const trim = Number.isFinite(props.startFrom) ? props.startFrom : 0;
-    const rate = Number.isFinite(props.playbackRate) && props.playbackRate > 0 ? props.playbackRate : 1;
-    let srcFrame = Math.floor(trim + localFrame * rate);
-    if (props.loop) srcFrame = ((srcFrame % total) + total) % total;
-    else srcFrame = clamp(srcFrame, 0, total - 1);
-    let path;
-    if (/\.ppm$/i.test(prefix)) path = prefix;
-    else path = `${prefix}${String(srcFrame).padStart(4, '0')}.ppm`;
-    emitImageLike(path, node, geom, alphaMul, null);
+    const {video, index} = node;
+    const path = video.prefix + (video.files?.[index] ?? String(index).padStart(4, '0') + '.ppm');
+    emitImageLike(path, node, geom, alphaMul, video);
   };
 
   const SvgColor = (v, fallback, currentCol) => {
@@ -1955,18 +1954,7 @@ export function layoutHostTree(hostNodes, opts) {
 
   for (const n of topNodes) emitNode(n, IDENTITY, 1, bgAtY(n.y));
 
-  // Audio tracks (timeline-level, independent of per-frame layout).
-  const audioOps = [];
-  for (const ap of ctx.audioProps) {
-    const src = ap.src ?? ap.path;
-    if (!src) continue;
-    const wav = assets.resolveAudio(src);
-    if (!wav) continue;
-    const vol = Math.round(clamp((ap.volume ?? 1) * 100, 0, 200));
-    const start = Math.max(0, Math.round(ap.startFrom ?? 0));
-    const trim = Math.max(0, Math.round(ap.trimBefore ?? 0));
-    audioOps.push({ type: 'audio_file', path: wav, start, dur: 0, trim, volume: vol, pan: 50 });
-  }
+  const audioOps = opts.muted ? [] : ctx.audioProps.map(ap => audioFrame(ap, assets, frame)).filter(Boolean);
 
   return { ops, audioOps, warnings, frame };
 }

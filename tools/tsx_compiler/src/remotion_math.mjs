@@ -188,6 +188,18 @@ export function playbackDuration(rate, distance, maxFrames) {
   if (!official?.playback) throw new Error('Rate callbacks require the Remotion package');
   return official.playback.getPlaybackDuration(rate, distance, maxFrames);
 }
+
+export function playbackSegments(parent, playbackRate, loopDuration, behavior) {
+  if (official?.playback) {
+    return official.playback.getPlaybackSegments({
+      parent, playbackRate, startsAt: 0, loopDuration, behavior, clock: 'sequence',
+    });
+  }
+  if (typeof playbackRate !== 'number' || loopDuration != null) {
+    throw new Error('Looped audio and rate callbacks require the Remotion package');
+  }
+  return [{...parent, rate:parent.rate*playbackRate, sourceFrame:parent.source*playbackRate, iteration:0}];
+}
 export const mathSource = official ? `remotion@${official.version} (official dist/cjs pure JS modules)` : 'internal fallback port';
 
 export const random = official ? official.random : fallbackRandom;

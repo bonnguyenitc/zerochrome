@@ -18,6 +18,7 @@ import { createLoader } from './loader.mjs';
 import { createRuntime, discoverCompositions, renderCompositionTree, renderCompositionTreeAsync } from './runtime.mjs';
 import { layoutHostTree } from './layout.mjs';
 import { AssetManager } from './assets.mjs';
+import { assembleAudio } from './audio_timeline.mjs';
 import { createFontRegistry } from './ttf_metrics.mjs';
 import { compileTsx } from './compile_entry.mjs';
 import { zodToJsonSchema, formatZodIssues } from './zod_schema.mjs';
@@ -269,7 +270,8 @@ export function createSession(entryPath, options = {}) {
     return comp;
   }
 
-  function finishIR(comp, frame, layout, treeOut, inputProps, extra = {}) {
+  function finishIR(comp, frame, layout, treeOut, inputProps, events) {
+    if (events) events.push(...layout.audioOps);
     const warnings = [...new Set([...(treeOut.warnings || []), ...layout.warnings, ...assets.warnings])];
     return {
       compositionId: comp.id,
@@ -280,18 +282,17 @@ export function createSession(entryPath, options = {}) {
       frame,
       inputProps: inputProps || {},
       ops: layout.ops,
-      audioOps: layout.audioOps,
+      audioOps: events ? [] : assembleAudio(layout.audioOps, comp.fps, assets.cacheDir),
       ...(treeOut.markers?.length ? { markers: treeOut.markers } : {}),
       fonts: fonts.declarations(),
       warnings,
       barrierWaitMs: Number(treeOut.barrierWaitMs) || 0,
       attempts: Number(treeOut.attempts) || 1,
-      ...extra,
     };
   }
 
   /** Synchronous frame render (no delayRender barrier; throws if handles pending). */
-  function renderSceneIR(frame, compOrId, inputProps = {}) {
+  function renderSceneIR(frame, compOrId, inputProps = {}, opts = {}) {
     let comp = typeof compOrId === 'string' ? getComposition(compOrId) : compOrId;
     // Validate + apply schema defaults synchronously when not yet resolved.
     if (comp.schema && comp.resolvedProps == null && typeof comp.schema.safeParse === 'function') {
@@ -308,6 +309,7 @@ export function createSession(entryPath, options = {}) {
     const runtime = loader.runtime;
     const treeOut = renderCompositionTree(runtime, comp, frame, inputProps);
     const layout = layoutHostTree(treeOut.nodes, {
+      muted: opts.muted,
       width: comp.width,
       height: comp.height,
       frame,
@@ -318,7 +320,7 @@ export function createSession(entryPath, options = {}) {
         else if (Array.isArray(compiled.warnings) && !compiled.warnings.includes(w)) compiled.warnings.push(w);
       },
     });
-    return finishIR(comp, frame, layout, treeOut, inputProps);
+    return finishIR(comp, frame, layout, treeOut, inputProps, opts.audioEvents);
   }
 
   /**
@@ -341,6 +343,7 @@ export function createSession(entryPath, options = {}) {
     const runtime = loader.runtime;
     const treeOut = await renderCompositionTreeAsync(runtime, comp, frame, inputProps, opts);
     const layout = layoutHostTree(treeOut.nodes, {
+      muted: opts.muted,
       width: comp.width,
       height: comp.height,
       frame,
@@ -351,7 +354,7 @@ export function createSession(entryPath, options = {}) {
         else if (Array.isArray(compiled.warnings) && !compiled.warnings.includes(w)) compiled.warnings.push(w);
       },
     });
-    return finishIR(comp, frame, layout, treeOut, inputProps);
+    return finishIR(comp, frame, layout, treeOut, inputProps, opts.audioEvents);
   }
 
   /**
@@ -370,21 +373,16 @@ export function createSession(entryPath, options = {}) {
     for (const fd of fonts.declarations()) {
       lines.push(`FONT ${num(fd.id, 0)} "${directivePath(fd.path)}"`);
     }
-    let audioOps = [];
+    const audioEvents = [];
     const warnings = new Set();
     for (let f = start; f < end; f++) {
-      const ir = renderSceneIR(f, comp, inputProps);
-      if (f === start) audioOps = ir.audioOps || [];
+      const ir = renderSceneIR(f, comp, inputProps, { ...opts, audioEvents });
       for (const w of ir.warnings) warnings.add(w);
       const text = irToRscene(ir, { withConfig: false });
       if (text) lines.push(text.replace(/\n$/, ''));
     }
-    for (const a of audioOps) {
-      const c = a.color || [255, 255, 255, 255];
-      lines.push(
-        `AUDIO_FILE ${num(a.start)} ${num(a.dur)} ${num(a.trim)} ${num(a.volume, 100)} ${num(a.pan, 50)} "${directivePath(a.path)}"`,
-      );
-    }
+    const audioOps = assembleAudio(audioEvents, comp.fps, assets.cacheDir);
+    if (audioOps.length) lines.push(irToRscene({audioOps}, {withConfig:false}).trimEnd());
     return {
       text: lines.join('\n') + '\n',
       start,
@@ -411,24 +409,23 @@ export function createSession(entryPath, options = {}) {
     for (const fd of fonts.declarations()) {
       lines.push(`FONT ${num(fd.id, 0)} "${directivePath(fd.path)}"`);
     }
-    let audioOps = [];
+    const audioEvents = [];
     const warnings = new Set();
     let barrierWaitMs = 0;
     let attempts = 1;
     for (let f = start; f < end; f++) {
-      const ir = await renderSceneIRAsync(f, comp, inputProps, opts);
-      if (f === start) audioOps = ir.audioOps || [];
+      const ir = await renderSceneIRAsync(f, comp, inputProps, { ...opts, audioEvents });
       for (const w of ir.warnings) warnings.add(w);
       barrierWaitMs += ir.barrierWaitMs || 0;
       attempts = Math.max(attempts, ir.attempts || 1);
       const text = irToRscene(ir, { withConfig: false });
       if (text) lines.push(text.replace(/\n$/, ''));
     }
-    for (const a of audioOps) {
-      lines.push(
-        `AUDIO_FILE ${num(a.start)} ${num(a.dur)} ${num(a.trim)} ${num(a.volume, 100)} ${num(a.pan, 50)} "${directivePath(a.path)}"`,
-      );
-    }
+    // Mix original events across all workers once. Only bake per-worker
+    // audio as well when the caller wants to save the individual scenes.
+    if (opts.collectAudio) for (const event of audioEvents) opts.collectAudio.push(event);
+    const audioOps = opts.deferAudio ? [] : assembleAudio(audioEvents, comp.fps, assets.cacheDir);
+    if (audioOps.length) lines.push(irToRscene({audioOps}, {withConfig:false}).trimEnd());
     return {
       text: lines.join('\n') + '\n',
       start,

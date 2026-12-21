@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { pcmInfo } from './audio_timeline.mjs';
 
 // ---------------------------------------------------------------------------
 // QOI encoder — port of tools/tsx2rscene.py encode_qoi_rgba().
@@ -89,7 +90,8 @@ export function readQoiSize(buf) {
 
 function run(bin, args, opts = {}) {
   const res = spawnSync(bin, args, {
-    stdio: ['ignore', opts.encoding ? opts.encoding : 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: opts.encoding,
     maxBuffer: opts.maxBuffer || 64 * 1024 * 1024,
     timeout: opts.timeout || 120000,
   });
@@ -129,22 +131,69 @@ function probeImageSize(absPath) {
   return null;
 }
 
-function countPpmFrames(dir) {
-  let maxIdx = -1;
-  let entries = [];
-  try {
-    entries = fs.readdirSync(dir);
-  } catch {
-    return 0;
-  }
-  for (const name of entries) {
-    const m = name.match(/^(\d+)\.ppm$/);
-    if (m) {
-      const idx = parseInt(m[1], 10);
-      if (idx > maxIdx) maxIdx = idx;
+function ppmFrames(dir) {
+  return fs.readdirSync(dir).filter(name => /^\d+\.ppm$/i.test(name))
+    .sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
+}
+
+function ratio(value) {
+  const [a, b] = String(value).split('/').map(Number);
+  return b > 0 && a > 0 ? a / b : 0;
+}
+
+function videoTimeline(src) {
+  const result = run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries',
+    'stream=avg_frame_rate,time_base,width,height,duration:frame=best_effort_timestamp_time,duration_time,pkt_duration_time',
+    '-of', 'json', src], { encoding: 'utf8' });
+  if (result.status !== 0) throw new Error('Cannot read video timing: ' + result.stderr.slice(0, 160));
+  const {streams, frames} = JSON.parse(result.stdout);
+  const stream = streams?.[0];
+  if (!stream || !frames?.length) throw new Error('No decodable video frames in ' + src);
+  const fps = ratio(stream.avg_frame_rate);
+  const tick = ratio(stream.time_base);
+  const origin = Number(frames[0].best_effort_timestamp_time) || 0;
+  const times = frames.map((frame, index) => {
+    const seconds = Number(frame.best_effort_timestamp_time) - origin;
+    if (!Number.isFinite(seconds) && !fps) throw new Error('Video frame has no timestamp');
+    return Number.isFinite(seconds) ? seconds : index / fps;
+  });
+  // Containers such as Matroska commonly quantize a constant frame cadence
+  // to milliseconds. Snap only when the *whole* stream fits that cadence.
+  const regular = fps > 0 && times.every((time,i) => Math.abs(time - i / fps) <= tick / 2 + 1e-6);
+  const last = frames.at(-1);
+  const tail = Number(last.duration_time ?? last.pkt_duration_time) || (fps ? 1 / fps : 0);
+  const seconds = regular ? times.length / fps : Number(stream.duration) || times.at(-1) + tail;
+  if (!(seconds > 0) || times.some((v,i) => i > 0 && v < times[i-1])) throw new Error('Invalid video timestamps');
+  return {width:stream.width, height:stream.height, seconds, origin, totalFrames:times.length,
+    times:regular ? times.map((_,i) => i / fps) : times};
+}
+
+function extractVideo(src, dir) {
+  const manifest = path.join(dir, 'timeline.json');
+  if (fs.existsSync(manifest)) {
+    const info = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+    const files = ppmFrames(dir);
+    if (files.length === info.totalFrames && files.every((name,i) => name === String(i).padStart(4,'0')+'.ppm')) {
+      return info;
     }
   }
-  return maxIdx >= 0 ? maxIdx + 1 : 0;
+  const info = videoTimeline(src);
+  const tmp = fs.mkdtempSync(dir + '.');
+  try {
+    const res = run('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-i', src, '-map', '0:v:0',
+      '-fps_mode', 'passthrough', '-start_number', '0', path.join(tmp, '%04d.ppm')], {timeout:180000});
+    if (res.status !== 0 || ppmFrames(tmp).length !== info.totalFrames) {
+      throw new Error('Incomplete video extraction for ' + src + ': ' + String(res.stderr).slice(0,160));
+    }
+    // Publish the manifest last. Interrupted decodes cannot become cache hits.
+    fs.mkdirSync(dir, {recursive:true});
+    for (const file of fs.readdirSync(tmp)) fs.renameSync(path.join(tmp,file), path.join(dir,file));
+    fs.writeFileSync(path.join(tmp, 'timeline.json'), JSON.stringify(info));
+    fs.renameSync(path.join(tmp, 'timeline.json'), manifest);
+    return info;
+  } finally {
+    fs.rmSync(tmp, {recursive:true,force:true});
+  }
 }
 
 function sanitizeStem(name) {
@@ -258,7 +307,7 @@ export class AssetManager {
   }
 
   resolveVideo(src) {
-    if (!src) return null;
+    if (!src) throw new Error('Missing video source');
     let raw = String(src).trim();
     if (raw.startsWith('file://')) raw = raw.slice(7);
     raw = raw.split('?')[0];
@@ -272,61 +321,68 @@ export class AssetManager {
         continue;
       }
       if (st.isDirectory()) {
-        const total = countPpmFrames(cand);
-        if (total > 0) {
-          result = { prefix: cand.replace(/\/+$/, '') + '/', totalFrames: total };
+        const files = ppmFrames(cand);
+        if (files.length) {
+          result = { prefix: cand + path.sep, files, totalFrames: files.length,
+            ...probeImageSize(path.join(cand, files[0])) };
           break;
         }
       } else if (st.isFile()) {
-        const hash = crypto.createHash('sha1').update(cand).update(String(st.size)).update(String(st.mtimeMs)).digest('hex').slice(0, 8);
+        const hash = crypto.createHash('sha1').update(JSON.stringify([cand,st.size,st.mtimeMs,'pts-v2'])).digest('hex').slice(0, 16);
         const framesDir = path.join(this.cacheDir, `${sanitizeStem(path.basename(cand, path.extname(cand)))}_frames_${hash}`);
-        if (!fs.existsSync(framesDir) || countPpmFrames(framesDir) === 0) {
-          fs.mkdirSync(framesDir, { recursive: true });
-          const res = run('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-i', cand, '-start_number', '0', path.join(framesDir, '%04d.ppm')], { timeout: 180000 });
-          if (res.status !== 0) {
-            this.warn(`video asset '${raw}': ffmpeg frame extraction failed: ${String(res.stderr || '').slice(0, 160)}`);
-            continue;
-          }
-        }
-        const total = countPpmFrames(framesDir);
-        if (total > 0) {
-          result = { prefix: framesDir.replace(/\/+$/, '') + '/', totalFrames: total };
-          break;
-        }
+        result = { prefix: framesDir + path.sep, ...extractVideo(cand, framesDir) };
+        break;
       }
     }
-    if (!result) this.warn(`video asset not found: '${raw}'`);
+    if (!result) throw new Error(`Video asset not found: '${raw}'. Tier A requires a local file or PPM directory.`);
     this._videoCache.set(raw, result);
     return result;
   }
 
-  resolveAudio(src) {
-    if (!src) return null;
+  resolveAudio(src, stream = 0, embedded = false, origin = 0) {
+    if (!src) throw new Error('Missing audio source');
+    if (!Number.isSafeInteger(stream) || stream < 0) throw new Error('Invalid audioStreamIndex');
     let raw = String(src).trim();
     if (raw.startsWith('file://')) raw = raw.slice(7);
     raw = raw.split('?')[0];
-    if (this._audioCache.has(raw)) return this._audioCache.get(raw);
-    let result = null;
+    const key = JSON.stringify([raw, stream, embedded, origin]);
+    if (this._audioCache.has(key)) return this._audioCache.get(key);
     const abs = this._findFile(raw);
-    if (!abs) {
-      this.warn(`audio asset not found: '${raw}'`);
-    } else if (abs.toLowerCase().endsWith('.wav')) {
-      result = abs;
-    } else {
-      const st = fs.statSync(abs);
-      const hash = crypto.createHash('sha1').update(abs).update(String(st.size)).update(String(st.mtimeMs)).digest('hex').slice(0, 10);
-      const out = path.join(this.cacheDir, `${sanitizeStem(path.basename(abs, path.extname(abs)))}_${hash}.wav`);
-      if (!fs.existsSync(out)) {
-        const res = run('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-i', abs, '-ar', '44100', '-ac', '2', '-sample_fmt', 's16', '-f', 'wav', out], { timeout: 120000 });
-        if (res.status !== 0) {
-          this.warn(`audio asset '${raw}': ffmpeg conversion failed: ${String(res.stderr || '').slice(0, 160)}`);
-          this._audioCache.set(raw, null);
-          return null;
-        }
+    if (!abs) throw new Error(`Audio asset not found: '${raw}'`);
+    if (embedded) {
+      const probe = run('ffprobe', ['-v','error','-select_streams','a:' + stream,
+        '-show_entries','stream=index','-of','csv=p=0',abs], {encoding:'utf8'});
+      if (probe.status !== 0) throw new Error('Cannot read embedded audio: ' + probe.stderr.slice(0,160));
+      if (!probe.stdout.trim()) {
+        if (stream > 0) throw new Error('No audio stream ' + stream + ' in ' + raw);
+        this._audioCache.set(key,null);
+        return null;
       }
-      result = out;
     }
-    this._audioCache.set(raw, result);
+    const st = fs.statSync(abs);
+    const hash = crypto.createHash('sha256').update(JSON.stringify(
+      ['pcm-v2',abs,st.size,st.mtimeMs,stream,embedded,origin])).digest('hex').slice(0,24);
+    const out = path.join(this.cacheDir, 'pcm-' + hash + '.wav');
+    if (!fs.existsSync(out)) {
+      const tmp = fs.mkdtempSync(path.join(this.cacheDir,'pcm-'));
+      const wav = path.join(tmp,'audio.wav');
+      try {
+        // Keep container timestamps through demux, then align audio to the
+        // first *video* sample. A late stream needs silence and an early one
+        // must be trimmed before the component's own trim is applied.
+        const align = embedded ? ['-af',`asetpts=PTS-(${origin})/TB,aresample=44100:async=1:first_pts=0`] : [];
+        const res = run('ffmpeg', ['-nostdin','-v','error',...(embedded ? ['-copyts'] : []),
+          '-i',abs,'-map','0:a:' + stream,'-map_metadata','-1','-map_chapters','-1',...align,
+          '-ar','44100','-ac','2','-c:a','pcm_s16le','-bitexact','-f','wav',wav]);
+        if (res.status !== 0) throw new Error('Audio conversion failed: ' + String(res.stderr).slice(0,160));
+        pcmInfo(wav);
+        fs.renameSync(wav,out);
+      } finally {
+        fs.rmSync(tmp,{recursive:true,force:true});
+      }
+    }
+    const result = pcmInfo(out);
+    this._audioCache.set(key, result);
     return result;
   }
 }

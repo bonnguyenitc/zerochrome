@@ -60,7 +60,8 @@ ports of the same algorithms.
 
 ## Remotion compatibility
 
-Run these commands from `tools/tsx_compiler` with Node 20+ and npm. The example
+Run these commands from `tools/tsx_compiler` with Node 20+, npm, Python 3 and
+FFmpeg 5.1+ with FFprobe, FFV1, libx264 and AAC. The example
 [Signal.tsx](fixtures/Signal.tsx) uses two WebVTT cues, a path that draws itself,
 a rotating star and two timeline markers. Inspect the cue change at frames 29 and 30.
 
@@ -79,11 +80,14 @@ node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
   A matching export name alone says nothing about visual accuracy or supported props.
 * `npm run test:parity` checks compiled frame operations, shape geometry against
   upstream server-rendered SVG, timing, math and the bundled compositions.
+  Media tests generate short local clips, verify decoded pixels and PCM samples,
+  and run the encoder against a mock Rattle executable.
   These tests do not need the native executable. For pixel and encoding tests, run
   the native suites described below on a machine with the Rattle build.
 
 | Area | Tier A behavior and boundaries |
 |---|---|
+| [Video](https://www.remotion.dev/docs/media/video) and [Audio](https://www.remotion.dev/docs/media/audio) | Import from `@remotion/media` or use the legacy `remotion` aliases. Local media uses the enclosing sequence clock, including speed changes, trims and loops. |
 | [Captions](https://www.remotion.dev/docs/captions/serialize-vtt) | Import the official SRT and WebVTT parsers, serializers and page helpers. The composition controls cue layout and typography. |
 | [Shapes](https://www.remotion.dev/docs/shapes) and paths | The 11 shape components use upstream geometry and Tier A SVG paint. `pathStyle`, `hidden`, `from` and `durationInFrames` are supported. Use `evolvePath()` for dashed path animation. |
 | [Solid](https://www.remotion.dev/docs/solid) | A sized color layer with optional timing. Crop and effects on Solid, and effects on shapes, raise an error. |
@@ -162,11 +166,25 @@ Remotion components (nested frame stack):
 * `<Img src style>` — asset resolved to lossless RGBA `.qoi` (converted via ffprobe/ffmpeg +
   JS QOI encoder) and drawn with `IMG` / `IMG_MASK` (rounded/circle mask) / `SPRITE`
   (rotation & scale from `transform`).
-* `<Video>` / `<OffthreadVideo>` — source extracted to a PPM sequence with
-  `ffmpeg -nostdin`; the current local frame maps to `trim + local*playbackRate` (loop
-  aware) and is emitted as an `IMG` of that PPM frame (per-frame model).
-* `<Audio>` / `<Html5Audio>` — WAV-converted track recorded as `AUDIO_FILE` in the IR;
-  `render` runs Rattle with `RENDER audio` and muxes AAC into the MP4.
+* `<Video>`, `<Html5Video>` and `<OffthreadVideo>` use the source presentation
+  timestamps, including variable frame rates. Decoded frames are cached as PPM
+  files. A numbered PPM directory uses one file per composition frame. Video
+  without an explicit end holds its last image when playback finishes.
+* `<Audio>`, `<Html5Audio>` and embedded video sound honor `muted`, `audioStreamIndex`,
+  numeric or callback `volume` and the active clip range. Frozen clips are silent.
+  Embedded audio keeps its start offset from the first video frame. Speed
+  changes and loop boundaries split the audio within a frame. Changing gain
+  is baked into one PCM track per simultaneous occurrence of the source so
+  the mixer can reuse it across the render. A partial render starts its WAV at
+  the requested composition frame. The encoder muxes AAC into the MP4.
+* For both media types, `from` sets the start in the parent. `trimBefore` skips
+  source frames and `durationInFrames` selects a source length. The earlier
+  of that end and `trimAfter` wins. Legacy `startFrom` and `endAt` are also
+  accepted. Numeric and callback `playbackRate` work with `loop`. A looping
+  callback restarts by default, or use `loopBehavior="extend"` to keep counting.
+* Local files only. Streams, video effects, pitch preservation at changed speeds
+  and custom pitch are unsupported. PPM discards alpha. Large clips require
+  enough free space in the cache for all decoded frames.
 * `staticFile(name)` resolves `<entryDir>/public/<name>`; `getInputProps()` returns
   `defaultProps` merged with `--props` overrides.
 * `delayRender()` / `continueRender()` / `cancelRender()` — synchronous barrier: pending

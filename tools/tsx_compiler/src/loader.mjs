@@ -138,6 +138,7 @@ export function createLoader(opts = {}) {
     }
   }
   const runtime = createRuntime({ publicDir, entryDir });
+  const media = { __esModule: true, Video: runtime.Remotion.Video, Audio: runtime.Remotion.Audio };
   let shapes;
   const cache = new Map();
   const diagnostics = [];
@@ -317,6 +318,7 @@ export function createLoader(opts = {}) {
       if (spec === 'remotion' || spec === 'remotion-rattle') return runtime.Remotion;
       if (PURE_MODULES.has(spec)) return nodeRequire(spec);
       if (spec === '@remotion/shapes') return shapes ??= shapeModule(runtime);
+      if (spec === '@remotion/media') return media;
       if (spec === 'zod') return getZod();
       if (spec === '@remotion/zod-types') return getZodTypesShim();
       if (spec === '@remotion/layout-utils') return layoutUtilsShim;
@@ -337,7 +339,7 @@ export function createLoader(opts = {}) {
       if (BUILTINS.has(spec) || BUILTINS.has(bare)) {
         return nodeRequire(spec);
       }
-      throw new Error(`Cannot resolve module '${spec}' from ${absPath} (Tier A provides 'react', 'remotion', 'zod', '@remotion/zod-types', '@remotion/layout-utils', '@remotion/media-utils', '@remotion/transitions', '@remotion/shapes', ${[...PURE_MODULES].join(', ')}, local modules and Node built-ins)`);
+      throw new Error(`Cannot resolve module '${spec}' from ${absPath} (Tier A provides 'react', 'remotion', 'zod', '@remotion/zod-types', '@remotion/layout-utils', '@remotion/media', '@remotion/media-utils', '@remotion/transitions', '@remotion/shapes', ${[...PURE_MODULES].join(', ')}, local modules and Node built-ins)`);
     };
     const wrapper = `var __filename = ${JSON.stringify(absPath)}; var __dirname = ${JSON.stringify(path.dirname(absPath))};\n${code}`;
     let fn;
