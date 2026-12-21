@@ -82,7 +82,9 @@ export function videoIndex(video, frame, fps) {
 export function animatedImageIndex(video, frame, fps, behavior, intrinsicLoop) {
   if (intrinsicLoop) {
     const {trimBefore = 0, playbackRate = 1, freeze} = intrinsicLoop;
-    const period = Math.ceil(video.seconds * fps) - trimBefore;
+    // Keep fractional end times. Rounding the period up can send the
+    // decoder through time zero before the trimmed loop restarts.
+    const period = video.seconds * fps - trimBefore;
     if (!Number.isFinite(trimBefore) || trimBefore < 0 || period <= 0) {
       throw new Error('AnimatedImage trimBefore must leave frames to loop');
     }

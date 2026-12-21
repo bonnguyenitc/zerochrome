@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import {createSession} from '../src/compiler.mjs';
+import {animatedImageIndex} from '../src/media.mjs';
 
 function fixture(t, markup, format = 'apng') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zc-images-'));
@@ -109,6 +110,17 @@ test('a trimmed loop without an explicit duration repeats the remaining animatio
   assert.deepEqual([0,1,2,3].map(i=>index(frame(i,{playbackRate:2}))),[1,2,1,2]);
   assert.equal(index(frame(3,{freeze:0})),0);
   assert.throws(()=>frame(3,{trimBefore:6}),/trimBefore/);
+});
+
+test('a fractional loop period never flashes the trimmed opening at faster playback', () => {
+  const image = {seconds:0.25,times:[0,0.1,0.2]};
+  const loop = {trimBefore:3, playbackRate:1.5};
+  for (const rate of [1.5,()=>1.5]) {
+    const indices = Array.from({length:10},(_,i)=>
+      animatedImageIndex(image,i,30,'loop',{...loop,playbackRate:rate}));
+    assert.equal(indices[3],1);
+    assert.ok(!indices.includes(0));
+  }
 });
 
 test('canvas failures call onError only when mounted and propagate unhandled errors', t => {
