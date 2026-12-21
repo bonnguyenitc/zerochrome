@@ -83,7 +83,17 @@ async function cmdCompositions(input) {
     return emit({ ok: false, error: `entry not found: ${absEntry}` }, 1);
   }
   const session = createSession(absEntry, input.engine === 'skia-preview' ? previewDefaults() : {});
-  const resolved = await session.resolveCompositions(inputProps || {});
+  // Only enumeration should evaluate unrelated schemas and metadata callbacks.
+  let resolved;
+  if (input.selectedId === undefined) {
+    resolved = await session.resolveCompositions(inputProps || {});
+  } else {
+    const id = input.selectedId === null ? session.compositions[0]?.id : String(input.selectedId);
+    if (!session.compositions.some(c => c.id === id)) {
+      throw new Error(`Could not find composition with id "${id}" (available: ${session.compositions.map(c => c.id).join(', ')})`);
+    }
+    resolved = [await session.getResolvedComposition(id, inputProps || {})];
+  }
   const compositions = resolved.map((c) => ({
     id: c.id,
     width: c.width,

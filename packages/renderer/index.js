@@ -156,7 +156,7 @@ async function resolveSceneSource(inputSpec, opts = {}) {
       let compositions = Array.isArray(manifest.compositions) ? manifest.compositions : [];
       if (hasProps || compositions.length === 0 || wantsPreview(opts.engine)) {
         if (tsxBridge.bridgeExists()) {
-          const bridged = await tsxBridge.compositionsBridge({ entry: entryPoint, inputProps, engine: opts.engine });
+          const bridged = await tsxBridge.compositionsBridge({ ...opts, entry: entryPoint, inputProps });
           compositions = bridged.compositions;
         } else if (hasProps) {
           throw new Error('Cannot re-evaluate TSX compositions with inputProps: TSX compiler bridge not found');
@@ -255,12 +255,10 @@ async function resolveSceneSource(inputSpec, opts = {}) {
     };
   }
   if (ext === '.tsx' || ext === '.jsx' || ext === '.ts') {
-    if (wantsPreview(opts.engine)) {
-      // Resolve the host fonts and user metadata together. A cached native
-      // manifest may have been evaluated with different fonts or default props.
-      const { compositions } = await tsxBridge.compositionsBridge({
-        entry: abs, inputProps: opts.inputProps, engine: opts.engine,
-      });
+    if (wantsPreview(opts.engine) || opts.selectedId !== undefined || opts.cancelSignal) {
+      // Bundling would first resolve every composition using default props
+      // and would put that work outside the caller's cancellation boundary.
+      const { compositions } = await tsxBridge.compositionsBridge({ ...opts, entry: abs });
       return { kind: 'tsx', entryPoint: abs, compositions };
     }
     const bundler = require(path.join(ROOT, 'packages', 'bundler', 'index.js'));
@@ -449,7 +447,9 @@ async function getCompositions(bundlePathOrOptions, opts) {
   }
   const engine = bundlePathOrOptions?.engine ?? opts?.engine;
   const preview = wantsPreview(engine);
-  const src = await resolveSceneSource(input, { inputProps, engine });
+  const cancelSignal = bundlePathOrOptions?.cancelSignal ?? bundlePathOrOptions?.signal
+    ?? opts?.cancelSignal ?? opts?.signal;
+  const src = await resolveSceneSource(input, { inputProps, engine, cancelSignal });
   if (preview && src.kind !== 'tsx') throw new Error('Skia previews require a TSX entry or bundle');
   return src.compositions;
 }
@@ -460,8 +460,10 @@ async function selectComposition(options) {
   }
   const input = options.serveUrl || options.input || options.entryPoint;
   if (!input) throw new Error('selectComposition requires serveUrl or input');
-  const inputProps = options.inputProps;
-  const comps = await getCompositions({ serveUrl: input, inputProps, engine: options.engine });
+  const preview = wantsPreview(options.engine);
+  const src = await resolveSceneSource(input, { ...renderSourceOptions(options), selectedId: options.id ?? null });
+  if (preview && src.kind !== 'tsx') throw new Error('Skia previews require a TSX entry or bundle');
+  const comps = src.compositions;
   let comp;
   if (options.id !== undefined && options.id !== null) {
     comp = comps.find((c) => c.id === String(options.id));
@@ -506,11 +508,18 @@ function extractFrameFromVideo(videoPath, outPath, imageFormat, scale, width, he
   });
 }
 
+function renderSourceOptions(options) {
+  const specified = options.composition;
+  // undefined requests all compositions, null selects the first.
+  const selectedId = options.compositionId ?? options.comp ??
+    (typeof specified === 'object' ? specified?.id : specified) ?? null;
+  return { selectedId, inputProps: options.inputProps, engine: options.engine,
+    assetRoot: options.assetRoot, cancelSignal: options.cancelSignal || options.signal };
+}
+
 function tsxComposition(options, src) {
   const comps = src.compositions || [];
-  const specified = options.composition;
-  const id = options.compositionId ?? options.comp ??
-    (typeof specified === 'object' ? specified?.id : specified) ?? comps[0]?.id;
+  const id = renderSourceOptions(options).selectedId ?? comps[0]?.id;
   if (id == null || id === '') throw new Error('TSX rendering requires a composition id');
   const comp = comps.find(c => c.id === String(id));
   if (comp) return comp;
@@ -685,11 +694,7 @@ async function renderStill(options) {
   if (!sceneText) {
     const input = options.input || options.serveUrl || options.scenePath || options.entryPoint;
     if (!input) throw new Error('renderStill requires input/serveUrl, scenePath, or scene');
-    const src = await resolveSceneSource(input, {
-      assetRoot,
-      inputProps: options.inputProps,
-      engine: options.engine,
-    });
+    const src = await resolveSceneSource(input, { ...renderSourceOptions(options), assetRoot });
     if (src.kind === 'tsx') {
       return renderStillTsx(options, src);
     }
@@ -753,9 +758,7 @@ async function renderMedia(options) {
   const input = options.serveUrl || options.input || options.inputPath || options.entryPoint;
   let src;
   if (input) {
-    src = await resolveSceneSource(input, {
-      assetRoot: options.assetRoot, inputProps: options.inputProps, engine: options.engine,
-    });
+    src = await resolveSceneSource(input, renderSourceOptions(options));
   } else if (typeof options.scene === 'string') {
     src = {
       kind: 'rscene',
@@ -1046,9 +1049,7 @@ async function renderFrames(options) {
   let src;
   const preview = wantsPreview(options.engine);
   if ((options.cancelSignal || options.signal)?.aborted) throw abortError();
-  if (input) src = await resolveSceneSource(input, {
-    assetRoot:options.assetRoot,engine:options.engine,inputProps:options.inputProps,
-  });
+  if (input) src = await resolveSceneSource(input, renderSourceOptions(options));
   else if (typeof options.scene === 'string') {
     src = {
       kind: 'rscene', sceneText: options.scene, scenePath: null,

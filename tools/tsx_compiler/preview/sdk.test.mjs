@@ -48,6 +48,74 @@ function fixture(t) {
   return {dir,entry,opts:{engine,serveUrl:entry,compositionId:'Video'}};
 }
 
+test('selection and rendering only validate props against the requested composition',async t=>{
+  const {dir,entry}=fixture(t);
+  fs.writeFileSync(entry,`import React from 'react';
+    import {Composition,AbsoluteFill} from 'remotion';
+    const shared={width:64,height:48,fps:12,durationInFrames:2,
+      component:()=> <AbsoluteFill style={{backgroundColor:'#d52664'}}/>};
+    export const Root=()=> <>
+      <Composition {...shared} id="Square" calculateMetadata={({props})=>{
+        if(props.shape==='wide') throw new Error('Square rejects wide');
+        return {width:48};
+      }}/>
+      <Composition {...shared} id="Wide" calculateMetadata={({props})=>({width:props.shape==='wide'?96:64})}/>
+    </>;`);
+  const bundle=path.join(dir,'bundle');
+  fs.mkdirSync(bundle);
+  fs.writeFileSync(path.join(bundle,'manifest.json'),JSON.stringify({kind:'tsx',entryPoint:entry,
+    compositions:['Square','Wide'].map(id=>({id,width:64,height:48,fps:12,durationInFrames:2}))}));
+  const opts={engine,serveUrl:bundle,inputProps:{shape:'wide'}};
+  await assert.rejects(renderer.getCompositions(opts),/Square rejects wide/);
+  const comp=await renderer.selectComposition({...opts,serveUrl:entry,id:'Wide'});
+  assert.equal(comp.width,96);
+  assert.equal((await renderer.renderStill({...opts,comp:'Wide'})).width,96);
+  const frames=await renderer.renderFrames({...opts,compositionId:'Wide',outputDir:path.join(dir,'pngs')});
+  assert.equal(frames.width,96);
+  const original=process.env.REMOTION_RATTLE_BIN;
+  t.after(()=>{
+    if (original===undefined) delete process.env.REMOTION_RATTLE_BIN;
+    else process.env.REMOTION_RATTLE_BIN=original;
+  });
+  process.env.REMOTION_RATTLE_BIN=fileURLToPath(new URL('../../../tests/p0/scripts/mock-remotion-rattle',import.meta.url));
+  for (const backend of [engine,undefined]) {
+    const output=path.join(dir,(backend || 'native')+'.mp4');
+    const movie=await renderer.renderMedia({...opts,engine:backend,composition:comp,output,muted:true});
+    assert.equal(movie.width,96);
+    assert.equal(streams(output)[0].width,96);
+  }
+  assert.equal((await renderer.renderStill({engine,serveUrl:entry})).width,48);
+  noStaging(dir);
+});
+
+test('aborting inside calculateMetadata reaps the discovery process before rejecting',async t=>{
+  const {dir,entry,opts}=fixture(t);
+  const marker=path.join(dir,'discovery.pid');
+  const output=path.join(dir,'saved.mp4');
+  fs.writeFileSync(output,'keep');
+  fs.writeFileSync(entry,`import React from 'react';
+    import {Composition} from 'remotion';
+    import {writeFileSync} from 'node:fs';
+    export const Root=()=> <Composition id="Video" width={64} height={48} fps={12}
+      durationInFrames={2} component={()=>null} calculateMetadata={async ()=>{
+        writeFileSync(${JSON.stringify(marker)},String(process.pid));
+        await new Promise(resolve=>setTimeout(resolve,8000));
+        throw new Error('metadata was not cancelled');
+      }}/>;`);
+  const controller=new AbortController();
+  const timer=setInterval(()=>{
+    if (fs.existsSync(marker) && fs.statSync(marker).size) controller.abort();
+  },10);
+  t.after(()=>clearInterval(timer));
+  await assert.rejects(renderer.renderMedia({...opts,output,cancelSignal:controller.signal}),{name:'AbortError'});
+  const pid=Number(fs.readFileSync(marker,'utf8'));
+  assert.ok(pid>0);
+  assert.throws(()=>process.kill(pid,0),{code:'ESRCH'});
+  await assert.rejects(renderer.getCompositions(entry,{signal:controller.signal,engine}),{name:'AbortError'});
+  assert.equal(fs.readFileSync(output,'utf8'),'keep');
+  noStaging(dir);
+});
+
 test('the JS SDK returns a lossless PNG, scales stills, and keeps sidecars in memory or on disk',async t=>{
   const {opts,dir,entry} = fixture(t);
   const still = await renderer.renderStill({...opts,frame:5});

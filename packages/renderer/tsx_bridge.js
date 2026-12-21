@@ -61,10 +61,12 @@ function normalizeComposition(c, idx) {
 /**
  * Run one bridge subcommand.  Resolves { status, result, stderr } where
  * `result` is the single JSON object written to stdout (or null if stdout was
- * not valid JSON).  Rejects only on spawn failure.
+ * not valid JSON). Rejects on spawn failure, cancellation or invalid input.
  */
 function callBridge(subcommand, request, options = {}) {
   return new Promise((resolve, reject) => {
+    const { cancelSignal } = options;
+    if (cancelSignal?.aborted) return reject(abortError());
     const bridge = bridgePath();
     if (!fs.existsSync(bridge)) {
       const err = new Error(`TSX compiler bridge not found: ${bridge}`);
@@ -76,6 +78,7 @@ function callBridge(subcommand, request, options = {}) {
     try {
       child = spawn(process.execPath, [bridge, subcommand], {
         cwd: ROOT,
+        detached: process.platform !== 'win32',
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (err) {
@@ -85,9 +88,14 @@ function callBridge(subcommand, request, options = {}) {
     const outChunks = [];
     const errChunks = [];
     let settled = false;
+    // Metadata may be waiting on network I/O or running synchronous user code.
+    // Reap the whole group before reporting cancellation to the caller.
+    const onAbort = () => killProcessGroup(child.pid);
     const finish = (fn, val) => {
       if (settled) return;
       settled = true;
+      cancelSignal?.removeEventListener?.('abort', onAbort);
+      if (cancelSignal?.aborted) return reject(abortError());
       fn(val);
     };
     child.stdout.on('data', (d) => outChunks.push(d));
@@ -107,6 +115,8 @@ function callBridge(subcommand, request, options = {}) {
       }
       finish(resolve, { status: code === null ? -1 : code, signal, result, stdout, stderr });
     });
+    cancelSignal?.addEventListener?.('abort', onAbort, {once: true});
+    if (cancelSignal?.aborted) return onAbort();
     // Write one JSON object and close stdin.
     try {
       child.stdin.end(JSON.stringify(request));
@@ -121,16 +131,12 @@ function callBridge(subcommand, request, options = {}) {
  * Query compositions from the Tier A TSX compiler.
  * Returns { compositions: normalized[], entry, sha256 }.
  */
-async function compositionsBridge({ entry, inputProps, engine } = {}) {
+async function compositionsBridge({ entry, inputProps, engine, selectedId, cancelSignal } = {}) {
   if (!entry) throw new Error('compositionsBridge requires entry path');
   const entryAbs = path.resolve(String(entry));
   const props = inputProps && typeof inputProps === 'object' ? inputProps : {};
-  let res;
-  try {
-    res = await callBridge('compositions', { entry: entryAbs, inputProps: props, engine });
-  } catch (err) {
-    throw err;
-  }
+  const res = await callBridge('compositions',
+    { entry: entryAbs, inputProps: props, engine, selectedId }, { cancelSignal });
   const { status, result, stdout, stderr } = res;
   if (status !== 0 || !result || result.ok !== true) {
     const msg = (result && result.error) || stderr.trim() || stdout || `tsx bridge exited with code ${status}`;
