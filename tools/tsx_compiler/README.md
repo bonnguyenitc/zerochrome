@@ -224,9 +224,13 @@ node tools/tsx_compiler/cli.mjs ir          <entry.tsx> --comp <id> [--frame N] 
 Extra flags: `--rattle-bin <path>` (default `build/remotion-rattle`), `--asset-root <dir>`
 (default `/` because compiler-generated asset paths are absolute), `--scene-out <file.rscene>`,
 `--cache-dir <dir>` (asset cache, default `tools/tsx_compiler/.cache/assets`).
-`--frames A-B` is `[A, B)` end-exclusive. `--concurrency N` splits the frame range into
-contiguous chunks rendered by parallel Rattle processes, then streams raw RGB to one ffmpeg
-encoder; each frame is independent so output pixels are identical for any concurrency.
+`--frames A-B` is `[A, B)` end-exclusive. `--concurrency N` allows up to N native
+workers. Image-heavy movies split into smaller batches to keep the estimated
+image cache within 256 MiB across workers, or one whole frame if it exceeds
+that target. This estimate covers image files and decoded QOI buffers, excluding
+the renderer's other allocations. A single FFmpeg process reads the raw chunks
+in order. With multiple chunks, `--scene-out movie.rscene` saves numbered
+scenes such as `movie.0.rscene` and `movie.1.rscene`.
 
 Supported entry idioms:
 
@@ -379,14 +383,16 @@ Extended Remotion ecosystem surface (resolved by the loader, zero browser):
   - `none()` draws both layers.
   - [`flip()`](https://www.remotion.dev/docs/transitions/presentations/flip)
     and [`cube()`](https://www.remotion.dev/docs/transitions/presentations/cube)
-    rotate scenes in all four directions with configurable perspective. Install
+    rotate scenes in all four directions with configurable perspective. Flip
+    supports plain pixel lengths, a custom pivot, and 2D transform overrides
+    that replace the default rotation. Install
     the optional preview dependencies for both the preview and native paths.
     Without them, flip keeps its previous fade fallback and warns. Cube reports
     the missing dependency. Projected scenes use Skia for the source textures,
     including text. CPU sampling blends premultiplied colors and discards
     back faces. The preview keeps pixels in memory. Rattle receives ordinary
     QOI images, which can consume substantial cache space for longer transitions.
-    Use axis-aligned parents, layers supported by Skia and frames of at most
+    Use axis-aligned parents, layers supported by Skia and frames and faces of at most
     16,777,216 pixels. The reference tests check geometry using the values
     Remotion sends to WebGL. They do not compare live GPU antialiasing or drivers.
 
@@ -631,7 +637,7 @@ stdin:
 - `frameRange` defaults to `[0, durationInFrames)`; must satisfy
   `0 <= start < end <= durationInFrames` (validated against resolved metadata, otherwise
   clean JSON error). Frames stream as raw RGB24 from native Rattle into `ffmpeg -nostdin`
-  (no raw `.rgb24` files on disk; one temp file per concurrency chunk, removed afterwards).
+  through one temporary RGB file per chunk. These files are removed afterwards.
   If the composition has `<Audio>` and `muted` is false, the WAV track is muxed as AAC.
 - `progressFile` (optional): NDJSON lines appended as frames complete:
   `{"renderedFrames":1,"totalFrames":N}` … (first frame, then every ~`max(1, N/20)` frames)

@@ -6,7 +6,9 @@ import {test} from 'node:test';
 import {cube} from '@remotion/transitions/cube';
 import {flip} from '@remotion/transitions/flip';
 import {createSession} from '../src/compiler.mjs';
-import {faceTransform,projectPixels} from '../src/project.mjs';
+import {faceTransform,projectPixels,projectLayers} from '../src/project.mjs';
+import {createFontRegistry} from '../src/ttf_metrics.mjs';
+import {previewDefaults} from './render.mjs';
 import {createPainter} from './paint.mjs';
 
 const width=96, height=64;
@@ -123,7 +125,7 @@ test('a real TSX overlap serializes as portable images, hides back faces and kee
       <S>
         <S.Sequence durationInFrames={12}><AbsoluteFill style={{backgroundColor:'#cc0000'}}/></S.Sequence>
         <S.Transition timing={linearTiming({durationInFrames:8})}
-          presentation={(getInputProps().cube ? cube : flip)({direction:'from-left',perspective:160})}/>
+          presentation={(getInputProps().cube ? cube : flip)({direction:'from-left',perspective:160,...getInputProps().styles})}/>
         <S.Sequence durationInFrames={12}><AbsoluteFill style={{backgroundColor:'#00cc00'}}/></S.Sequence>
       </S>
       <div style={{position:'absolute',top:2,left:2,width:5,height:5,backgroundColor:'#0000cc'}}/>
@@ -159,4 +161,89 @@ test('a real TSX overlap serializes as portable images, hides back faces and kee
   const mid=check(4,true,2);
   assert.deepEqual(mid(24),[0,204,0]);
   assert.deepEqual(mid(72),[204,0,0]);
+  function rgb(styles,step=2,x=48) {
+    const data=paint(session.renderSceneIR(4+step,'Plane',{styles},{inlinePlanes:true})).data();
+    return [...data.slice((32*width+x)*4,(32*width+x)*4+3)];
+  }
+  assert.deepEqual(rgb({innerEnterStyle:{transform:'scale(1)'}}),[0,204,0]);
+  assert.deepEqual(rgb({innerExitStyle:{transform:'none'}},4),[204,0,0]);
+  assert.deepEqual(rgb({innerEnterStyle:{backfaceVisibility:'visible'}}),[0,204,0]);
+  assert.deepEqual(rgb({innerExitStyle:{transformOrigin:'left center'}},2,2),[204,0,0]);
+  assert.deepEqual(rgb({outerEnterStyle:{perspective:'800px'}},6),[0,204,0]);
+  assert.deepEqual(rgb({outerExitStyle:{perspective:'none'}}),[204,0,0]);
+  assert.throws(()=>rgb({outerExitStyle:{perspective:'80rem'}}),/Perspective/);
+});
+
+test('projected text loads local font paths even when native declarations use WSL paths',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'zc-host-font-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const font = createFontRegistry(previewDefaults()).sans;
+  if (!font) return t.skip('no TrueType font available');
+  // A backslash is a legal POSIX filename character. Force different paths
+  // even when running this Windows path translation check on macOS or Linux.
+  const file=path.join(dir,process.platform==='win32' ? 'host.ttf' : 'win\\host.ttf');
+  fs.copyFileSync(font.path,file);
+  const fonts=createFontRegistry({wslPaths:true,fonts:{sans:file}});
+  assert.notEqual(fonts.declarations()[0].path,fonts.declarations({host:true})[0].path);
+  const ops=[{type:'ttftext',fontId:0,text:'Fit',x:10,y:10,sizePx:24,align:0,color:[255,255,255,255]}];
+  const assets={projectedImage:(w,h,pixels)=>({pixels})};
+  projectLayers(ops,0,{kind:'flip',direction:'from-left',entering:false,perspective:200,progress:0.1},
+    box,{width,height,source:{width,height},frame:1,fonts,assets});
+  assert.ok(ops[0].pixels.some(n=>n>0));
+});
+
+test('face textures stay local when moved offscreen, clipped by a parent, or scaled',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'zc-parent-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const file=path.join(dir,'Parent.tsx');
+  fs.writeFileSync(file,`import React from 'react';
+    import {Composition,AbsoluteFill,getInputProps} from 'remotion';
+    import {TransitionSeries as S,linearTiming} from '@remotion/transitions';
+    import {flip} from '@remotion/transitions/flip';
+    const Scene=()=>{
+      const {left=0,clip=false,scale=1,w=96,h=64,perspective=100,direction='from-left'}=getInputProps();
+      return <div style={{position:'absolute',width:clip?34:96,height:64,overflow:clip?'hidden':'visible'}}>
+        <div style={{position:'absolute',left,top:0,width:w,height:h,transform:'scale('+scale+')',transformOrigin:'left top'}}>
+          <S>
+            <S.Sequence durationInFrames={12}>
+              <AbsoluteFill style={{overflow:'hidden'}}>
+                <AbsoluteFill style={{backgroundColor:'#ff0000'}} />
+                <div style={{position:'absolute',right:0,top:0,width:'25%',height:'100%',backgroundColor:'#00ff00'}}/>
+              </AbsoluteFill>
+            </S.Sequence>
+            <S.Transition timing={linearTiming({durationInFrames:8})} presentation={flip({direction,perspective})}/>
+            <S.Sequence durationInFrames={12}><AbsoluteFill style={{backgroundColor:'#ffffff'}}/></S.Sequence>
+          </S>
+        </div>
+      </div>;
+    };
+    export const Root=()=> <Composition id="Parent" component={Scene} width={96} height={64} fps={30} durationInFrames={16}/>;`);
+  const session=createSession(file,{ttf:false,cacheDir:path.join(dir,'cache')});
+  const paint=createPainter(width,height);
+  const frame=props=>Buffer.from(paint(session.renderSceneIR(7,'Parent',props,{inlinePlanes:true})).data());
+  const row=(image,y,x,len)=>image.subarray((y*width+x)*4,(y*width+x+len)*4);
+  const full=frame({});
+  const shifted=frame({left:-24});
+  const clipped=frame({left:-24,clip:true});
+  let green=0,hidden=0;
+  for(let y=0;y<height;y++){
+    assert.deepEqual(row(shifted,y,0,72),row(full,y,24,72));
+    assert.deepEqual(row(clipped,y,0,34),row(shifted,y,0,34));
+    for(let x=0;x<width;x++){
+      if(x<34 && row(clipped,y,x,1)[1]===255) green++;
+      if(x>=34){
+        assert.deepEqual([...row(clipped,y,x,1)],[0,0,0,255]);
+        if(row(shifted,y,x,1)[1]>0) hidden++;
+      }
+    }
+  }
+  assert.ok(green>0 && hidden>0,'visible and hidden stripe pixels '+[green,hidden]);
+  for (const direction of ['from-left','from-top']) {
+    const scaled=frame({scale:0.5,direction});
+    const small=frame({w:48,h:32,perspective:50,direction});
+    for(let i=0;i<scaled.length;i+=4) {
+      assert.equal(scaled[i]+scaled[i+1]>0,small[i]+small[i+1]>0,'perspective at '+[direction,i/4]);
+    }
+  }
+  assert.throws(()=>frame({w:8192,h:8192}),/16 megapixels/);
 });

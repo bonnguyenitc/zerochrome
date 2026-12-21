@@ -128,14 +128,24 @@ function present(runtime, tr, side, frame, children, both) {
       if (!['from-left','from-right','from-top','from-bottom'].includes(direction)) {
         throw new Error('Unknown '+presentation.kind+' direction '+direction);
       }
-      const outer = entering ? options.outerEnterStyle : options.outerExitStyle;
-      const inner = entering ? options.innerEnterStyle : options.innerExitStyle;
-      const perspective = outer?.perspective ?? options.perspective ?? 1000;
-      if (!Number.isFinite(perspective)) throw new Error('Perspective must be a finite number of pixels');
-      const face = {kind:presentation.kind,direction,entering,progress,perspective:Math.max(1,perspective)};
+      const flip = presentation.kind==='flip';
+      const outer = flip ? (entering ? options.outerEnterStyle : options.outerExitStyle) : undefined;
+      const inner = flip ? (entering ? options.innerEnterStyle : options.innerExitStyle) : undefined;
+      // The React presenter spreads inner styles after its own rotation.
+      // A user-provided transform replaces that rotation, including culling.
+      if (inner && Object.hasOwn(inner,'transform')) {
+        return h(fill,{style:outer},h(fill,{style:inner},content));
+      }
+      const raw = outer?.perspective ?? options.perspective ?? 1000;
+      const px = typeof raw==='string' && /^\s*[+]?(?:\d+\.?\d*|\.\d+)px\s*$/i.test(raw);
+      const perspective = px ? parseFloat(raw) : raw;
+      if (perspective!=='none' && !Number.isFinite(perspective)) throw new Error('Perspective must be a finite number of pixels');
+      const face = {kind:presentation.kind,direction,entering,progress,
+        perspective:perspective==='none' ? Infinity : Math.max(1,perspective),
+        showBack:(inner?.backfaceVisibility ?? inner?.WebkitBackfaceVisibility)==='visible'};
       const style = {position:'absolute',top:0,left:0,width:'100%',height:'100%',
-        display:'flex',flexDirection:'column'};
-      return h(fill,{style:outer},h('rattle-plane',{face,style},h(fill,{style:inner},content)));
+        display:'flex',flexDirection:'column',...inner};
+      return h(fill,{style:outer},h('rattle-plane',{face,style},content));
     }
     case 'pushCut': {
       const {cutProgress:cut=5/11,outgoingScale=1.04,incomingStartScale=1.04,
