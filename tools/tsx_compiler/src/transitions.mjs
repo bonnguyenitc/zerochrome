@@ -30,14 +30,10 @@ export function transitionTimeline(items, fps, parentEnd, plain = false) {
   for (const [i,item] of items.entries()) {
     const {kind,props} = item;
     const prev = items[i-1];
-    const next = items[i+1];
     if (kind !== 'seq' && prev && prev.kind !== 'seq') {
       throw new Error('TransitionSeries cannot have consecutive transitions or overlays');
     }
     if (kind === 'trans') item.transition = transition(props,fps);
-    if (kind === 'overlay' && (!prev || !next || next.kind !== 'seq')) {
-      throw new Error('TransitionSeries.Overlay must be between two sequences and cannot follow a transition');
-    }
   }
   for (const [i,item] of items.entries()) {
     const {kind,props} = item;
@@ -47,7 +43,7 @@ export function transitionTimeline(items, fps, parentEnd, plain = false) {
     if (kind === 'overlay') {
       const half = duration(props.durationInFrames,'Overlay') / 2;
       const from = cursor - half + offset;
-      if (from<0 || half-offset>sequences.at(-1).length) {
+      if (from<0 || (sequences.length && half-offset>sequences.at(-1).length)) {
         throw new Error('TransitionSeries.Overlay extends beyond the previous sequence');
       }
       overlays.push({props, start:Math.round(from), after:half+offset});
@@ -66,7 +62,9 @@ export function transitionTimeline(items, fps, parentEnd, plain = false) {
     }
     const window = () => plain ? Math.max(0,parentEnd()-start) : parentEnd()+Math.max(0,-rawStart);
     const output = playbackDuration(rate,len,window);
-    const length = Number.isFinite(output) ? output : parentEnd()+1;
+    // A Series clip can start before zero. Its playback may remain unbounded
+    // even though the next sibling's start needs a finite timeline cursor.
+    const length = plain || Number.isFinite(output) ? output : parentEnd()+1;
     if (length < (enter?.length ?? 0) || length < (exit?.length ?? 0)) {
       throw new Error('TransitionSeries.Sequence is shorter than the transition duration');
     }
@@ -74,7 +72,7 @@ export function transitionTimeline(items, fps, parentEnd, plain = false) {
       throw new Error('TransitionSeries.Overlay extends beyond the next sequence');
     }
     sequences.push({props,start,length,enter,exit});
-    cursor = plain && !Number.isFinite(output) ? length : start + length;
+    cursor = Number.isFinite(length) ? start+length : parentEnd()+1;
   }
   return {sequences,overlays};
 }

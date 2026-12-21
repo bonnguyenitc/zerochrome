@@ -365,7 +365,7 @@ export class AssetManager {
   // Flatten a diagonal or rotated mask to one bounded, reusable QOI.
   maskImage(op,bands) {
     const st = fs.statSync(op.path);
-    const hash = crypto.createHash('sha256').update(JSON.stringify(['mask-v2',op,st.size,st.mtimeMs,bands]))
+    const hash = crypto.createHash('sha256').update(JSON.stringify(['mask-v3',op,st.size,st.mtimeMs,bands]))
       .digest('hex').slice(0,24);
     const output = path.join(this.cacheDir,'mask-'+hash+'.qoi');
     const box = maskBounds(bands);
@@ -388,7 +388,7 @@ export class AssetManager {
         fs.rmSync(temp,{recursive:true,force:true});
       }
     }
-    return {type:'img',...box,path:output,alpha:op.type==='imgmask' ? 255 : op.alpha};
+    return {type:'img',...box,path:output,alpha:op.type==='img' ? op.alpha : 255};
   }
 
   resolveVideo(src, options = {}) {

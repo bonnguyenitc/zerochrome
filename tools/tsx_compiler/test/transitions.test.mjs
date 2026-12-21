@@ -63,6 +63,10 @@ function timeline(React,R,T,record,mode) {
       return h(S,null,transition(3),seq('a',10),transition(5));
     case 'overlay':
       return h(S,null,seq('a',10),overlay,seq('b',14));
+    case 'terminal overlay':
+      return h(S,null,seq('a',12),h(S.Overlay,{durationInFrames:6,offset:-3},h(Probe,{name:'last'})));
+    case 'leading overlay':
+      return h(S,null,h(S.Overlay,{durationInFrames:6,offset:3},h(Probe,{name:'first'})),seq('a',12));
     case 'track and speed':
       return h(R.Track,{from:2,durationInFrames:30},h(S,{from:1},
         seq('a',18,{playbackRate:2}),transition(4),seq('b',12,{trimBefore:2,playbackRate:f=>f<2?1:2})));
@@ -73,6 +77,9 @@ function timeline(React,R,T,record,mode) {
         h(Probe,{name:'before'})),h(R.Series.Sequence,{durationInFrames:14,offset:-1},
         h(R.Loop,{durationInFrames:4,times:3,from:1,playbackRate:1.5},
           h(Probe,{name:'loop'}))),h(R.Series.Sequence,{durationInFrames:Infinity},h(Probe,{name:'tail'})));
+    case 'pre-rolled infinite tail':
+      return h(R.Series,null,h(R.Series.Sequence,{durationInFrames:Infinity,offset:-10},
+        h(Probe,{name:'tail'})));
     case 'nested sequence':
       return h(R.Sequence,{from:1,durationInFrames:17,width:64,height:36,layout:'none'},
         h(R.Sequence,{from:2,trimBefore:1,playbackRate:2,loop:true,durationInFrames:6},
@@ -99,11 +106,12 @@ function timeline(React,R,T,record,mode) {
 }
 
 for (const mode of ['overlap','edge transitions','overlay','track and speed','offset','outside',
-  'series and loop','nested sequence','spring','custom','fractional']) {
+  'series and loop','nested sequence','spring','custom','fractional','pre-rolled infinite tail',
+  'terminal overlay','leading overlay']) {
   test('upstream timeline and progress match for '+mode,t=>{
     const session = project(t,`${timeline.toString()}
       const Scene=()=>timeline(React,R,T,R.getInputProps().record,${JSON.stringify(mode)});`);
-    for (let frame=0;frame<27;frame++) {
+    for (let frame=0;frame<video.durationInFrames;frame++) {
       const actual = [], expected = [];
       reference(frame,timeline(React,R,T,value=>expected.push(value),mode));
       session.renderSceneIR(frame,'Scene',{record:value=>actual.push(value)});
@@ -185,7 +193,7 @@ test('invalid transition durations, offsets and neighboring connectors reject cl
   const overlay='<S.Overlay durationInFrames={4}><div/></S.Overlay>';
   for (const [jsx,error] of [
     [seq+tr+tr+seq,/follow|consecutive/i], [seq+tr+overlay+seq,/follow|consecutive/i],
-    [seq+overlay+overlay+seq,/follow|consecutive/i],[overlay+seq,/Overlay/],[seq+overlay,/Overlay/],
+    [seq+overlay+overlay+seq,/follow|consecutive/i],[overlay+seq,/Overlay/],
     [seq+tr.replace('{durationInFrames:4}','{durationInFrames:7}')+seq,/duration|short/i],
     [seq.replace('durationInFrames','loop durationInFrames'),/loop/],
     [seq.replace('durationInFrames','offset={0.5} durationInFrames'),/offset/],
@@ -289,6 +297,10 @@ test('sampling respects offsets, holes, scaling, rotation and rounded alpha',()=
   assert.deepEqual(sample({...op,path:'movie.ppm'},bands),[[20,240],[30,240],[40,240],[0,0],[60,240],[70,240]]);
   assert.deepEqual(sample({type:'sprite',cx:12,cy:9,scalePct:100,rotDeg:90},bands),
     [[120,240],[60,240],[0,240],[0,0],[80,240],[20,240]]);
+  // The DSL rounds to -31 degrees, then video.rt takes Q8 steps of
+  // (159, -96). Exact trig would incorrectly drop the upper-left sample.
+  assert.deepEqual(sample({type:'sprite',cx:12,cy:9,scalePct:137,rotDeg:-31.3,alpha:127},bands),
+    [[15,120],[50,120],[85,120],[0,0],[80,120],[115,120]]);
   const circle = sample({...op,type:'imgmask',mask:1,alpha:128},[{x:10,y:7,w:6,h:6}]);
   assert.equal(circle[0][1],0);
   assert.equal(circle[14][1],120);

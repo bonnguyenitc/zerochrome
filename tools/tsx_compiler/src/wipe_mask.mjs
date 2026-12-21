@@ -35,21 +35,48 @@ export function maskBounds(bands) {
   return {x,y,w:right-x,h:bands.at(-1).y+bands.at(-1).h-y};
 }
 
+// Follow remotion_animate/trig.rt and the integer divisions used by
+// draw_rgba_transformed. Small errors in a step accumulate across a sprite.
+function sineQ16(turn) {
+  const angle = (turn%65536+65536)%65536;
+  const x = angle%32768;
+  const p = x*(32768-x);
+  const magnitude = Math.trunc(16*p*65536/(5*32768*32768-4*p));
+  return angle>=32768 ? -magnitude : magnitude;
+}
+
+function spriteTransform(op,sw,sh) {
+  const angle = Math.trunc(Math.round(op.rotDeg ?? 0)*65536/360);
+  const scale = Math.trunc(Math.round(op.scalePct ?? 100)*65536/100);
+  if (scale<=16) return null;
+  const inverse = Math.trunc(65536*65536/scale);
+  const cos = sineQ16(angle+16384), sin = sineQ16(angle);
+  const step = value=>Math.trunc(value*inverse/16777216);
+  const extent = (w,h)=>Math.trunc(Math.trunc(((Math.floor(w/2)+1)*Math.abs(cos)+
+    (Math.floor(h/2)+1)*Math.abs(sin))/65536)*scale/65536)+2;
+  return {c:step(cos),s:step(sin),bw:extent(sw,sh),bh:extent(sh,sw)};
+}
+
 export function maskPixels(op,bands,box,src,{width:sw,height:sh}) {
   const dst = Buffer.alloc(box.w*box.h*4);
   const sprite = op.type==='sprite';
   const ppm = op.type==='img' && op.path.toLowerCase().endsWith('.ppm');
-  const angle = Math.round(op.rotDeg ?? 0)*Math.PI/180;
-  const scale = (op.scalePct ?? 100)/100;
-  const c = Math.cos(angle)/scale, s = Math.sin(angle)/scale;
+  const transform = sprite ? spriteTransform(op,sw,sh) : null;
+  if (sprite && !transform) return dst;
   for (const band of bands) {
     for (let y=band.y;y<band.y+band.h;y++) {
       for (let x=band.x;x<band.x+band.w;x++) {
         const i = ((y-box.y)*box.w+x-box.x)*4;
         if (sprite) {
-          const u = (x-op.cx)*c+(y-op.cy)*s+(sw-1)/2;
-          const v = (y-op.cy)*c-(x-op.cx)*s+(sh-1)/2;
-          if (u>=0 && v>=0 && u<=sw-1 && v<=sh-1) interpolate(src,sw,sh,u,v,dst,i);
+          const {c,s,bw,bh} = transform;
+          const dx = x-op.cx, dy = y-op.cy;
+          if (Math.abs(dx)>bw || Math.abs(dy)>bh) continue;
+          const u = (dx*c+dy*s+(sw-1)*128)/256;
+          const v = (dy*c-dx*s+(sh-1)*128)/256;
+          if (u>=0 && v>=0 && u<=sw-1 && v<=sh-1) {
+            interpolate(src,sw,sh,u,v,dst,i);
+            dst[i+3] = Math.floor((dst[i+3]*(op.alpha ?? 255)+127)/255);
+          }
           continue;
         }
         const dx = x-op.x, dy = y-op.y;
