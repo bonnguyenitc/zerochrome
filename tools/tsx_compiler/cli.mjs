@@ -120,6 +120,7 @@ async function main() {
         'Usage:',
         '  cli.mjs compositions <entry.tsx> [--props JSON] [--json]',
         '  cli.mjs validate <entry.tsx> [--json]',
+        '  cli.mjs markers <entry.tsx> --comp <id> [--props JSON]',
         '  cli.mjs still <entry.tsx> --comp <id> --out <file.png> [--frame N] [--props JSON] [--scene-out file.rscene]',
         '  cli.mjs render <entry.tsx> --comp <id> --out <file.mp4> [--frames A-B] [--codec h264|vp9] [--concurrency N] [--props JSON]',
         '  cli.mjs ir <entry.tsx> --comp <id> [--frame N] [--props JSON] [--rscene]',
@@ -172,6 +173,14 @@ async function main() {
         for (const w of warnings) console.log(`    ! ${w}`);
       }
     }
+    return 0;
+  }
+
+  if (cmd === 'markers') {
+    if (!flags.comp) throw new Error('--comp <id> is required');
+    const session = makeSession(flags, entry);
+    const markers = await session.collectMarkers(flags.comp, parseJsonFlag(flags, 'props'));
+    console.log(JSON.stringify(markers, null, 2));
     return 0;
   }
 

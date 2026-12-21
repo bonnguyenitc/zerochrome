@@ -17,8 +17,12 @@
 //   * Pure math (random, interpolate, Easing, spring, measureSpring) is the
 //     official Remotion JS implementation re-exported from remotion_math.mjs.
 
+import fs from 'node:fs';
 import path from 'node:path';
 import {
+  remotionVersion,
+  playbackState,
+  playbackDuration,
   random,
   interpolate,
   interpolateColorsHelper,
@@ -85,6 +89,10 @@ function mergeStyle(defaults, extra) {
 export function createRuntime(opts = {}) {
   const state = {
     frameStack: [0],
+    timelineOffset: 0,
+    toCompositionTime: (frame) => frame,
+    freezeDepth: 0,
+    markers: [],
     videoConfig: null,
     inputProps: {},
     hookOwner: null,
@@ -319,6 +327,65 @@ export function createRuntime(opts = {}) {
     if (!state.publicDir) throw new Error('staticFile(): no public directory configured');
     return path.join(state.publicDir, String(name).replace(/^\/+/, ''));
   }
+  // Snapshot the public tree at first use. Repeated frames should not walk
+  // the filesystem or share mutable descriptors with a previous render.
+  let files;
+  function getStaticFiles() {
+    if (!state.publicDir) return [];
+    if (!files) {
+      const entries = [];
+      const visit = (dir) => {
+        for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, item.name);
+          if (item.isDirectory()) visit(full);
+          if (!item.isFile()) continue;
+          const name = path.relative(state.publicDir, full).split(path.sep).join('/');
+          const stat = fs.statSync(full);
+          entries.push({ name, src: staticFile(name), sizeInBytes: stat.size, lastModified: stat.mtimeMs });
+        }
+      };
+      visit(state.publicDir);
+      files = entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    }
+    return files.map((file) => ({ ...file }));
+  }
+  function getRemotionEnvironment() {
+    return {
+      isRendering: true, isPlayer: false, isStudio: false,
+      isReadOnlyStudio: false, isClientSideRendering: false,
+    };
+  }
+  function Solid({ width, height, color = 'transparent', className, style, effects, hidden, from, durationInFrames,
+    loop, loopBehavior, playbackRate, trimBefore, freeze, cropLeft, cropRight, cropTop, cropBottom }) {
+    if (hidden) return null;
+    if (![width, height].every((n) => Number.isInteger(n) && n > 0)) {
+      throw new Error('<Solid> requires positive integer width and height');
+    }
+    if (effects?.length || cropLeft || cropRight || cropTop || cropBottom) {
+      throw new Error('Tier A does not support Solid effects or cropping');
+    }
+    // A Solid's pixels sit on top of the canvas element's CSS background.
+    const paint = createElement('rattle-solid-paint', { style: { ...ABSOLUTE_FILL_STYLE, backgroundColor: color } });
+    const box = createElement('div', { className, style: { width, height, ...style } }, paint);
+    return createElement(SequenceMarker, {
+      from, durationInFrames, loop, loopBehavior, playbackRate, trimBefore, freeze, layout: 'none',
+    }, box);
+  }
+  function Marker({ from, durationInFrames = 1, color = '#0b84f3', name, children }) {
+    if (!Number.isFinite(from) || !Number.isInteger(durationInFrames) || durationInFrames <= 0) {
+      throw new Error('<Marker> requires a finite from and positive integer durationInFrames');
+    }
+    if ([name, children, color].some(v => v != null && typeof v !== 'string')) {
+      throw new Error('<Marker> name, text and color must be strings');
+    }
+    const start = state.toCompositionTime(state.timelineOffset + from);
+    if (state.videoConfig && start >= 0 && start < state.videoConfig.durationInFrames) {
+      const end = state.toCompositionTime(state.timelineOffset + from + durationInFrames);
+      const span = (Number.isFinite(end) ? end : state.videoConfig.durationInFrames) - start;
+      if (span > 0) state.markers.push({ from: start, durationInFrames: span, color, name, note: children });
+    }
+    return null;
+  }
   function delayRender(label) {
     const handle = state.delaySeq++;
     state.delays.set(handle, label || `delayRender#${handle}`);
@@ -378,6 +445,18 @@ export function createRuntime(opts = {}) {
   }
 
   const Remotion = {
+    VERSION: remotionVersion,
+    Marker,
+    Solid,
+    Html5Video: Video,
+    getStaticFiles,
+    getRemotionEnvironment,
+    useRemotionEnvironment: getRemotionEnvironment,
+    useDelayRender: () => ({ delayRender, continueRender, cancelRender }),
+    // Tier A lays out at the composition's logical resolution.
+    useCurrentScale: () => 1,
+    usePixelDensity: () => 1,
+    useIsInsideNonPremountFreeze: () => state.freezeDepth > 0,
     useCurrentFrame,
     useVideoConfig,
     getInputProps,
@@ -555,13 +634,48 @@ function handleRemotion(kind, props, runtime, out) {
       const parentFrame = state.frameStack[state.frameStack.length - 1];
       const from = props.from ?? 0;
       const duration = props.durationInFrames ?? Infinity;
-      const local = parentFrame - from;
-      if (local < 0 || local >= duration) return;
+      const elapsed = parentFrame - from;
+      if (props.hidden || elapsed < 0) return;
+      const rate = props.playbackRate ?? 1;
+      const trim = props.trimBefore ?? 0;
+      const frozen = props.freeze != null;
+      if (!(duration > 0) || typeof duration !== 'number' || !Number.isFinite(from) ||
+        !Number.isFinite(trim) || trim < 0 || (frozen && !Number.isFinite(props.freeze))) {
+        throw new Error('Invalid Sequence timing. Check from, durationInFrames, trimBefore and freeze.');
+      }
+      const period = props.loop ? (Number.isFinite(duration) ? duration : state.videoConfig.durationInFrames) : null;
+      const timing = playbackState(elapsed, rate, period, props.loopBehavior);
+      if (!props.loop && timing.position >= duration) return;
+      const local = frozen ? props.freeze : trim + timing.sourceFrame;
+      const parentTime = state.toCompositionTime;
+      const parentEnd = state.clockEnd;
+      const parentOffset = state.timelineOffset;
+      const cycle = timing.position - timing.sourceFrame;
+      // A marker is authored in local source time. Invert the current pass
+      // before applying enclosing sequences, including negative start offsets.
+      // A fast parent may contain many more local frames than the root.
+      // Keep this lazy so normal frame renders never scan a whole rate curve.
+      const window = () => Math.max(0, parentEnd() - parentOffset - from);
+      const inverse = d => playbackDuration(rate, d, window);
+      state.clockEnd = () => trim + Math.min(duration, playbackState(window(), rate).position);
+      state.toCompositionTime = (point) => {
+        const distance = point - trim;
+        const offset = period && props.loopBehavior !== 'extend' && cycle > 0
+          ? Math.round(cycle / period) * inverse(period) + inverse(distance)
+          : inverse(cycle + distance);
+        return parentTime(parentOffset + from + offset);
+      };
+      state.timelineOffset = 0;
       const kids = [];
       state.frameStack.push(local);
+      if (frozen) state.freezeDepth++;
       try {
         flattenInto(props.children, runtime, kids);
       } finally {
+        if (frozen) state.freezeDepth--;
+        state.toCompositionTime = parentTime;
+        state.clockEnd = parentEnd;
+        state.timelineOffset = parentOffset;
         state.frameStack.pop();
       }
       if (props.layout === 'none') {
@@ -581,9 +695,11 @@ function handleRemotion(kind, props, runtime, out) {
       if (typeof active === 'function') active = active(current);
       const kids = [];
       state.frameStack.push(active ? frameToFreeze : current);
+      if (active) state.freezeDepth++;
       try {
         flattenInto(props.children, runtime, kids);
       } finally {
+        if (active) state.freezeDepth--;
         state.frameStack.pop();
       }
       for (const k of kids) out.push(k);
@@ -602,9 +718,11 @@ function handleRemotion(kind, props, runtime, out) {
       const local = current - iteration * duration;
       const kids = [];
       state.frameStack.push(local);
+      state.timelineOffset += iteration * duration;
       try {
         flattenInto(props.children, runtime, kids);
       } finally {
+        state.timelineOffset -= iteration * duration;
         state.frameStack.pop();
       }
       if (props.layout === 'none') {
@@ -660,9 +778,11 @@ function handleRemotion(kind, props, runtime, out) {
         if (active) {
           const kids = [];
           state.frameStack.push(current - offsetFrom);
+          state.timelineOffset += offsetFrom;
           try {
             flattenInto(sp.children, runtime, kids);
           } finally {
+            state.timelineOffset -= offsetFrom;
             state.frameStack.pop();
           }
           out.push(wrapAbsoluteFill(kids, sp.style, sp.className, runtime));
@@ -807,9 +927,11 @@ function handleTransitionSeries(props, runtime, out) {
   const evaluateSeq = (seq, localFrame) => {
     const kids = [];
     state.frameStack.push(localFrame);
+    state.timelineOffset += seq.start;
     try {
       flattenInto(seq.children, runtime, kids);
     } finally {
+      state.timelineOffset -= seq.start;
       state.frameStack.pop();
     }
     return kids;
@@ -1121,6 +1243,10 @@ function expandForFrame(runtime, comp, frame, inputProps) {
     props: mergedProps,
   };
   state.frameStack = [frame];
+  state.clockEnd = () => comp.durationInFrames;
+  state.timelineOffset = 0;
+  state.freezeDepth = 0;
+  state.markers = [];
   state.inputProps = mergedProps;
   state.delays.clear();
   state.contextStacks.clear();
@@ -1133,7 +1259,7 @@ function expandForFrame(runtime, comp, frame, inputProps) {
   const out = [];
   flattenInto(element, runtime, out);
   const nodes = out.filter((n) => !isWhitespaceText(n));
-  return { nodes, warnings: state.warnings.slice() };
+  return { nodes, markers: state.markers, warnings: state.warnings.slice() };
 }
 
 /**
@@ -1143,7 +1269,7 @@ function expandForFrame(runtime, comp, frame, inputProps) {
 export function renderCompositionTree(runtime, comp, frame, inputProps) {
   const out = expandForFrame(runtime, comp, frame, inputProps);
   runtime.assertDelaysCleared();
-  return { nodes: out.nodes, warnings: out.warnings, barrierWaitMs: 0, attempts: 1 };
+  return { ...out, barrierWaitMs: 0, attempts: 1 };
 }
 
 export const DEFAULT_DELAY_RENDER_TIMEOUT_MS = 1000;
@@ -1183,6 +1309,7 @@ export async function renderCompositionTreeAsync(runtime, comp, frame, inputProp
     if (state.delays.size === 0) {
       return {
         nodes: out.nodes,
+        markers: out.markers,
         warnings: [...warnings],
         barrierWaitMs: Math.round(barrierWaitMs),
         attempts,

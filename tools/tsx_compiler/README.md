@@ -45,7 +45,9 @@ still.png / out.mp4
 |---|---|---|
 | `typescript` | 5.9.3 | real `.tsx`/`.ts` -> CommonJS transpile (`jsx: React`) |
 | `yoga-layout` | 3.2.1 | real Flexbox layout engine (WASM, `setMeasureFunc` text measure) |
-| `remotion` | 4.0.550 | official pure-JS animation math required from `dist/cjs/` (`random.js`, `interpolate.js`, `easing.js`, `spring/index.js`, `interpolate-colors.js`) — untouched official implementations, no DOM/React needed |
+| `remotion` | 4.0.551 | Official animation math loaded from `dist/cjs/` |
+| `@remotion/animation-utils`, `@remotion/captions`, `@remotion/noise`, `@remotion/paths` | 4.0.551 | Transform helpers, caption processing, seeded noise and SVG path operations |
+| `@remotion/shapes` | 4.0.551 | Geometry factories for Tier A shape components |
 | `zod` | 3.25.76 (optionalDependencies) | real Zod v3 for composition `schema` validation; loaded lazily only when a TSX module imports `"zod"` / `"@remotion/zod-types"` |
 
 If `remotion` cannot be resolved, `src/remotion_math.mjs` falls back to faithful internal
@@ -56,11 +58,47 @@ ports of the same algorithms.
 
 ---
 
+## Remotion compatibility
+
+Run these commands from `tools/tsx_compiler` with Node 20+ and npm. The example
+[Signal.tsx](fixtures/Signal.tsx) uses two WebVTT cues, a path that draws itself,
+a rotating star and two timeline markers. Inspect the cue change at frames 29 and 30.
+
+```sh
+npm ci
+npm run parity
+npm run test:parity
+node cli.mjs markers fixtures/Signal.tsx --comp Signal
+node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
+```
+
+* `npm run parity` compares names exposed by the Tier A runtime with the installed
+  [Remotion release](https://github.com/remotion-dev/remotion/tree/v4.0.551).
+  It reports missing exports and fails for mismatched package versions.
+  Add `-- --latest` to check the npm registry for a newer release without installing it.
+  A matching export name alone says nothing about visual accuracy or supported props.
+* `npm run test:parity` checks compiled frame operations, shape geometry against
+  upstream server-rendered SVG, timing, math and the bundled compositions.
+  These tests do not need the native executable. For pixel and encoding tests, run
+  the native suites described below on a machine with the Rattle build.
+
+| Area | Tier A behavior and boundaries |
+|---|---|
+| [Captions](https://www.remotion.dev/docs/captions/serialize-vtt) | Import the official SRT and WebVTT parsers, serializers and page helpers. The composition controls cue layout and typography. |
+| [Shapes](https://www.remotion.dev/docs/shapes) and paths | The 11 shape components use upstream geometry and Tier A SVG paint. `pathStyle`, `hidden`, `from` and `durationInFrames` are supported. Use `evolvePath()` for dashed path animation. |
+| [Solid](https://www.remotion.dev/docs/solid) | A sized color layer with optional timing. Crop and effects on Solid, and effects on shapes, raise an error. |
+| [Marker](https://www.remotion.dev/docs/marker) | Metadata only. The `markers` command expands every frame to find conditional markers, combines identical records and sorts by composition frame. This does not create a Studio UI. |
+| Rendering context | `getStaticFiles()` snapshots local files once per session. `getRemotionEnvironment()` and `useRemotionEnvironment()` report rendering. `useDelayRender()` uses the compiler barrier. `useCurrentScale()` and `usePixelDensity()` return 1 at logical resolution. |
+
+Tier A does not emulate the browser, the Studio editor or the full effects API.
+The upstream packages retain their own licenses.
+
 ## 2. CLI
 
 ```bash
 node tools/tsx_compiler/cli.mjs compositions <entry.tsx> [--props JSON] [--json]
 node tools/tsx_compiler/cli.mjs validate    <entry.tsx> [--json]
+node tools/tsx_compiler/cli.mjs markers     <entry.tsx> --comp <id> [--props JSON]
 node tools/tsx_compiler/cli.mjs still       <entry.tsx> --comp <id> --out still.png [--frame N] [--props JSON]
 node tools/tsx_compiler/cli.mjs render      <entry.tsx> --comp <id> --out out.mp4 [--props JSON]
                                             [--frames A-B] [--codec h264|vp9] [--concurrency N]
@@ -109,8 +147,10 @@ rendering model). There is **no persistent hook state across frames**:
 
 Remotion components (nested frame stack):
 
-* `<Sequence from durationInFrames layout="absolute-fill"|"none" style>` — active when
-  `0 <= frame - from < durationInFrames`; children see local frame `frame - from`.
+* `<Sequence from durationInFrames layout="absolute-fill"|"none" style>` starts at
+  `from`. At normal speed children see `frame - from`. `playbackRate` changes
+  the source clock, `durationInFrames` limits the source range, `trimBefore` offsets
+  the local frame, `loop` repeats the selected range and `freeze` pins child time.
   Negative `from` works (`local = frame - from`), so a sequence can start pre-rolled.
   Default wrapper is an `AbsoluteFill` (style/className merged). `Series` implemented with
   `<Series.Sequence durationInFrames offset>` (non-overlapping cumulative starts).
@@ -223,9 +263,9 @@ Pure-whitespace text nodes between elements are dropped.
   - Thin rotated boxes (lines/dots) → chain of circles along the rotated axis.
   - Large rotated boxes: axis-aligned rectangle at the transformed centre (warning).
   - Rotated text: stays horizontal (warning).
-* **SVG**: simple inline `<svg>` containers with `<rect>`, `<circle>`, `<ellipse>`,
-  `<line>`, `<polyline>`, `<polygon>` (fill + stroke, `viewBox` uniform fit with
-  centering). `<path>`, `<text>`, `<g transform>` are not interpreted (warning / ignored).
+* **SVG** supports paths, basic shapes, text and group transforms. The root
+  `viewBox` supports aligned `meet` and `slice` fitting and independent scales with
+  `preserveAspectRatio="none"`. Dash offsets advance along each subpath.
 * **Tailwind subset** (`src/tailwind.mjs`, deterministic table, inline `style` overrides):
   `w-* h-* min-w-* max-w-* min-h-* max-h-* size-*` (spacing scale, fractions, `auto`,
   `full`, `screen`, arbitrary `[...]`), `flex inline-flex block hidden flex-row/col(-reverse)
@@ -359,7 +399,10 @@ PNG dimensions. Good for gradients, shadows, filters, web fonts, border-radius, 
   average colour. `radial-gradient`, `filter`, `backdrop-filter`, `mix-blend-mode`,
   `transform-origin` overrides, `perspective`, `skew`, `matrix`, CSS animations/transitions
   and pseudo-elements (`::before/::after`) are unsupported.
-* SVG `<path>`, `<text>`, `<g transform>`, `stroke-dasharray` unsupported.
+* SVG uses tessellated curves and approximate stroke joins. Very short dash
+  patterns and nonuniform stroke scaling can differ from a browser. Rotated
+  viewports use pixel-center scanline clipping.
+  SVG filters, gradient definitions and arbitrary clip paths are unsupported.
 * `<Video>` uses JS frame mapping into extracted PPM frames (no `VIDEO` directive emitted).
 * Async data (`fetch`, promises, `delayRender` waiting on timers) cannot block the
   synchronous render — pending `delayRender` handles fail loudly; use Tier B for async DOM

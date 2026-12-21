@@ -471,6 +471,7 @@ function normalizeRaw(raw, warn) {
       }
       case 'overflow': case 'overflowX': case 'overflowY': {
         if (val === 'hidden' || val === 'clip') o.overflow = 'hidden';
+        else if (key === 'overflow' && val === 'visible') o.overflow = 'visible';
         break;
       }
       case 'className': case 'class': case 'children': case 'key': case 'ref':

@@ -23,6 +23,44 @@ import { parseColor } from './color.mjs';
 import { interpolate, spring, measureSpring } from './remotion_math.mjs';
 
 const nodeRequire = createRequire(import.meta.url);
+// Keep the package allowlist explicit. Only these modules can be consumed
+// directly without a browser, native React hooks or a Remotion provider.
+const PURE_MODULES = new Set([
+  '@remotion/animation-utils', '@remotion/captions', '@remotion/noise', '@remotion/paths',
+]);
+
+function shapeModule({ React, Remotion }) {
+  const shapes = nodeRequire('@remotion/shapes');
+  const api = { __esModule: true };
+  for (const [key, make] of Object.entries(shapes)) {
+    if (!key.startsWith('make')) continue;
+    api[key] = make;
+    // The package's React components depend on Studio context. Use the
+    // same geometry factories and let Tier A paint the resulting SVG.
+    api[key.slice(4)] = ({ style, className, pathStyle, from, durationInFrames, hidden, effects,
+      playbackRate, loop, loopBehavior, trimBefore, freeze, ...props }) => {
+      if (hidden) return null;
+      if (effects?.length) throw new Error('Tier A does not support shape effects');
+      const { width, height, path, transformOrigin } = make(props);
+      if (![width, height].every(Number.isFinite)) throw new Error(`Invalid ${key} dimensions`);
+      const paint = { d: path, transformOrigin, style: pathStyle };
+      for (const attr of ['fill', 'fillRule', 'fillOpacity', 'stroke', 'strokeWidth',
+        'strokeOpacity', 'strokeDasharray', 'strokeDashoffset', 'strokeLinecap',
+        'strokeLinejoin', 'opacity', 'transform']) {
+        if (props[attr] !== undefined) paint[attr] = props[attr];
+      }
+      const svg = React.createElement('svg', {
+        width, height, viewBox: `0 0 ${width} ${height}`, className,
+        style: { overflow: 'visible', ...style },
+      }, React.createElement('path', paint));
+      if (from == null && durationInFrames == null) return svg;
+      return React.createElement(Remotion.Sequence, {
+        from, durationInFrames, playbackRate, loop, loopBehavior, trimBefore, freeze, layout: 'none',
+      }, svg);
+    };
+  }
+  return api;
+}
 const BUILTINS = new Set(nodeRequire('node:module').builtinModules);
 
 const RESOLVE_EXTS = ['', '.tsx', '.ts', '.jsx', '.js', '.mjs', '.cjs', '.json'];
@@ -100,6 +138,7 @@ export function createLoader(opts = {}) {
     }
   }
   const runtime = createRuntime({ publicDir, entryDir });
+  let shapes;
   const cache = new Map();
   const diagnostics = [];
 
@@ -276,6 +315,8 @@ export function createLoader(opts = {}) {
       if (spec === 'react') return runtime.React;
       if (spec === 'react/jsx-runtime' || spec === 'react/jsx-dev-runtime') return jsxRuntime;
       if (spec === 'remotion' || spec === 'remotion-rattle') return runtime.Remotion;
+      if (PURE_MODULES.has(spec)) return nodeRequire(spec);
+      if (spec === '@remotion/shapes') return shapes ??= shapeModule(runtime);
       if (spec === 'zod') return getZod();
       if (spec === '@remotion/zod-types') return getZodTypesShim();
       if (spec === '@remotion/layout-utils') return layoutUtilsShim;
@@ -296,7 +337,7 @@ export function createLoader(opts = {}) {
       if (BUILTINS.has(spec) || BUILTINS.has(bare)) {
         return nodeRequire(spec);
       }
-      throw new Error(`Cannot resolve module '${spec}' from ${absPath} (Tier A provides 'react', 'remotion', 'zod', '@remotion/zod-types', '@remotion/layout-utils', '@remotion/media-utils', '@remotion/transitions', local modules and Node built-ins)`);
+      throw new Error(`Cannot resolve module '${spec}' from ${absPath} (Tier A provides 'react', 'remotion', 'zod', '@remotion/zod-types', '@remotion/layout-utils', '@remotion/media-utils', '@remotion/transitions', '@remotion/shapes', ${[...PURE_MODULES].join(', ')}, local modules and Node built-ins)`);
     };
     const wrapper = `var __filename = ${JSON.stringify(absPath)}; var __dirname = ${JSON.stringify(path.dirname(absPath))};\n${code}`;
     let fn;
