@@ -19,11 +19,15 @@ export function clipConvexLayers(ops, first, corners, bounds, parentClip, assets
     }
     const left = Math.max(bounds.x, Math.ceil(Math.min(...hits) - 0.5));
     const right = Math.min(bounds.x + bounds.w, Math.ceil(Math.max(...hits) - 0.5));
-    rows.push(right > left ? {left, right} : null);
+    rows.push(right > left ? [{left, right}] : []);
   }
+  emitRows(ops,layers,rows,top,bounds,parentClip,assets,true);
+}
 
+function emitRows(ops,layers,rows,top,bounds,parentClip,assets,convex) {
+  const bottom = top+rows.length;
   let active = bounds;
-  const contains = (row, x, right) => row && row.left <= x && row.right >= right;
+  const contains = (row, x, right) => row?.length===1 && row[0].left<=x && row[0].right>=right;
   for (const op of layers) {
     // Nested CLIP commands already represent the intersection of their
     // ancestor boxes. Reapply that constraint when slicing each primitive.
@@ -43,7 +47,7 @@ export function clipConvexLayers(ops, first, corners, bounds, parentClip, assets
     const x1 = box ? op.x + op.w : dot ? op.cx + op.r + 1 : bounds.x + bounds.w;
     const y0 = box ? op.y : dot ? op.cy - op.r : bounds.y;
     const y1 = box ? op.y + op.h : dot ? op.cy + op.r + 1 : bounds.y + bounds.h;
-    if ((box || dot) && active.x<=x0 && active.y<=y0 && active.x+active.w>=x1 && active.y+active.h>=y1 &&
+    if (convex && (box || dot) && active.x<=x0 && active.y<=y0 && active.x+active.w>=x1 && active.y+active.h>=y1 &&
         contains(rows[y0 - top], x0, x1) && contains(rows[y1 - 1 - top], x0, x1)) {
       ops.push(op);
       continue;
@@ -51,14 +55,14 @@ export function clipConvexLayers(ops, first, corners, bounds, parentClip, assets
     const bands = [];
     const end = Math.min(y1, bottom, active.y+active.h);
     for (let y = Math.max(y0, top, active.y); y < end; y++) {
-      const row = rows[y - top];
-      if (!row) continue;
-      const x = Math.max(row.left, x0, active.x);
-      const w = Math.min(row.right, x1, active.x+active.w) - x;
-      if (w <= 0) continue;
-      const last = bands.at(-1);
-      if (last && x === last.x && w === last.w && y === last.y + last.h) last.h++;
-      else bands.push({x,y,w,h:1});
+      for (const row of rows[y-top]) {
+        const x = Math.max(row.left, x0, active.x);
+        const w = Math.min(row.right, x1, active.x+active.w) - x;
+        if (w <= 0) continue;
+        const last = bands.at(-1);
+        if (last && x === last.x && w === last.w && y === last.y + last.h) last.h++;
+        else bands.push({x,y,w,h:1});
+      }
     }
     if (!bands.length) continue;
     if (rect) {
@@ -72,4 +76,60 @@ export function clipConvexLayers(ops, first, corners, bounds, parentClip, assets
       ops.push(parentClip ? {type:'clip',...parentClip} : {type:'unclip'});
     }
   }
+}
+
+// Intersect a horizontal pixel row with the transformed circle. A clock wipe
+// wider than half a turn can have two visible intervals on one scanline.
+// Splitting at the hands keeps work proportional to height, even at 4K.
+export function clipRadialLayers(ops,first,radial,m,[cx,cy],bounds,parentClip,assets) {
+  const layers = ops.splice(first);
+  const p = Math.min(1,Math.max(0,radial.progress));
+  const {a,b,c,d} = m;
+  const det = a*d-b*c;
+  if (!layers.length || !p || !det || bounds.w<=0 || bounds.h<=0) return;
+  const clock = radial.kind==='clockWipe';
+  const radius = Math.hypot(radial.width,radial.height)/2*(clock ? 1 : p);
+  const yScale2 = b*b+d*d;
+  const extent = Math.sqrt(yScale2)*radius;
+  const pixel = value=>Math.ceil(value-0.5);
+  const top = Math.max(bounds.y,pixel(cy-extent));
+  const end = Math.min(bounds.y+bounds.h,pixel(cy+extent));
+  const sweep = p*2*Math.PI;
+  const cos = Math.cos(sweep), sin = Math.sin(sweep);
+  const rows = [];
+  for (let y=top;y<end;y++) {
+    const dy = y+0.5-cy;
+    const middle = dy*(a*b+c*d)/yScale2;
+    const half = Math.abs(det)*Math.sqrt(Math.max(0,extent*extent-dy*dy))/yScale2;
+    const left = Math.max(bounds.x-cx,middle-half);
+    const right = Math.min(bounds.x+bounds.w-cx,middle+half);
+    const cuts = [left,right];
+    const spans = [];
+    rows.push(spans);
+    if (left>=right) continue;
+    const split = (num,den)=>{
+      if (!den) return;
+      const x = dy*num/den;
+      if (x>left && x<right) cuts.push(x);
+    };
+    if (clock && p<1) {
+      split(c,d);
+      split(cos*c-sin*a,cos*d-sin*b);
+      cuts.sort((u,v)=>u-v);
+    }
+    for (let i=1;i<cuts.length;i++) {
+      const x0 = pixel(cx+cuts[i-1]), x1 = pixel(cx+cuts[i]);
+      if (x0>=x1) continue;
+      if (clock && p<1) {
+        const x = (cuts[i-1]+cuts[i])/2;
+        const u = (d*x-c*dy)/det, v = (a*dy-b*x)/det;
+        const angle = Math.atan2(u,-v);
+        if ((angle<0 ? angle+2*Math.PI : angle)>sweep) continue;
+      }
+      const last = spans.at(-1);
+      if (last && last.right===x0) last.right = x1;
+      else spans.push({left:x0,right:x1});
+    }
+  }
+  emitRows(ops,layers,rows,top,bounds,parentClip,assets,!clock || p<=0.5 || p===1);
 }

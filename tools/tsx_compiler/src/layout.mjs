@@ -9,7 +9,7 @@ import { resolveStyle, getInheritedText, DEFAULT_INHERITED_TEXT, parseLength } f
 import { parseColor, parseLinearGradient, sampleGradientStops, mixColor } from './color.mjs';
 import { parseGridTracks, parseGridPlacement, resolveTrackSizes, placeGridItems } from './grid.mjs';
 import { parseSvgPath, parseSvgTransform, scanlineFillSubpaths } from './svg_path.mjs';
-import { clipConvexLayers } from './svg_clip.mjs';
+import { clipConvexLayers, clipRadialLayers } from './svg_clip.mjs';
 import { wipePolygon } from './transitions.mjs';
 import { animatedImageIndex, mediaTime, videoIndex } from './media.mjs';
 import { audioFrame } from './audio_timeline.mjs';
@@ -802,9 +802,10 @@ export function layoutHostTree(hostNodes, opts) {
     const geom = computeGeometry(node, M);
 
     const wipe = node.tag === 'rattle-wipe';
+    const radial = wipe && node.props.radial;
     const firstLayer = ops.length;
     let polygon;
-    if (wipe) {
+    if (wipe && !radial) {
       polygon = wipePolygon(node.props).map(([u,v])=>matApply(M,node.x+node.w*u,node.y+node.h*v));
       if (!polygon.length) return;
       if (geom.axisAligned && polygon.length===4) {
@@ -880,10 +881,14 @@ export function layoutHostTree(hostNodes, opts) {
         ops.push({ type: 'unclip' });
       }
     }
-    if (wipe && polygon) {
+    if (wipe && (polygon || radial)) {
       const parent = clipStack.at(-1);
       const canvas = {x:0,y:0,w:width,h:height};
-      clipConvexLayers(ops,firstLayer,polygon,parent ? intersectRect(canvas,parent) : canvas,parent,assets);
+      const bounds = parent ? intersectRect(canvas,parent) : canvas;
+      if (radial) {
+        const center = matApply(M,node.x+radial.width/2,node.y+radial.height/2);
+        clipRadialLayers(ops,firstLayer,radial,M,center,bounds,parent,assets);
+      } else clipConvexLayers(ops,firstLayer,polygon,bounds,parent,assets);
     } else if (wipe) {
       clipStack.pop();
       ops.push(clipStack.length ? {type:'clip',...clipStack.at(-1)} : {type:'unclip'});

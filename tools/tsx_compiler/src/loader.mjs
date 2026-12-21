@@ -214,7 +214,8 @@ export function createLoader(opts = {}) {
   const wipe = (props = {}) => makePresentation('wipe', { direction: 'from-left', ...props });
   const none = () => makePresentation('none');
   const flip = () => makePresentation('fade', {}, 'flip approximated as fade');
-  const clockWipe = () => makePresentation('wipe', { direction: 'from-left' }, 'clockWipe approximated as wipe');
+  const clockWipe = props => makePresentation('clockWipe',props);
+  const iris = props => makePresentation('iris',props);
   const TransitionSeries = TRANSITION_MARKERS.TransitionSeries;
   const transitionsShim = {
     TransitionSeries,
@@ -226,13 +227,14 @@ export function createLoader(opts = {}) {
     none,
     flip,
     clockWipe,
+    iris,
     useTransitionProgress: () => {
       const entering = runtime.React.useContext(runtime.transitionContexts.entering);
       const exiting = runtime.React.useContext(runtime.transitionContexts.exiting);
       return {isInTransitionSeries:entering != null || exiting != null,
         entering:entering ?? 1, exiting:exiting ?? 0};
     },
-    default: { TransitionSeries, linearTiming, springTiming, fade, slide, wipe, none, flip, clockWipe },
+    default: { TransitionSeries, linearTiming, springTiming, fade, slide, wipe, none, flip, clockWipe, iris },
     __esModule: true,
   };
   const TRANSITION_SUBPATHS = {
@@ -242,6 +244,7 @@ export function createLoader(opts = {}) {
     none: { none, default: none, __esModule: true },
     flip: { flip, default: flip, __esModule: true },
     'clock-wipe': { clockWipe, default: clockWipe, __esModule: true },
+    iris: { iris, default: iris, __esModule: true },
   };
 
   const jsxRuntime = {

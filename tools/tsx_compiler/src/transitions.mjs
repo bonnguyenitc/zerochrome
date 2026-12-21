@@ -122,6 +122,21 @@ function present(runtime, tr, side, frame, children, both) {
       const transform = slide(direction,progress,entering);
       return h(fill,{style:{...center,transform,...overrides}},content);
     }
+    case 'iris':
+    case 'clockWipe': {
+      const {width,height} = options;
+      if (!(Number.isFinite(width) && width>0 && Number.isFinite(height) && height>0)) {
+        throw new Error(presentation.kind+' requires positive finite width and height');
+      }
+      // The previous scene remains visible through any transparent parts of
+      // the new one. Only the incoming scene receives the circular clip.
+      if (!entering) return h(fill,{style:options.outerExitStyle},
+        h(fill,{style:options.innerExitStyle},content));
+      const style = {position:'absolute',top:0,left:0,width:'100%',height:'100%',
+        display:'flex',flexDirection:'column',...options.innerEnterStyle};
+      const radial = {kind:presentation.kind,progress,width,height};
+      return h(fill,{style:options.outerEnterStyle},h('rattle-wipe',{style,radial},content));
+    }
     case 'wipe': {
       const outer = entering ? options.outerEnterStyle : options.outerExitStyle;
       const inner = entering ? options.innerEnterStyle : options.innerExitStyle;
