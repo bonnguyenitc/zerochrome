@@ -114,6 +114,7 @@ npm ci --prefix preview
 node cli.mjs preview fixtures/Signal.tsx --comp Signal --out out/trace.png --frame 30
 node cli.mjs preview fixtures/Signal.tsx --comp Signal --out out/signal.mp4
 node cli.mjs preview fixtures/Signal.tsx --comp Signal --out out/reply.webm --frames 30-60 --muted
+node cli.mjs preview fixtures/Aperture.tsx --comp Aperture --out out/aperture.mp4
 npm test --prefix preview
 ```
 
@@ -136,10 +137,13 @@ select matching TTF files across machines.
 The preview rejects native `noise` and `mesh3d` operations and decoded images
 larger than 256 MiB. Native `still` and `render` commands remain unchanged.
 
+[Aperture.tsx](fixtures/Aperture.tsx) animates three dials. At frame 54 a
+clock wipe starts. At frame 108 an iris opens. Each reveal takes 18 frames.
+
 The preview tests compare Remotion's canvas presentations with compiled frames
-for fades, all four slide directions and all eight wipe directions. They check
+for fades, clock wipes, irises, four slide directions and eight wipe directions. They check
 nine points per transition, allowing two levels per color channel and excluding
-partially covered wipe edges. Each frame must include at least 97% of its pixels.
+partially covered clip edges. Each frame must include at least 97% of its pixels.
 These two-color scenes isolate coverage and timing. They do not establish
 pixel equality for arbitrary overlapping layers, text or native rendering.
 
@@ -300,8 +304,13 @@ Extended Remotion ecosystem surface (resolved by the loader, zero browser):
   - `wipe()` clips the two scenes to complementary regions in all eight directions.
     Diagonals use pixel-center coverage and cached alpha masks for pictures. Edges
     can differ from a browser's antialiasing.
-  - `none()` draws both layers. `flip()` falls back to a fade and `clockWipe()`
-    to a horizontal wipe, with warnings.
+  - [`clockWipe({width,height})`](https://www.remotion.dev/docs/transitions/presentations/clock-wipe)
+    reveals the incoming layer clockwise from twelve o'clock.
+    [`iris({width,height})`](https://www.remotion.dev/docs/transitions/presentations/iris)
+    expands a circle from the center. Pass the dimensions from `useVideoConfig()`.
+    Transparent pixels reveal the previous scene. Both support independent inner
+    and outer styles for entering and exiting layers.
+  - `none()` draws both layers. `flip()` falls back to a fade with a warning.
 
 JSX elements: `div span p h1..h6 button label section header footer main ul ol li` etc. are
 layout containers; an element whose children are only text becomes a measured text leaf.
@@ -379,7 +388,7 @@ it into `.rscene` text; `buildFrameRscene()` concatenates `CONFIG` + `RENDER raw
 | `zod` | the real `zod@3` npm package (`safeParse`/`parse`/`z.object`/`z.string`/`z.number`/`z.enum`/`z.array`/`.default()`/`.optional()`/`.refine()` … all real) |
 | `@remotion/zod-types` | `zColor()` → `z.string().refine(parseColor, {message:'Invalid color'})` tagged for `format:"color"` (`#hex`, `rgb()/rgba()`, `hsl()/hsla()`, CSS named colours); `zTextarea()` → `z.string()`; `zMatrix()` → `z.array(z.number())` |
 | `@remotion/layout-utils` | `measureText` (object or positional; mirrors Rattle vfont metric at integer `size_px`), `fitText({text, withinWidth|maxWidth, maxFontSize|size})` → largest integer font size fitting (returns a `Number` object carrying `.fontSize`, so `const fs = fitText(...)` and `const { fontSize } = fitText(...)` both work), `fitTextOnNLines({text, maxLines|lines|numberOfLines, maxBoxWidth|withinWidth|maxWidth, maxFontSize|size})` → `{fontSize, lines}` (greedy wrap), `fillTextBox({maxBoxWidth, maxLines})` → `{add(word) -> {exceedsBox, newLine}}` |
-| `@remotion/transitions` (+ `/fade`, `/slide`, `/wipe`, `/none`, `/flip`, `/clock-wipe`) | `TransitionSeries` (+ `.Sequence`, `.Transition`), `linearTiming`, `springTiming`, `fade`, `slide`, `wipe`, `none`, `flip`→fade, `clockWipe`→wipe |
+| `@remotion/transitions` (+ `/fade`, `/slide`, `/wipe`, `/none`, `/flip`, `/clock-wipe`, `/iris`) | `TransitionSeries` (+ `.Sequence`, `.Transition`, `.Overlay`), `useTransitionProgress`, `linearTiming`, `springTiming`, `fade`, `slide`, `wipe`, `none`, `clockWipe`, `iris`, `flip`→fade |
 
 Font sizes are rounded to Rattle's integer `size_px` by both the layout pass and the
 measurement helpers, so `fitText`/`fitTextOnNLines` guarantees `measuredWidth <= target`

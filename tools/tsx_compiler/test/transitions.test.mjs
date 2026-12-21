@@ -8,6 +8,7 @@ import path from 'node:path';
 import {test} from 'node:test';
 import {createSession} from '../src/compiler.mjs';
 import {maskBounds,maskPixels} from '../src/wipe_mask.mjs';
+import {clipRadialLayers} from '../src/svg_clip.mjs';
 
 const require = createRequire(import.meta.url);
 const React = require('react');
@@ -28,6 +29,8 @@ function project(t, body) {
     import {wipe} from '@remotion/transitions/wipe';
     import {fade} from '@remotion/transitions/fade';
     import {slide} from '@remotion/transitions/slide';
+    import {clockWipe} from '@remotion/transitions/clock-wipe';
+    import {iris} from '@remotion/transitions/iris';
     ${body}
     export const Root = () => <R.Composition {...${JSON.stringify(video)}} component={Scene}/>;`);
   return createSession(file,{ttf:false,cacheDir:path.join(dir,'cache')});
@@ -325,4 +328,62 @@ test('diagonal wipes preserve nested clips without leaking to later siblings', t
   assert.deepEqual(sample(ops,21,9),[0,0,0]);
   assert.deepEqual(sample(ops,72,40),[136,0,0]);
   assert.deepEqual(sample(ops,72,45),[0,0,102]);
+});
+
+for (const kind of ['clockWipe','iris']) {
+  test(kind+' reveals incoming foreground and leaves the previous scene behind transparent areas',t=>{
+    const s = project(t,`const Scene=()=> <S>
+      <S.Sequence durationInFrames={12}><R.AbsoluteFill style={{backgroundColor:'#880000'}}/></S.Sequence>
+      <S.Transition presentation={${kind}({width:80,height:50})} timing={linearTiming({durationInFrames:8})}/>
+      <S.Sequence durationInFrames={12}>
+        <div style={{position:'absolute',left:6,top:0,width:68,height:50,backgroundColor:'#008800'}}/>
+      </S.Sequence>
+    </S>`);
+    for (let step=0;step<8;step++) {
+      const ir = s.renderSceneIR(4+step,'Scene');
+      assert.ok(!ir.warnings.some(w=>w.includes('approximated')));
+      for (let y=0;y<50;y++) for (let x=0;x<80;x++) {
+        const u=x+0.5-40,v=y+0.5-25;
+        const turn = (1+Math.atan2(u,-v)/(2*Math.PI))%1;
+        const progress = kind==='iris' ? Math.hypot(u,v)/Math.hypot(40,25) : turn;
+        if (Math.abs(progress-step/8)<1e-10) continue;
+        const inside = x>=6 && x<74 && progress<step/8;
+        assert.deepEqual(sample(ir.ops,x,y),inside ? [0,136,0] : [136,0,0],kind+' '+[step,x,y]);
+      }
+    }
+  });
+}
+
+test('a 4K reveal only repeats a label across the rows that could contain ink',()=>{
+  const bounds={x:0,y:0,w:3840,h:2160};
+  const text={type:'text',text:'Label',y:690,cx:1920,sizePx:24};
+  const ops=[text];
+  const radial={kind:'iris',progress:0.52,width:3840,height:2160};
+  const matrix={a:1,b:0,c:0,d:1};
+  clipRadialLayers(ops,0,radial,matrix,[1920,1080],bounds);
+  const copies = ops.filter(op=>op.type==='text').length;
+  assert.ok(copies>0 && copies<=50,'unexpected directive count '+copies);
+  assert.equal(ops.at(-1).type,'unclip');
+  const full = [text];
+  clipRadialLayers(full,0,{...radial,progress:1},matrix,[1920,1080],bounds);
+  assert.deepEqual(full,[text]);
+});
+
+test('rotated and skewed clock sectors retain disconnected spans and the parent clip',()=>{
+  const m={a:0.7,b:0.85,c:-0.8,d:0.4};
+  const det = m.a*m.d-m.b*m.c;
+  const bounds={x:4,y:5,w:72,h:40};
+  for (const progress of [0.14,0.46,0.72,0.92,1]) {
+    const ops = [{type:'bg',top:[0,0,0]},{type:'rect',x:0,y:0,w:80,h:50,color:[255,0,0,255]}];
+    clipRadialLayers(ops,1,{kind:'clockWipe',width:42,height:24,progress},m,[40,25],bounds,bounds);
+    for (let y=0;y<50;y++) for (let x=0;x<80;x++) {
+      const dx=x+0.5-40,dy=y+0.5-25;
+      const u=(m.d*dx-m.c*dy)/det, v=(m.a*dy-m.b*dx)/det;
+      const turn=(1+Math.atan2(u,-v)/(2*Math.PI))%1;
+      const r=Math.hypot(u,v)-Math.hypot(21,12);
+      if (Math.min(Math.abs(r),turn,1-turn,Math.abs(turn-progress))<1e-10) continue;
+      const inside=x>=4 && x<76 && y>=5 && y<45 && r<0 && turn<progress;
+      assert.equal(sample(ops,x,y)[0],inside?255:0,'at '+[x,y,progress]);
+    }
+  }
 });
