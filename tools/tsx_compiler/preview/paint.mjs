@@ -162,8 +162,9 @@ export function createPainter(width,height) {
           case 'imgmask':
           case 'sprite':
             if (op.pixels) {
-              plane ??= createCanvas(width,height);
-              plane.getContext('2d').putImageData(new ImageData(op.pixels,width,height),0,0);
+              const w = op.pixelWidth ?? width, h = op.pixelHeight ?? height;
+              if (plane?.width!==w || plane.height!==h) plane = createCanvas(w,h);
+              plane.getContext('2d').putImageData(new ImageData(op.pixels,w,h),0,0);
               picture(ctx,op,plane);
             } else picture(ctx,op,image(op.path));
             break;

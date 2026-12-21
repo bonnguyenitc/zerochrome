@@ -21,6 +21,7 @@ import { createLayoutUtilsShim } from './layout_utils.mjs';
 import { createMediaUtilsShim } from './audio_reactive.mjs';
 import { parseColor } from './color.mjs';
 import { canvasAvailable } from '../preview/binding.mjs';
+import { shaderAvailable, shaderNames } from '../shaders/webgl.mjs';
 
 const nodeRequire = createRequire(import.meta.url);
 // Keep the package allowlist explicit. Only these modules can be consumed
@@ -127,7 +128,7 @@ export function transpileTsx(source, fileName) {
 
 // Build a fresh table per session so composition code cannot change another
 // composition's imports. The compatibility report inspects this same table.
-export function createPresentationModules(canProject = canvasAvailable) {
+export function createPresentationModules(canProject = canvasAvailable, canShade = shaderAvailable) {
   const makePresentation = (kind, props = {}, approximatedWith) => ({
     __presentation: true,
     kind,
@@ -148,6 +149,14 @@ export function createPresentationModules(canProject = canvasAvailable) {
   // Use the pinned package for the same option validation as the editor.
   const pushCut = props => makePresentation('pushCut',nodeRequire('@remotion/transitions/push-cut').pushCut(props).props);
   const byName = {fade,slide,wipe,none,flip,clockWipe,iris,pushCut,cube};
+  for (const name of shaderNames) {
+    const id = name.replace(/[A-Z]/g,letter=>'-'+letter.toLowerCase());
+    byName[name] = (props={})=>{
+      const upstream = nodeRequire('@remotion/transitions/'+id)[name](props);
+      return {...makePresentation(name,upstream.props),shader:upstream.canvas,
+        requiresSkia:true,requiresWebGL:true,unavailable:!canProject() || !canShade()};
+    };
+  }
   const subpaths = Object.create(null);
   for (const [name,factory] of Object.entries(byName)) {
     const id = name.replace(/[A-Z]/g,letter=>'-'+letter.toLowerCase());

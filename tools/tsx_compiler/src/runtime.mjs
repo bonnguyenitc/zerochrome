@@ -886,11 +886,27 @@ function handleTransitionSeries(props, runtime, out) {
   collect(props.children);
 
   const {sequences,overlays} = transitionTimeline(items,fps,state.clockEnd,props.plain);
+  let previous;
   for (const seq of sequences) {
     if (current < seq.start || current >= seq.start+seq.length || seq.props.hidden) continue;
-    const children = transitionChildren(runtime,seq,current);
-    handleRemotion('Sequence',{...seq.props, from:seq.start, children},runtime,out);
+    const {children,enterProgress} = transitionChildren(runtime,seq,current);
+    let nodes = [];
+    handleRemotion('Sequence',{...seq.props, from:seq.start, children},runtime,nodes);
+    const tr = seq.enter;
+    if (tr?.presentation?.shader && previous?.exit===tr) {
+      // Keep both trees for audio, artifacts and hook evaluation, even at
+      // endpoints. A gap, hidden neighbor or one-sided transition stays
+      // visible on its own, without reusing a texture from another frame.
+      const pair = makeHost('rattle-shader',{style:ABSOLUTE_FILL_STYLE,
+        transition:{presentation:tr.presentation,progress:enterProgress,length:tr.length}},runtime);
+      pair.children = [previous.nodes,nodes].map(side=>wrapAbsoluteFill(side,null,null,runtime));
+      nodes = [pair];
+    } else if (previous) {
+      out.push(...previous.nodes);
+    }
+    previous = {nodes,exit:seq.exit};
   }
+  if (previous) out.push(...previous.nodes);
   // Overlays paint above both neighboring clips and leave the cut in place.
   for (const {props:overlay,start} of overlays) {
     handleRemotion('Sequence',{...overlay,from:start},runtime,out);

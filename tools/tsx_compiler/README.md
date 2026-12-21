@@ -48,7 +48,7 @@ still.png / out.mp4
 | `remotion` | 4.0.551 | Official animation math loaded from `dist/cjs/` |
 | `@remotion/animation-utils`, `@remotion/captions`, `@remotion/noise`, `@remotion/paths` | 4.0.551 | Transform helpers, caption processing, seeded noise and SVG path operations |
 | `@remotion/shapes` | 4.0.551 | Geometry factories for Tier A shape components |
-| `@remotion/transitions` | 4.0.551 | Official linear and spring timing functions |
+| `@remotion/transitions` | 4.0.551 | Linear and spring timing functions, validation and optional WebGL programs |
 | `zod` | 3.25.76 (optionalDependencies) | real Zod v3 for composition `schema` validation; loaded lazily only when a TSX module imports `"zod"` / `"@remotion/zod-types"` |
 
 If `remotion` cannot be resolved, `src/remotion_math.mjs` falls back to faithful internal
@@ -80,7 +80,8 @@ node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
   `presentations` section compares the installed transitions package's export
   map with the actual TSX loader. It lists direct implementations, approximations
   and missing imports separately. Check `requiresSkia` for effects that use
-  the optional preview bindings. Run the report in the environment you render in.
+  the optional preview bindings and `requiresWebGL` for the additional shader
+  package. Run the report in the environment you render in.
   Add `-- --latest` to check the npm registry for a newer release without installing it.
   A matching export name alone says nothing about visual accuracy or supported props.
 * After installing `preview`, run `npm run check:remotion` for the compiler,
@@ -169,6 +170,47 @@ nine points per transition, allowing two levels per color channel and excluding
 partially covered clip edges. Each frame must include at least 97% of its pixels.
 These two-color scenes isolate coverage and timing. They do not establish
 pixel equality for arbitrary overlapping layers, text or native rendering.
+
+### Shader transitions
+
+To use all 21 [built-in presentations](https://www.remotion.dev/docs/transitions/presentations/)
+from 4.0.551, install the compiler, preview and shader packages. The shader
+package requires Node 22.13+ and a platform with a working
+[`@drawcall/webgl`](https://github.com/drawcall-ai/webgl) binding. It runs WebGL2
+on the CPU. The two existing packages do not install this dependency.
+
+```sh
+# Inside tools/tsx_compiler, after npm ci and npm ci --prefix preview
+npm ci --prefix shaders
+npm test --prefix shaders
+node cli.mjs preview fixtures/Relief.tsx --comp Relief --out out/relief.mp4
+```
+
+[Relief](fixtures/Relief.tsx) runs through 12 effects in 18 seconds. Each
+transition has a timeline marker. Add `--props '{"audio":"/absolute/path/to/track.wav"}'`
+to use a local soundtrack. The presentations accept their standard subpath
+imports and options, for example `import {ripple} from '@remotion/transitions/ripple'`.
+
+| Package installed | Direct presentations added |
+| --- | --- |
+| Compiler | Clock wipe, fade, iris, none, push cut, slide, wipe |
+| Preview | Cube, flip |
+| Preview and shaders | Blur slide, book flip, cross zoom, crosswarp, dissolve, dreamy zoom, film burn, linear blur, ripple, swap, zoom blur, zoom in/out |
+
+During an overlap, ZeroChrome paints each sequence into a separate transparent
+Skia surface and passes both to the installed Remotion program. The same output
+is available to the preview in memory and to native scene files as QOI.
+Effects use one CPU WebGL context per process. Use axis-aligned parents, Skia
+layers and source surfaces up to 16,777,216 pixels. Earlier overlaps feed into
+later ones, using the incoming sequence clock. A lone visible side is drawn
+directly. Custom HTML-in-canvas callbacks, effect chains and motion blur are
+unsupported.
+
+When the bindings load, `npm run check:remotion` includes the shader tests.
+The comparison runs 84 full 96×64 frames, including endpoints and repeated
+seeks. The reference process feeds independent asymmetric RGBA textures into
+Remotion directly. Both processes use the same software WebGL backend.
+Browser DOM capture and GPU differences are outside this comparison.
 
 ## Export files with a render
 
@@ -475,7 +517,7 @@ it into `.rscene` text; `buildFrameRscene()` concatenates `CONFIG` + `RENDER raw
 | `zod` | the real `zod@3` npm package (`safeParse`/`parse`/`z.object`/`z.string`/`z.number`/`z.enum`/`z.array`/`.default()`/`.optional()`/`.refine()` … all real) |
 | `@remotion/zod-types` | `zColor()` → `z.string().refine(parseColor, {message:'Invalid color'})` tagged for `format:"color"` (`#hex`, `rgb()/rgba()`, `hsl()/hsla()`, CSS named colours); `zTextarea()` → `z.string()`; `zMatrix()` → `z.array(z.number())` |
 | `@remotion/layout-utils` | `measureText` (object or positional; uses the selected font at integer `size_px`), `fitText({text, withinWidth|maxWidth, maxFontSize|size})` → largest integer font size fitting (returns a `Number` object carrying `.fontSize`, so `const fs = fitText(...)` and `const { fontSize } = fitText(...)` both work), `fitTextOnNLines({text, maxLines|lines|numberOfLines, maxBoxWidth|withinWidth|maxWidth, maxFontSize|size})` → `{fontSize, lines}` (greedy wrap), `fillTextBox({maxBoxWidth, maxLines})` → `{add(word) -> {exceedsBox, newLine}}` |
-| `@remotion/transitions` (+ `/fade`, `/slide`, `/wipe`, `/none`, `/flip`, `/cube`, `/clock-wipe`, `/iris`, `/push-cut`) | `TransitionSeries` (+ `.Sequence`, `.Transition`, `.Overlay`), `useTransitionProgress`, `linearTiming`, `springTiming`, `fade`, `slide`, `wipe`, `none`, `clockWipe`, `iris`, `pushCut`, `flip`, `cube` |
+| `@remotion/transitions` and its presentation subpaths | `TransitionSeries` (+ `.Sequence`, `.Transition`, `.Overlay`), `useTransitionProgress`, `linearTiming`, `springTiming` and [built-in presentations by dependency](#shader-transitions) |
 
 Pass the same `fontFamily` and `fontWeight` to the layout helpers and the rendered
 element. The helpers use the renderer's regular or bold sans/mono font metrics

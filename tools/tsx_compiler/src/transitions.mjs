@@ -1,4 +1,5 @@
 import {playbackDuration} from './remotion_math.mjs';
+import {shaderSetup} from '../shaders/webgl.mjs';
 
 function duration(value, kind) {
   if (!Number.isInteger(value) || value<=0) {
@@ -93,15 +94,22 @@ function slide(direction, progress, entering) {
 
 // Wrap each side separately, nesting entering inside exiting for middle
 // sequences. A presentation can itself be a user-authored TSX component.
-function present(runtime, tr, side, frame, children, both) {
+function present(runtime, tr, side, progress, children, both) {
   const h = runtime.React.createElement;
   const fill = runtime.Remotion.AbsoluteFill;
-  const progress = tr.progress(frame);
   const entering = side === 'entering';
   const context = runtime.transitionContexts[side];
   const content = h(context.Provider, {value:progress}, children);
   const presentation = tr.presentation ?? {kind:'slide'};
   const options = presentation.props ?? {};
+  if (presentation.shader) {
+    if (presentation.unavailable) throw new Error(presentation.kind+' requires CPU WebGL2. '+shaderSetup);
+    if (options.effects?.length || options.effectsOutputSize!=null) {
+      throw new Error('Tier A does not support custom transition effect chains');
+    }
+    // Evaluate each side in its own sequence context before pairing layers.
+    return h(fill,null,content);
+  }
   if (presentation.component) {
     return h(presentation.component,{
       presentationDirection:side, presentationProgress:progress, presentationDurationInFrames:tr.length,
@@ -202,9 +210,10 @@ function present(runtime, tr, side, frame, children, both) {
 export function transitionChildren(runtime, seq, frame) {
   const {props,enter,exit,start,length} = seq;
   let children = props.children;
-  if (enter) children = present(runtime,enter,'entering',frame-start,children,!!exit);
-  if (exit) children = present(runtime,exit,'exiting',frame-start-length+exit.length,children,!!enter);
-  return children;
+  const enterProgress = enter?.progress(frame-start);
+  if (enter) children = present(runtime,enter,'entering',enterProgress,children,!!exit);
+  if (exit) children = present(runtime,exit,'exiting',exit.progress(frame-start-length+exit.length),children,!!enter);
+  return {children,enterProgress};
 }
 
 // Intersect the unit square with either side of one moving edge. Drawing

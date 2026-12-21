@@ -90,6 +90,12 @@ export function projectLayers(ops,first,face,box,{width,height,source,frame,font
     return;
   }
   if (width*height>16*1024*1024) throw new Error('3D transition layer exceeds 16 megapixels');
+  const layer = paintLayer(ops.splice(first),source,frame,fonts,assets);
+  const pixels = projectPixels(layer.data(),width,height,transform,source.width,source.height);
+  ops.push(assets.projectedImage(width,height,pixels,inlinePlanes));
+}
+
+export function paintLayer(ops,source,frame,fonts,assets) {
   // Keep one source surface per compiler session and reuse it between
   // frames and sides. A session may switch between composition dimensions.
   const {width:sw,height:sh} = source;
@@ -98,7 +104,5 @@ export function projectLayers(ops,first,face,box,{width,height,source,frame,font
     surface = {width:sw,height:sh,paint:createPainter(sw,sh)};
     painters.set(assets,surface);
   }
-  const layer = surface.paint({ops:ops.splice(first),width:sw,height:sh,frame,fonts:fonts?.declarations({host:true})});
-  const pixels = projectPixels(layer.data(),width,height,transform,sw,sh);
-  ops.push(assets.projectedImage(width,height,pixels,inlinePlanes));
+  return surface.paint({ops,width:sw,height:sh,frame,fonts:fonts?.declarations({host:true})});
 }
