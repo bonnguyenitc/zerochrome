@@ -14,7 +14,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createSession } from './src/compiler.mjs';
-import { renderStill, renderVideo, probeVideo, probePng } from './src/render.mjs';
+import { renderStill, renderVideo, probePng } from './src/render.mjs';
 import { mathSource } from './src/remotion_math.mjs';
 
 function parseArgs(argv) {
@@ -248,6 +248,7 @@ async function main() {
       barrierWaitMs: res.barrierWaitMs || 0,
       attempts: res.attempts || 1,
       stderr: res.stderr || '',
+      ...(res.artifacts ? {artifactsDir:res.artifactsDir,artifacts:res.artifacts} : {}),
       warnings: res.warnings,
     }));
     return 0;
@@ -272,7 +273,7 @@ async function main() {
       bin: flags['rattle-bin'], assetRoot: flags['asset-root'], sceneOut: flags['scene-out'],
       delayRenderTimeoutMs: flags['delay-timeout'] !== undefined ? Number(flags['delay-timeout']) : undefined,
     });
-    const probe = probeVideo(flags.out);
+    const {probe} = res;
     console.log(JSON.stringify({
       ok: true,
       engine: 'tier-a',
@@ -286,6 +287,7 @@ async function main() {
       codec: probe.codec,
       size: probe.size,
       audio: res.audio,
+      ...(res.artifacts ? {artifactsDir:res.artifactsDir,artifacts:res.artifacts} : {}),
       concurrency: res.concurrency,
       barrierWaitMs: res.barrierWaitMs || 0,
       warnings: res.warnings,
@@ -297,7 +299,7 @@ async function main() {
 }
 
 main().then(
-  (code) => process.exit(code || 0),
+  (code) => process.stdout.write('', () => process.exit(code || 0)),
   (err) => {
     console.error(`error: ${err.message}`);
     if (err.diagnostics && err.diagnostics.length) {

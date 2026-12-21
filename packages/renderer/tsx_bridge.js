@@ -167,7 +167,7 @@ function killProcessGroup(pid) {
  * `${progressFile}.cancel` marker plus process-group SIGKILL after a 2s grace.
  *
  * Returns the bridge success JSON object:
- *   { ok, outMp4, width, height, fps, frames, sha256 }
+ *   { ok, outMp4, width, height, fps, frames, sha256, artifactsDir?, artifacts? }
  */
 async function renderMediaBridge({
   entry,

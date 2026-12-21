@@ -28,6 +28,51 @@ function project(t,body) {
   return {dir,args,session,comp,preview};
 }
 const ffmpeg = args=>execFileSync('ffmpeg',['-nostdin','-v','error',...args]);
+
+test('the preview CLI exports the selected canvas, text and bytes with a partial movie',async t=>{
+  const {dir,args,preview} = project(t,`const Scene=()=>{
+    const frame = R.useCurrentFrame();
+    return <>
+      {frame===0 ? <R.Artifact filename="intro.txt" content="intro"/> : null}
+      {frame===5 ? <>
+        <R.Artifact filename="poster.png" content={R.Artifact.Thumbnail}/>
+        <R.Artifact filename="poster.jpg" content={R.Artifact.Thumbnail}/>
+        <R.Artifact filename="poster.webp" content={R.Artifact.Thumbnail}/>
+        <R.Artifact filename="meta/info.json" content={JSON.stringify({frame})}/>
+        <R.Artifact filename="data.bin" content={new Uint8Array([0,42,255])}/>
+      </> : null}
+      <R.AbsoluteFill style={{backgroundColor:frame===5?'#e13456':'#07101c'}}/>
+    </>;
+  };`);
+  const out = path.join(dir,'clip.mp4');
+  const {artifactsDir,artifacts,frames} = JSON.parse(execFileSync(process.execPath,
+    [...args,'--out',out,'--frames','3-9'],{encoding:'utf8'}));
+  assert.equal(frames,6);
+  assert.equal(artifacts.length,5);
+  assert.ok(artifacts.every(a=>a.compositionFrame===5 && a.bytes>0 && !('content' in a)));
+  assert.equal(fs.existsSync(path.join(artifactsDir,'intro.txt')),false);
+  const read = filename=>fs.readFileSync(path.join(artifactsDir,filename));
+  assert.deepEqual(JSON.parse(read('meta/info.json')),{frame:5});
+  assert.deepEqual(read('data.bin'),Buffer.from([0,42,255]));
+  assert.deepEqual(read('poster.jpg').subarray(0,2),Buffer.from([255,216]));
+  assert.equal(read('poster.webp').toString('ascii',8,12),'WEBP');
+  const bytes = ffmpeg(['-i',path.join(artifactsDir,'poster.png'),'-pix_fmt','rgba','-f','rawvideo','-']);
+  assert.equal(bytes.length,64*48*4);
+  assert.deepEqual(pixel(bytes,32,24),[225,52,86,255]);
+  const still = await preview('same.png',{start:5});
+  assert.deepEqual(read('poster.png'),fs.readFileSync(still.out));
+  assert.deepEqual(read('poster.png'),fs.readFileSync(path.join(still.artifactsDir,'poster.png')));
+});
+
+test('duplicate filenames during streaming preserve existing outputs and remove staged files',async t=>{
+  const {dir,preview} = project(t,`const Scene=()=> <R.Artifact
+    filename={R.useCurrentFrame()===0?'tracks/en.vtt':'TRACKS/EN.vtt'} content="text"/>;`);
+  const out = path.join(dir,'clip.mp4');
+  fs.writeFileSync(out,'previous');
+  await assert.rejects(preview('clip.mp4'),/Duplicate Artifact/);
+  assert.equal(fs.readFileSync(out,'utf8'),'previous');
+  assert.deepEqual(fs.readdirSync(dir).filter(f=>f.startsWith('.zerochrome-') || f.endsWith('.artifacts')),[]);
+});
 function pixel(data,x,y) {
   return Array.from(data.subarray(4*(64*y+x),4*(64*y+x)+4));
 }

@@ -106,6 +106,7 @@ node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
 | [Shapes](https://www.remotion.dev/docs/shapes) and paths | The 11 shape components use upstream geometry and Tier A SVG paint. `pathStyle`, `hidden`, `from` and `durationInFrames` are supported. Use `evolvePath()` for dashed path animation. |
 | [Solid](https://www.remotion.dev/docs/solid) | A sized color layer with optional timing. Crop and effects on Solid, and effects on shapes, raise an error. |
 | [Marker](https://www.remotion.dev/docs/marker) | Metadata only. The `markers` command expands every frame to find conditional markers, combines identical records and sorts by composition frame. This does not create a Studio UI. |
+| [Artifact](https://www.remotion.dev/docs/artifact) | Emit text, bytes or a thumbnail from a specific frame. See [how to export files](#export-files-with-a-render). |
 | [TransitionSeries](https://www.remotion.dev/docs/transitions/transitionseries) | Overlaps, edge transitions, overlays and [progress hooks](https://www.remotion.dev/docs/transitions/use-transition-progress). Timing and local frame values are compared against Remotion in `test:parity`. |
 | Rendering context | `getStaticFiles()` snapshots local files once per session. `getRemotionEnvironment()` and `useRemotionEnvironment()` report rendering. `useDelayRender()` uses the compiler barrier. `useCurrentScale()` and `usePixelDensity()` return 1 at logical resolution. |
 
@@ -150,7 +151,7 @@ looks for Arial and Courier New in the system's supplemental fonts. Use
 `--font-sans`, `--font-sans-bold`, `--font-mono` or `--font-mono-bold` to
 select matching TTF files across machines.
 The preview rejects native `noise` and `mesh3d` operations and decoded images
-larger than 256 MiB. Native `still` and `render` commands remain unchanged.
+larger than 256 MiB. Native `still` and `render` commands require the Linux engine.
 
 [Aperture.tsx](fixtures/Aperture.tsx) animates three dials. At frame 54 a
 clock wipe starts. At frame 108 an iris opens. Each reveal takes 18 frames.
@@ -161,6 +162,43 @@ nine points per transition, allowing two levels per color channel and excluding
 partially covered clip edges. Each frame must include at least 97% of its pixels.
 These two-color scenes isolate coverage and timing. They do not establish
 pixel equality for arbitrary overlapping layers, text or native rendering.
+
+## Export files with a render
+
+Run this inside `tools/tsx_compiler` to save a movie with two caption cues
+and an exact PNG of the first frame of the reply.
+
+```sh
+node cli.mjs preview fixtures/Signal.tsx --comp Signal --out out/signal.mp4 --props '{"exportFiles":true}'
+```
+
+[Signal.tsx](fixtures/Signal.tsx) emits `captions/signal.vtt` at frame 0 and
+`poster.png` at frame 30. Only frames in the requested range can emit files.
+Mount each filename once, including inside loops. For example, in a component
+that calls `const frame = useCurrentFrame()`, use
+
+```tsx
+{frame === 30 ? <Artifact filename="poster.png" content={Artifact.Thumbnail} /> : null}
+```
+
+Import `Artifact` from `remotion`. Its content can be a UTF-8 string, a
+`Uint8Array` or the current frame as a PNG, JPEG or WebP thumbnail. For native
+JPEG and WebP thumbnails, FFmpeg needs the matching encoder. A thumbnail uses
+the composition frame before video compression. In the renderer SDK it keeps the
+original composition size even if the final still is scaled.
+
+The TSX `preview`, `still` and `render` commands and the JS renderer SDK
+save these files in `<output>.artifacts/`. If the directory exists, the next
+render uses `.artifacts-2/`, then `.artifacts-3/` and so on. Check `artifactsDir`
+and `artifacts` in the JSON or SDK result for the actual paths, frames and
+byte counts. In-memory TSX stills return each file as a Buffer in `content`.
+Compiled IR stores binary payloads as base64. Raw `.rscene` text contains no
+file-writing instructions.
+
+Use portable relative filenames with forward slashes. Absolute paths, traversal,
+empty segments, device names and case-insensitive duplicates are rejected.
+This is a narrower filename set than upstream. `downloadBehavior` is recorded
+as metadata only. There is no serverless upload in this workflow.
 
 ## 2. CLI
 

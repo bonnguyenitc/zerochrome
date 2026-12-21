@@ -11,7 +11,7 @@
   "scripts": {
     "compositions": "node cli.mjs compositions fixtures/Root.tsx",
     "validate": "node cli.mjs validate fixtures/Root.tsx",
-    "test:parity": "node --test test/parity.test.mjs test/media.test.mjs test/images.test.mjs test/transitions.test.mjs",
+    "test:parity": "node --test test/parity.test.mjs test/media.test.mjs test/images.test.mjs test/transitions.test.mjs test/artifacts.test.mjs",
     "parity": "node scripts/parity.mjs",
     "check:remotion": "npm run test:parity && npm test --prefix preview && node scripts/parity.mjs",
     "test": "python3 test_p2_tsx.py",

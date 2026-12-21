@@ -57,6 +57,10 @@ packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Signal.tsx 
 packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Signal.tsx build/reply.png --comp Signal --frame 30
 ```
 
+Pass `--props '{"exportFiles":true}'` to the first preview command to also save
+[WebVTT captions and a poster](tools/tsx_compiler/README.md#export-files-with-a-render)
+alongside the movie.
+
 ### Render with native Rattle
 
 ```bash
