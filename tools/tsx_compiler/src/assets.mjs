@@ -8,6 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { pcmInfo } from './audio_timeline.mjs';
+import { maskBounds, maskPixels } from './wipe_mask.mjs';
 
 // ---------------------------------------------------------------------------
 // QOI encoder — port of tools/tsx2rscene.py encode_qoi_rgba().
@@ -358,6 +359,36 @@ export class AssetManager {
     }
     this._imgCache.set(raw, result);
     return result;
+  }
+
+  // Multiple native IMG directives each retain a full decoded image.
+  // Flatten a diagonal or rotated mask to one bounded, reusable QOI.
+  maskImage(op,bands) {
+    const st = fs.statSync(op.path);
+    const hash = crypto.createHash('sha256').update(JSON.stringify(['mask-v2',op,st.size,st.mtimeMs,bands]))
+      .digest('hex').slice(0,24);
+    const output = path.join(this.cacheDir,'mask-'+hash+'.qoi');
+    const box = maskBounds(bands);
+    if (!fs.existsSync(output)) {
+      const input = probeImageSize(op.path);
+      if (!input) throw new Error('Cannot determine mask input size for ' + op.path);
+      const size = input.width*input.height*4;
+      const result = run('ffmpeg',['-nostdin','-v','error','-i',op.path,'-frames:v','1',
+        '-f','rawvideo','-pix_fmt','rgba','-'], {maxBuffer:size+1024*1024});
+      if (result.status!==0 || result.stdout.length!==size) {
+        throw new Error('Cannot mask image ' + op.path + ': ' + String(result.stderr).slice(0,160));
+      }
+      const rgba = maskPixels(op,bands,box,result.stdout,input);
+      const temp = fs.mkdtempSync(path.join(this.cacheDir,'mask-'));
+      try {
+        const staged = path.join(temp,'image.qoi');
+        fs.writeFileSync(staged,encodeQoiRgba(box.w,box.h,rgba));
+        fs.renameSync(staged,output);
+      } finally {
+        fs.rmSync(temp,{recursive:true,force:true});
+      }
+    }
+    return {type:'img',...box,path:output,alpha:op.type==='imgmask' ? 255 : op.alpha};
   }
 
   resolveVideo(src, options = {}) {

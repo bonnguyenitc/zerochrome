@@ -9,7 +9,7 @@ import { resolveStyle, getInheritedText, DEFAULT_INHERITED_TEXT, parseLength } f
 import { parseColor, parseLinearGradient, sampleGradientStops, mixColor } from './color.mjs';
 import { parseGridTracks, parseGridPlacement, resolveTrackSizes, placeGridItems } from './grid.mjs';
 import { parseSvgPath, parseSvgTransform, scanlineFillSubpaths } from './svg_path.mjs';
-import { clipRotatedSvg } from './svg_clip.mjs';
+import { clipConvexLayers } from './svg_clip.mjs';
 import { wipePolygon } from './transitions.mjs';
 import { animatedImageIndex, mediaTime, videoIndex } from './media.mjs';
 import { audioFrame } from './audio_timeline.mjs';
@@ -411,6 +411,10 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
     const pre = textStyle.whiteSpace === 'pre' || textStyle.whiteSpace === 'pre-wrap';
     if (!pre && rawText.trim() === '') {
       return { kind: 'element', tag, props, style, children: [], yoga: null };
+    }
+    if (tag === 'rattle-wipe') {
+      // Keep the clipping layer when the presentation contains a raw string.
+      return {kind:'element',tag,props,style,children:[makeTextLeaf(rawText,textStyle,{},fonts)],yoga:null};
     }
     return makeTextLeaf(rawText, textStyle, style, fonts);
   }
@@ -853,7 +857,7 @@ export function layoutHostTree(hostNodes, opts) {
         const corners = [[x,y],[x+w,y],[x+w,y+h],[x,y+h]].map(([px,py]) => matApply(M, px, py));
         const canvas = { x: 0, y: 0, w: width, h: height };
         const parent = clipStack.at(-1);
-        clipRotatedSvg(ops, first, corners, parent ? intersectRect(parent, canvas) : canvas, parent);
+        clipConvexLayers(ops, first, corners, parent ? intersectRect(parent, canvas) : canvas, parent, assets);
       }
     }
     else if (node.kind === 'native') emitNative(node, geom, alphaMul);
@@ -879,7 +883,7 @@ export function layoutHostTree(hostNodes, opts) {
     if (wipe && polygon) {
       const parent = clipStack.at(-1);
       const canvas = {x:0,y:0,w:width,h:height};
-      clipRotatedSvg(ops,firstLayer,polygon,parent ? intersectRect(canvas,parent) : canvas,parent,assets);
+      clipConvexLayers(ops,firstLayer,polygon,parent ? intersectRect(canvas,parent) : canvas,parent,assets);
     } else if (wipe) {
       clipStack.pop();
       ops.push(clipStack.length ? {type:'clip',...clipStack.at(-1)} : {type:'unclip'});

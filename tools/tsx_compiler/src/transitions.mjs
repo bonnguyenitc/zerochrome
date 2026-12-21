@@ -23,7 +23,7 @@ function transition(props, fps) {
 
 // Resolve timing once per connector. The two sides use their own local
 // clocks, including when an offset creates a gap or a third scene overlaps.
-export function transitionTimeline(items, fps, parentEnd) {
+export function transitionTimeline(items, fps, parentEnd, plain = false) {
   const sequences = [];
   const overlays = [];
   let cursor = 0;
@@ -56,12 +56,16 @@ export function transitionTimeline(items, fps, parentEnd) {
     const enter = items[i-1]?.transition;
     const exit = items[i+1]?.transition;
     if (props.loop) throw new Error('TransitionSeries.Sequence does not accept loop. Nest a looping Sequence inside.');
-    const start = Math.max(0,cursor+offset-(enter?.length ?? 0));
+    const rawStart = cursor+offset-(enter?.length ?? 0);
+    const start = plain ? rawStart : Math.max(0,rawStart);
     const rate = props.playbackRate ?? 1;
     if (typeof rate !== 'function' && !(Number.isFinite(rate) && rate>0)) throw new Error('Invalid playbackRate');
     const len = props.durationInFrames;
-    if (len !== Infinity || i !== items.length-1) duration(len,'Sequence');
-    const output = playbackDuration(rate,len,parentEnd);
+    if (!(Number.isFinite(len) && len>0) && !(len===Infinity && i===items.length-1)) {
+      throw new Error('Series.Sequence needs a positive durationInFrames. Only the last can have Infinity.');
+    }
+    const window = () => plain ? Math.max(0,parentEnd()-start) : parentEnd()+Math.max(0,-rawStart);
+    const output = playbackDuration(rate,len,window);
     const length = Number.isFinite(output) ? output : parentEnd()+1;
     if (length < (enter?.length ?? 0) || length < (exit?.length ?? 0)) {
       throw new Error('TransitionSeries.Sequence is shorter than the transition duration');
@@ -70,7 +74,7 @@ export function transitionTimeline(items, fps, parentEnd) {
       throw new Error('TransitionSeries.Overlay extends beyond the next sequence');
     }
     sequences.push({props,start,length,enter,exit});
-    cursor = start + length;
+    cursor = plain && !Number.isFinite(output) ? length : start + length;
   }
   return {sequences,overlays};
 }

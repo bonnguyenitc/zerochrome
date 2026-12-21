@@ -8,7 +8,7 @@ import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {createSession} from '../src/compiler.mjs';
 import {createRuntime, renderCompositionTree} from '../src/runtime.mjs';
-import {clipRotatedSvg} from '../src/svg_clip.mjs';
+import {clipConvexLayers} from '../src/svg_clip.mjs';
 
 const require = createRequire(import.meta.url);
 const upstream = require('remotion');
@@ -321,7 +321,7 @@ test('rotated clipping agrees with inverse-transformed pixel centers and restore
     const corners = [[-21,-15],[21,-15],[21,15],[-21,15]].map(([x,y])=>
       [32 + c*x - s*y, 32 + s*x + c*y]);
     const ops = [{type:'rect',x:0,y:0,w:64,h:64,radius:0}];
-    clipRotatedSvg(ops,0,corners,parent,parent);
+    clipConvexLayers(ops,0,corners,parent,parent);
     const pixels = new Uint8Array(64*64);
     for (const op of ops) {
       for (let y=op.y; y<op.y+op.h; y++) {
@@ -335,7 +335,7 @@ test('rotated clipping agrees with inverse-transformed pixel centers and restore
       assert.equal(pixels[y*64+x],Number(covered),angle+' at '+x+','+y);
     }
     const textOps = [{type:'text', text:'WIDE'}];
-    clipRotatedSvg(textOps,0,corners,parent,parent);
+    clipConvexLayers(textOps,0,corners,parent,parent);
     assert.deepEqual(textOps.at(-1),{type:'clip',...parent});
     assert.equal(textOps[0].type,'clip');
     assert.equal(textOps[1].type,'text');

@@ -95,7 +95,8 @@ function mergeStyle(defaults, extra) {
 export function createRuntime(opts = {}) {
   const state = {
     frameStack: [0],
-    timelineOffset: 0,
+    localConfig: null,
+    loopContext: null,
     toCompositionTime: (frame) => frame,
     freezeDepth: 0,
     markers: [],
@@ -324,7 +325,7 @@ export function createRuntime(opts = {}) {
     if (!state.videoConfig) {
       throw new Error('useVideoConfig() can only be called inside a component registered as a composition');
     }
-    return state.videoConfig;
+    return state.localConfig ?? state.videoConfig;
   }
   function getInputProps() {
     return state.inputProps;
@@ -417,9 +418,9 @@ export function createRuntime(opts = {}) {
     if ([name, children, color].some(v => v != null && typeof v !== 'string')) {
       throw new Error('<Marker> name, text and color must be strings');
     }
-    const start = state.toCompositionTime(state.timelineOffset + from);
+    const start = state.toCompositionTime(from);
     if (state.videoConfig && start >= 0 && start < state.videoConfig.durationInFrames) {
-      const end = state.toCompositionTime(state.timelineOffset + from + durationInFrames);
+      const end = state.toCompositionTime(from + durationInFrames);
       const span = (Number.isFinite(end) ? end : state.videoConfig.durationInFrames) - start;
       if (span > 0) state.markers.push({ from: start, durationInFrames: span, color, name, note: children });
     }
@@ -466,7 +467,7 @@ export function createRuntime(opts = {}) {
   const Track = props => createElement(SequenceMarker,{...props,layout:'none'});
   const Series = SeriesMarker;
   Series.Sequence = SeriesSequenceMarker;
-  const Loop = LoopMarker;
+  const Loop = {...LoopMarker, useLoop:()=>state.loopContext};
   const Freeze = FreezeMarker;
   const Composition = CompositionMarker;
   const Folder = FolderMarker;
@@ -693,31 +694,39 @@ function handleRemotion(kind, props, runtime, out) {
         !Number.isFinite(trim) || trim < 0 || (frozen && !Number.isFinite(props.freeze))) {
         throw new Error('Invalid Sequence timing. Check from, durationInFrames, trimBefore and freeze.');
       }
-      const period = props.loop ? (Number.isFinite(duration) ? duration : state.videoConfig.durationInFrames) : null;
+      if (props.loop && !Number.isFinite(duration)) throw new Error('A looping Sequence needs a finite durationInFrames');
+      const period = props.loop ? duration : null;
       const timing = playbackState(elapsed, rate, period, props.loopBehavior);
       if (!props.loop && timing.position >= duration) return;
+      const times = props.__times ?? Infinity;
+      const cycle = timing.position - timing.sourceFrame;
+      const iteration = period ? Math.round(cycle/period) : 0;
+      if (iteration>=times) return;
       const local = frozen ? props.freeze : trim + timing.sourceFrame;
       const parentTime = state.toCompositionTime;
       const parentEnd = state.clockEnd;
       const parentAudio = state.audioClock;
-      const parentOffset = state.timelineOffset;
-      const cycle = timing.position - timing.sourceFrame;
+      const outerConfig = state.localConfig;
+      const outerLoop = state.loopContext;
+      const config = outerConfig ?? state.videoConfig;
+      state.localConfig = {...config, width:props.width ?? config.width, height:props.height ?? config.height,
+        durationInFrames:Number.isFinite(duration) ? duration : config.durationInFrames};
+      if (period) state.loopContext = {iteration,durationInFrames:period};
       // A marker is authored in local source time. Invert the current pass
       // before applying enclosing sequences, including negative start offsets.
       // A fast parent may contain many more local frames than the root.
       // Keep this lazy so normal frame renders never scan a whole rate curve.
-      const window = () => Math.max(0, parentEnd() - parentOffset - from);
+      const window = () => Math.max(0, parentEnd() - from);
       const inverse = d => playbackDuration(rate, d, window);
       state.clockEnd = () => trim + Math.min(duration, playbackState(window(), rate).position);
-      state.audioClock = audioClock(parentAudio, {from, rate, duration, period, trim, behavior:props.loopBehavior});
+      state.audioClock = audioClock(parentAudio, {from, rate, duration, period, trim, times, behavior:props.loopBehavior});
       state.toCompositionTime = (point) => {
         const distance = point - trim;
         const offset = period && props.loopBehavior !== 'extend' && cycle > 0
           ? Math.round(cycle / period) * inverse(period) + inverse(distance)
           : inverse(cycle + distance);
-        return parentTime(parentOffset + from + offset);
+        return parentTime(from + offset);
       };
-      state.timelineOffset = 0;
       const kids = [];
       state.frameStack.push(local);
       if (frozen) state.freezeDepth++;
@@ -728,7 +737,8 @@ function handleRemotion(kind, props, runtime, out) {
         state.toCompositionTime = parentTime;
         state.clockEnd = parentEnd;
         state.audioClock = parentAudio;
-        state.timelineOffset = parentOffset;
+        state.localConfig = outerConfig;
+        state.loopContext = outerLoop;
         state.frameStack.pop();
       }
       if (props.layout === 'none') {
@@ -759,95 +769,11 @@ function handleRemotion(kind, props, runtime, out) {
       return;
     }
     case 'Loop': {
-      const duration = props.durationInFrames;
-      if (typeof duration !== 'number' || duration <= 0) {
-        throw new Error(`<Loop /> requires a positive numeric 'durationInFrames' prop, got ${String(duration)}`);
-      }
       const times = props.times ?? Infinity;
-      const current = state.frameStack[state.frameStack.length - 1];
-      if (current < 0) return;
-      if (times !== Infinity && current >= duration * times) return;
-      const iteration = Math.floor(current / duration);
-      const local = current - iteration * duration;
-      const kids = [];
-      const parentAudio = state.audioClock;
-      state.audioClock = audioClock(parentAudio, {duration, period:duration, times});
-      state.frameStack.push(local);
-      state.timelineOffset += iteration * duration;
-      try {
-        flattenInto(props.children, runtime, kids);
-      } finally {
-        state.audioClock = parentAudio;
-        state.timelineOffset -= iteration * duration;
-        state.frameStack.pop();
+      if (times !== Infinity && (!Number.isInteger(times) || times<0)) {
+        throw new Error('Loop times must be a non-negative integer or Infinity');
       }
-      if (props.layout === 'none') {
-        for (const k of kids) out.push(k);
-      } else {
-        out.push(wrapAbsoluteFill(kids, props.style, props.className, runtime));
-      }
-      return;
-    }
-    case 'Series': {
-      const current = state.frameStack[state.frameStack.length - 1];
-      // Collect Series.Sequence children (flatten arrays / fragments / nulls)
-      const seqs = [];
-      const collect = (c) => {
-        if (c === null || c === undefined || typeof c === 'boolean') return;
-        if (Array.isArray(c)) {
-          c.forEach(collect);
-          return;
-        }
-        if (c && c.$$vnode) {
-          if (c.type === runtime.FRAGMENT) {
-            collect(c.props.children);
-            return;
-          }
-          if (c.type && c.type.$$remotion === 'SeriesSequence') {
-            seqs.push(c);
-            return;
-          }
-          if (typeof c.type === 'function') {
-            // Evaluate wrapper component that returns a Series.Sequence
-            const prev = state.hookOwner;
-            state.hookOwner = { name: c.type.name || 'SeriesChild' };
-            let res;
-            try {
-              res = c.type(c.props);
-            } finally {
-              state.hookOwner = prev;
-            }
-            collect(res);
-            return;
-          }
-          runtime.warn('Series: non-Series.Sequence child ignored');
-        }
-      };
-      collect(props.children);
-      let start = 0;
-      for (const seq of seqs) {
-        const sp = seq.props || {};
-        const dur = sp.durationInFrames ?? 0;
-        const offset = sp.offset ?? 0;
-        const offsetFrom = start + offset;
-        const active = current >= offsetFrom && current < offsetFrom + dur;
-        if (active) {
-          const kids = [];
-          const parentAudio = state.audioClock;
-          state.audioClock = audioClock(parentAudio, {from:offsetFrom, duration:dur});
-          state.frameStack.push(current - offsetFrom);
-          state.timelineOffset += offsetFrom;
-          try {
-            flattenInto(sp.children, runtime, kids);
-          } finally {
-            state.audioClock = parentAudio;
-            state.timelineOffset -= offsetFrom;
-            state.frameStack.pop();
-          }
-          out.push(wrapAbsoluteFill(kids, sp.style, sp.className, runtime));
-        }
-        start = start + dur + offset;
-      }
+      if (times!==0) handleRemotion('Sequence',{...props,loop:true,__times:times},runtime,out);
       return;
     }
     case 'Img':
@@ -873,9 +799,12 @@ function handleRemotion(kind, props, runtime, out) {
     case 'Glow':
       out.push(makeHost('#glow', props, runtime));
       return;
+    case 'Series':
     case 'TransitionSeries': {
-      const children = runtime.React.createElement(TransitionSeriesBodyMarker, {children:props.children});
-      handleRemotion('Sequence',{...props,children},runtime,out);
+      const plain = kind==='Series';
+      const children = runtime.React.createElement(TransitionSeriesBodyMarker, {children:props.children,plain});
+      const layout = props.layout ?? (plain ? 'none' : 'absolute-fill');
+      handleRemotion('Sequence',{...props,layout,children},runtime,out);
       return;
     }
     case 'TransitionSeriesBody': {
@@ -918,15 +847,15 @@ function handleTransitionSeries(props, runtime, out) {
         collect(c.props.children);
         return;
       }
-      if (c.type && c.type.$$remotion === 'TransitionSeriesSequence') {
+      if (c.type?.$$remotion === (props.plain ? 'SeriesSequence' : 'TransitionSeriesSequence')) {
         items.push({ kind: 'seq', props: c.props || {} });
         return;
       }
-      if (c.type && c.type.$$remotion === 'TransitionSeriesTransition') {
+      if (!props.plain && c.type?.$$remotion === 'TransitionSeriesTransition') {
         items.push({ kind: 'trans', props: c.props || {} });
         return;
       }
-      if (c.type?.$$remotion === 'TransitionSeriesOverlay') {
+      if (!props.plain && c.type?.$$remotion === 'TransitionSeriesOverlay') {
         items.push({kind:'overlay', props:c.props || {}});
         return;
       }
@@ -943,11 +872,12 @@ function handleTransitionSeries(props, runtime, out) {
         return;
       }
     }
-    throw new Error('TransitionSeries children must be sequences, transitions or overlays');
+    throw new Error(props.plain ? 'Series children must be Series.Sequence elements'
+      : 'TransitionSeries children must be sequences, transitions or overlays');
   };
   collect(props.children);
 
-  const {sequences,overlays} = transitionTimeline(items,fps,state.clockEnd);
+  const {sequences,overlays} = transitionTimeline(items,fps,state.clockEnd,props.plain);
   for (const seq of sequences) {
     if (current < seq.start || current >= seq.start+seq.length || seq.props.hidden) continue;
     const children = transitionChildren(runtime,seq,current);
@@ -1154,7 +1084,8 @@ function expandForFrame(runtime, comp, frame, inputProps) {
   state.frameStack = [frame];
   state.clockEnd = () => comp.durationInFrames;
   state.audioClock = () => [{from:0, end:1, source:frame, rate:1}];
-  state.timelineOffset = 0;
+  state.localConfig = null;
+  state.loopContext = null;
   state.freezeDepth = 0;
   state.markers = [];
   state.inputProps = mergedProps;

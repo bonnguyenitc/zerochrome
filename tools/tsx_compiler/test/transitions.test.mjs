@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {encodeQoiRgba} from '../src/assets.mjs';
 import fs from 'node:fs';
 import {createRequire} from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import {createSession} from '../src/compiler.mjs';
+import {maskBounds,maskPixels} from '../src/wipe_mask.mjs';
 
 const require = createRequire(import.meta.url);
 const React = require('react');
@@ -45,7 +48,9 @@ function timeline(React,R,T,record,mode) {
   const h = React.createElement;
   const S = T.TransitionSeries;
   const Probe = ({name})=>{
-    record({name,frame:R.useCurrentFrame(),...T.useTransitionProgress()});
+    const {width,height,durationInFrames} = R.useVideoConfig();
+    record({name,frame:R.useCurrentFrame(),width,height,durationInFrames,
+      loop:R.Loop.useLoop(),...T.useTransitionProgress()});
     return null;
   };
   const seq = (name,durationInFrames,props)=>h(S.Sequence,{durationInFrames,...props},h(Probe,{name}));
@@ -63,12 +68,38 @@ function timeline(React,R,T,record,mode) {
         seq('a',18,{playbackRate:2}),transition(4),seq('b',12,{trimBefore:2,playbackRate:f=>f<2?1:2})));
     case 'offset':
       return h(S,null,seq('a',10,{offset:2}),transition(3),seq('b',12,{offset:1}));
+    case 'series and loop':
+      return h(R.Series,{from:2},h(R.Series.Sequence,{durationInFrames:10,playbackRate:2},
+        h(Probe,{name:'before'})),h(R.Series.Sequence,{durationInFrames:14,offset:-1},
+        h(R.Loop,{durationInFrames:4,times:3,from:1,playbackRate:1.5},
+          h(Probe,{name:'loop'}))),h(R.Series.Sequence,{durationInFrames:Infinity},h(Probe,{name:'tail'})));
+    case 'nested sequence':
+      return h(R.Sequence,{from:1,durationInFrames:17,width:64,height:36,layout:'none'},
+        h(R.Sequence,{from:2,trimBefore:1,playbackRate:2,loop:true,durationInFrames:6},
+          h(Probe,{name:'nested'})),h(Probe,{name:'sibling'}));
+    case 'fractional':
+      return h(S,null,seq('a',9.5),transition(4),seq('b',6.25),transition(3),seq('c',12.5));
+    case 'custom': {
+      const component = ({children,presentationProgress,presentationDirection,
+        presentationDurationInFrames,passedProps,bothEnteringAndExiting})=>{
+        record({name:'custom',frame:R.useCurrentFrame(),presentationProgress,presentationDirection,
+          presentationDurationInFrames,passedProps,bothEnteringAndExiting,...T.useTransitionProgress()});
+        return children;
+      };
+      const cut = count=>h(S.Transition,{timing:T.linearTiming({durationInFrames:count}),
+        presentation:{component,props:{count}}});
+      return h(S,null,seq('a',10),cut(5),seq('b',8),cut(4),seq('c',11));
+    }
+    case 'spring':
+      return h(S,null,seq('a',17),h(S.Transition,{timing:T.springTiming({durationInFrames:12,
+        config:{damping:6}})}),seq('b',20));
     case 'outside':
       return h(Probe,{name:'outside'});
   }
 }
 
-for (const mode of ['overlap','edge transitions','overlay','track and speed','offset','outside']) {
+for (const mode of ['overlap','edge transitions','overlay','track and speed','offset','outside',
+  'series and loop','nested sequence','spring','custom','fractional']) {
   test('upstream timeline and progress match for '+mode,t=>{
     const session = project(t,`${timeline.toString()}
       const Scene=()=>timeline(React,R,T,R.getInputProps().record,${JSON.stringify(mode)});`);
@@ -76,7 +107,16 @@ for (const mode of ['overlap','edge transitions','overlay','track and speed','of
       const actual = [], expected = [];
       reference(frame,timeline(React,R,T,value=>expected.push(value),mode));
       session.renderSceneIR(frame,'Scene',{record:value=>actual.push(value)});
-      assert.deepEqual(actual,expected,'at frame '+frame);
+      // The reference rescales time through its parent context. Mathematically
+      // identical subframes can differ by a few floating-point operations.
+      assert.equal(actual.length,expected.length,'mounted children at frame '+frame);
+      for (let i=0;i<actual.length;i++) {
+        const {frame:local,...rest} = actual[i];
+        const {frame:referenceFrame,...referenceProps} = expected[i];
+        assert.ok(Math.abs(local-referenceFrame)<1e-10,
+          'at frame '+frame+' got '+local+', expected '+referenceFrame);
+        assert.deepEqual(rest,referenceProps,'at frame '+frame);
+      }
     }
   });
 }
@@ -154,4 +194,123 @@ test('invalid transition durations, offsets and neighboring connectors reject cl
     const s = project(t,'const Scene=()=> <S>'+jsx+'</S>;');
     assert.throws(()=>s.renderSceneIR(0,'Scene'),error,jsx);
   }
+});
+
+// Compare the moving edge against the real wipe canvas path for all eight
+// directions. Pixel centers exactly on the antialiased edge are excluded.
+function referenceWipe(direction,time) {
+  const polygons = new Map();
+  let points;
+  const context = {
+    reset(){}, save(){}, restore(){}, closePath(){}, clip(){},
+    beginPath(){points=[];}, moveTo(x,y){points.push([x,y]);}, lineTo(x,y){points.push([x,y]);},
+    drawImage(image){polygons.set(image,points);},
+  };
+  const wipe = require('@remotion/transitions/wipe').wipe({direction});
+  wipe.canvas({getContext:()=>context}).draw({width:80,height:50,time,passedProps:wipe.props,
+    nextImage:'out',prevImage:'in'});
+  return (x,y)=>{
+    const poly = polygons.get('in');
+    const signed = poly.map(([ax,ay],i)=>{
+      const [bx,by] = poly[(i+1)%poly.length];
+      return (bx-ax)*(y+0.5-ay)-(by-ay)*(x+0.5-ax);
+    });
+    if (signed.some(v=>Math.abs(v)<1e-7)) return null;
+    return signed.every(v=>v>0) || signed.every(v=>v<0);
+  };
+}
+
+test('wipe geometry matches upstream canvas paths for all eight directions',t=>{
+  const s = pair(t,'presentation={wipe({direction:R.getInputProps().direction})}');
+  for (const direction of ['from-top-left','from-bottom-right','from-bottom-left','from-top-right',
+    'from-left','from-right','from-top','from-bottom']) {
+    for (const f of [9,10,11]) {
+      const ops = s.renderSceneIR(f,'Scene',{direction}).ops;
+      const incoming = referenceWipe(direction,(f-8)/4);
+      for (let y=0;y<50;y++) for (let x=0;x<80;x++) {
+        const inside = incoming(x,y);
+        if (inside==null) continue;
+        const v = y>=10 && y<25 ? 119 : 136;
+        assert.deepEqual(sample(ops,x,y),inside?[0,v,0]:[v,0,0],direction+' '+[f,x,y]);
+      }
+    }
+  }
+});
+
+test('diagonal wipes bake a single mask per picture and preserve source alpha',t=>{
+  const s = project(t,`const Scene=()=> <S>
+    <S.Sequence durationInFrames={12}><div/></S.Sequence>
+    <S.Transition presentation={wipe({direction:'from-top-left'})} timing={linearTiming({durationInFrames:4})}/>
+    <S.Sequence durationInFrames={12}>
+      <R.Img src="sample.qoi" style={{width:80,height:50}}/>
+    </S.Sequence>
+  </S>`);
+  const source = path.join(s.assets.entryDir,'sample.qoi');
+  fs.writeFileSync(source,encodeQoiRgba(8,5,Buffer.alloc(8*5*4,128)));
+  const frames = f=>s.renderSceneIR(f,'Scene').ops.filter(o=>o.type==='img');
+  const images = frames(10);
+  assert.equal(images.length,1);
+  assert.notEqual(images[0].path,source);
+  assert.equal(frames(10)[0].path,images[0].path);
+  assert.notEqual(frames(11)[0].path,images[0].path);
+  const bytes = execFileSync('ffmpeg',['-v','error','-i',images[0].path,'-pix_fmt','rgba','-f','rawvideo','-']);
+  const box = images[0];
+  assert.equal(bytes.length,box.w*box.h*4);
+  for (let y=0;y<50;y++) for (let x=0;x<80;x++) {
+    const inside = (x+0.5)/80+(y+0.5)/50<1;
+    const inBox = x>=box.x && x<box.x+box.w && y>=box.y && y<box.y+box.h;
+    const a = inBox ? bytes[((y-box.y)*box.w+x-box.x)*4+3] : 0;
+    assert.equal(a,inside?128:0,'at '+[x,y]);
+  }
+});
+
+test('a wipe clips a bare text node on either side of the cut',t=>{
+  const s = project(t,`const Scene=()=> <S>
+    <S.Sequence durationInFrames={12}>Before</S.Sequence>
+    <S.Transition presentation={wipe()} timing={linearTiming({durationInFrames:4})}/>
+    <S.Sequence durationInFrames={12}>After</S.Sequence>
+  </S>`);
+  const {ops} = s.renderSceneIR(10,'Scene');
+  assert.deepEqual(ops.filter(o=>o.type==='clip').map(o=>[o.x+0,o.y+0,o.w,o.h]),
+    [[40,0,40,50],[0,0,40,50]]);
+  assert.equal(ops.filter(o=>o.type==='unclip').length,2);
+});
+
+test('sampling respects offsets, holes, scaling, rotation and rounded alpha',()=>{
+  const source = Buffer.from([0,20,40,60,80,100,120,140,160].flatMap(v=>[v,0,0,240]));
+  const sample = (props,bands) => {
+    const box = maskBounds(bands);
+    const pixels = maskPixels(props,bands,box,source,{width:3,height:3});
+    return Array.from({length:box.w*box.h},(_,i)=>[pixels[i*4],pixels[i*4+3]]);
+  };
+  const op = {type:'img',path:'image.qoi',x:10,y:7,w:6,h:6};
+  const bands = [{x:11,y:8,w:3,h:1},{x:12,y:9,w:2,h:1}];
+  assert.deepEqual(sample(op,bands),[[0,240],[20,240],[20,240],[0,0],[80,240],[80,240]]);
+  assert.deepEqual(sample({...op,path:'movie.ppm'},bands),[[20,240],[30,240],[40,240],[0,0],[60,240],[70,240]]);
+  assert.deepEqual(sample({type:'sprite',cx:12,cy:9,scalePct:100,rotDeg:90},bands),
+    [[120,240],[60,240],[0,240],[0,0],[80,240],[20,240]]);
+  const circle = sample({...op,type:'imgmask',mask:1,alpha:128},[{x:10,y:7,w:6,h:6}]);
+  assert.equal(circle[0][1],0);
+  assert.equal(circle[14][1],120);
+  assert.equal(circle[35][1],0);
+});
+
+test('diagonal wipes preserve nested clips without leaking to later siblings', t=>{
+  const s = project(t,`const Scene=()=> <>
+    <S>
+      <S.Sequence durationInFrames={12}><R.AbsoluteFill style={{backgroundColor:'#880000'}}/></S.Sequence>
+      <S.Transition presentation={wipe({direction:'from-top-left'})} timing={linearTiming({durationInFrames:4})}/>
+      <S.Sequence durationInFrames={12}>
+        <div style={{position:'absolute',top:5,left:5,width:12,height:10,overflow:'hidden'}}>
+          <div style={{position:'absolute',top:0,left:0,width:100,height:100,backgroundColor:'#008800'}}/>
+        </div>
+      </S.Sequence>
+    </S>
+    <div style={{position:'absolute',top:43,left:68,width:10,height:5,backgroundColor:'#000066'}}/>
+  </>`);
+  const {ops} = s.renderSceneIR(10,'Scene');
+  assert.deepEqual(sample(ops,9,9),[0,136,0]);
+  assert.deepEqual(sample(ops,21,9),[0,0,0]);
+  assert.deepEqual(sample(ops,72,40),[136,0,0]);
+  assert.deepEqual(sample(ops,72,45),[0,0,102]);
 });
