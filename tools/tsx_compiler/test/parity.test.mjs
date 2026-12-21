@@ -11,6 +11,7 @@ import {createPresentationModules} from '../src/loader.mjs';
 import {createLayoutUtilsShim} from '../src/layout_utils.mjs';
 import {canvasAvailable} from '../preview/binding.mjs';
 import {shaderAvailable} from '../shaders/webgl.mjs';
+import {effectPackage} from '../shaders/effects.mjs';
 import {createRuntime, renderCompositionTree} from '../src/runtime.mjs';
 import {clipConvexLayers} from '../src/svg_clip.mjs';
 
@@ -71,6 +72,12 @@ test('the offline compatibility report accounts for every transition exactly onc
   assert.equal(report.reference,upstream.VERSION);
   assert.deepEqual(report.mismatched,[]);
   assert.equal(report.namesPresent+report.missing.length,Object.keys(upstream).length);
+  const effects = effectPackage();
+  const available = Boolean(effects && canvasAvailable() && shaderAvailable());
+  assert.deepEqual(report.effects,{
+    installed:effects?.version ?? null, available,
+    subpaths:available ? 91 : 0, factories:available ? 92 : 0,
+  });
   const {direct,missing,fallbacks} = report.presentations;
   assert.ok(direct.includes('iris') && direct.includes('clock-wipe') && direct.includes('push-cut'));
   if (canvasAvailable()) {
@@ -335,7 +342,7 @@ test('marker endpoints use the full parent clock, even beyond the root duration 
   assert.ok(Math.abs(markers[2].durationInFrames-0.4)<1e-12);
 });
 
-test('invalid marker and unsupported solid effects fail explicitly', t => {
+test('invalid marker and malformed solid effects fail explicitly', t => {
   for (const [jsx, msg] of [['<R.Marker from={2} durationInFrames={0}/>', /positive integer/],
     ['<R.Solid width={80} height={20} effects={[{}]}/>', /effects/]]) {
     const s = project(t, 'return ' + jsx);

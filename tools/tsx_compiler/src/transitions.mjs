@@ -104,9 +104,6 @@ function present(runtime, tr, side, progress, children, both) {
   const options = presentation.props ?? {};
   if (presentation.shader) {
     if (presentation.unavailable) throw new Error(presentation.kind+' requires CPU WebGL2. '+shaderSetup);
-    if (options.effects?.length || options.effectsOutputSize!=null) {
-      throw new Error('Tier A does not support custom transition effect chains');
-    }
     // Evaluate each side in its own sequence context before pairing layers.
     return h(fill,null,content);
   }

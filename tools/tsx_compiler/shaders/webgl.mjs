@@ -48,7 +48,7 @@ function program(factory,width,height) {
   // already own the process's WebGL context outside this renderer.
   const gl = canvas.getContext('webgl2',{premultipliedAlpha:true});
   try {
-    const instance = factory(canvas);
+    const instance = factory(canvas,binding.ImageBitmap);
     active = {factory,instance,canvas,gl};
     return active;
   } catch (err) {
@@ -58,18 +58,23 @@ function program(factory,width,height) {
 }
 
 export function drawShader({presentation,progress,length},width,height,outgoing,incoming) {
-  if (!shaderAvailable()) throw new Error(shaderSetup);
   const {shader,kind,props} = presentation;
   const {effects,effectsOutputSize,...passedProps} = props;
+  // TransitionSeries sends the exiting scene as nextImage. These names
+  // are reversed from the timeline's chronological order.
+  if (!shaderAvailable()) throw new Error(shaderSetup);
+  return drawWebGL(shader,kind+' transition',width,height,{
+    nextImage:new binding.ImageBitmap(width,height,outgoing),
+    prevImage:new binding.ImageBitmap(width,height,incoming),
+    width,height,time:progress,pixelRatio:1,presentationDurationInFrames:length,passedProps,
+  });
+}
+
+export function drawWebGL(factory,label,width,height,request) {
+  if (!shaderAvailable()) throw new Error(shaderSetup);
   try {
-    const {instance,canvas,gl} = program(shader,width,height);
-    // TransitionSeries sends the exiting scene as nextImage. These names
-    // are reversed from the timeline's chronological order.
-    instance.draw({
-      nextImage:new binding.ImageBitmap(width,height,outgoing),
-      prevImage:new binding.ImageBitmap(width,height,incoming),
-      width,height,time:progress,pixelRatio:1,presentationDurationInFrames:length,passedProps,
-    });
+    const {instance,canvas,gl} = program(factory,width,height);
+    instance.draw(request);
     const bytes = canvas.readPixels();
     const error = gl.getError();
     if (error!==gl.NO_ERROR) throw new Error('WebGL error 0x'+error.toString(16));
@@ -87,6 +92,6 @@ export function drawShader({presentation,progress,length},width,height,outgoing,
     return pixels;
   } catch (err) {
     releaseShader();
-    throw new Error(kind+' transition failed: '+err.message,{cause:err});
+    throw new Error(label+' failed: '+err.message,{cause:err});
   }
 }

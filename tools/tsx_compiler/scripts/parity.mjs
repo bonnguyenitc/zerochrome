@@ -4,6 +4,9 @@ import {createRequire} from 'node:module';
 import {execFileSync} from 'node:child_process';
 import {createRuntime} from '../src/runtime.mjs';
 import {createPresentationModules} from '../src/loader.mjs';
+import {effectModule,effectPackage} from '../shaders/effects.mjs';
+import {shaderAvailable} from '../shaders/webgl.mjs';
+import {canvasAvailable} from '../preview/binding.mjs';
 
 const require = createRequire(import.meta.url);
 const upstream = require('remotion');
@@ -32,12 +35,25 @@ for (const name of subpaths) {
   else if (descriptor.approximatedWith) presentations.fallbacks[name] = descriptor.kind;
   else presentations.direct.push(name);
 }
+const pkg = effectPackage();
+const effectPin = require('../shaders/package.json').dependencies['@remotion/effects'];
+if (effectPin!==upstream.VERSION || (pkg && pkg.version!==effectPin)) mismatched.push('@remotion/effects');
+const effects = {installed:pkg?.version ?? null,available:Boolean(pkg && canvasAvailable() && shaderAvailable()),
+  subpaths:0,factories:0};
+if (effects.available) {
+  for (const path of Object.keys(pkg.exports).filter(k=>/^\.\/[a-z0-9-]+$/.test(k))) {
+    const mod = effectModule('@remotion/effects'+path.slice(1));
+    effects.subpaths++;
+    effects.factories += Object.values(mod).filter(v=>typeof v==='function').length;
+  }
+}
 const report = {
   reference: upstream.VERSION,
   coreExports: names.length,
   namesPresent: names.length - missing.length,
   missing,
   presentations,
+  effects,
   mismatched,
 };
 if (process.argv.includes('--latest')) {

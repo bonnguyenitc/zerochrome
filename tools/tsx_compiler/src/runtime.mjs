@@ -19,6 +19,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import {createRequire} from 'node:module';
 import { audioClock } from './media.mjs';
 import { transitionChildren, transitionTimeline } from './transitions.mjs';
 import { describeArtifact, thumbnail } from './artifacts.mjs';
@@ -35,6 +36,7 @@ import {
 } from './remotion_math.mjs';
 
 const FRAGMENT = Symbol.for('rattle.react.fragment');
+const upstream = createRequire(import.meta.url)('remotion');
 
 // ---------------------------------------------------------------------------
 // Built-in Remotion component markers
@@ -364,7 +366,7 @@ export function createRuntime(opts = {}) {
       isReadOnlyStudio: false, isClientSideRendering: false,
     };
   }
-  function canvasMedia({src, width, height, fit = 'fill', style, className, hidden, effects, onCanvasUpdated, onError,
+  function canvasMedia({src, width, height, fit = 'fill', style, className, hidden, effects, effectsOutputSize, onCanvasUpdated, onError,
     cropLeft, cropRight, cropTop, cropBottom, from, durationInFrames, trimBefore, loop,
     loopBehavior = 'loop', playbackRate, freeze}, animated) {
     if (hidden) return null;
@@ -377,15 +379,13 @@ export function createRuntime(opts = {}) {
     if (!['loop','pause-after-finish','clear-after-finish','repeat','extend'].includes(loopBehavior)) {
       throw new Error('Invalid AnimatedImage loopBehavior: ' + loopBehavior);
     }
-    if (effects?.length || cropLeft || cropRight || cropTop || cropBottom || onCanvasUpdated) {
-      throw new Error('Tier A does not support canvas effects, cropping or onCanvasUpdated');
-    }
     // Resolve an implicit loop after the asset is mounted. Its period
     // depends on the decoded image, not the parent composition's duration.
     const intrinsicLoop = animated && loop && durationInFrames == null
       ? {trimBefore,playbackRate,freeze} : null;
     const canvas = createElement('rattle-canvas', {
       src, width, height, fit, style, className, animated, loopBehavior, onError, intrinsicLoop,
+      effects, effectsOutputSize, onCanvasUpdated, cropLeft, cropRight, cropTop, cropBottom,
     });
     if (intrinsicLoop) return createElement(SequenceMarker,{from,layout:'none'},canvas);
     return createElement(SequenceMarker, {
@@ -397,22 +397,35 @@ export function createRuntime(opts = {}) {
   function AnimatedImage(props) { return canvasMedia(props,true); }
   function CanvasImage(props) { return canvasMedia(props,false); }
 
-  function Solid({ width, height, color = 'transparent', className, style, effects, hidden, from, durationInFrames,
+  function Solid({ width, height, color = 'transparent', className, style, effects, effectsOutputSize, hidden, from, durationInFrames,
     loop, loopBehavior, playbackRate, trimBefore, freeze, cropLeft, cropRight, cropTop, cropBottom }) {
     if (hidden) return null;
     if (![width, height].every((n) => Number.isInteger(n) && n > 0)) {
       throw new Error('<Solid> requires positive integer width and height');
     }
-    if (effects?.length || cropLeft || cropRight || cropTop || cropBottom) {
-      throw new Error('Tier A does not support Solid effects or cropping');
-    }
     // A Solid's pixels sit on top of the canvas element's CSS background.
-    const paint = createElement('rattle-solid-paint', { style: { ...ABSOLUTE_FILL_STYLE, backgroundColor: color } });
+    const paint = createElement('rattle-solid-paint', { effects, effectsOutputSize, cropLeft, cropRight, cropTop, cropBottom,
+      style: { ...ABSOLUTE_FILL_STYLE, backgroundColor: color } });
     const box = createElement('div', { className, style: { width, height, ...style } }, paint);
     return createElement(SequenceMarker, {
       from, durationInFrames, loop, loopBehavior, playbackRate, trimBefore, freeze, layout: 'none',
     }, box);
   }
+  function HtmlInCanvas({width,height,style,className,children,effects,effectsOutputSize,pixelDensity=1,growBounds=0,
+    cropLeft,cropRight,cropTop,cropBottom,onPaint,onInit,hidden,from,durationInFrames,loop,loopBehavior,playbackRate,trimBefore,freeze}) {
+    if (hidden) return null;
+    if (![width,height].every(v=>Number.isFinite(v) && v>0)) throw new Error('HtmlInCanvas requires positive width and height');
+    if (!(Number.isFinite(pixelDensity) && pixelDensity>0)) throw new Error('HtmlInCanvas requires a positive pixelDensity');
+    if (!(Number.isFinite(growBounds) && growBounds>=0)) throw new Error('HtmlInCanvas requires non-negative growBounds');
+    const layer = createElement('rattle-capture',{effects,effectsOutputSize,pixelDensity,growBounds,
+      cropLeft,cropRight,cropTop,cropBottom,onPaint,onInit,className,style:{...ABSOLUTE_FILL_STYLE,width,height,...style}},children);
+    return createElement(SequenceMarker,{from,durationInFrames,loop,loopBehavior,playbackRate,trimBefore,freeze,layout:'none'},layer);
+  }
+  // The browser feature probes stay truthful. Capturing a Tier A subtree
+  // on a software surface does not install a browser document.
+  HtmlInCanvas.isSupported = upstream.isHtmlInCanvasSupported;
+  HtmlInCanvas.isNestingSupported = upstream.HtmlInCanvas.isNestingSupported;
+
   function Artifact(props) {
     state.artifacts.push(describeArtifact(props,state.frameStack.at(-1),state.frameStack[0]));
     return null;
@@ -495,6 +508,12 @@ export function createRuntime(opts = {}) {
 
   const Remotion = {
     VERSION: remotionVersion,
+    HtmlInCanvas,
+    isHtmlInCanvasSupported: upstream.isHtmlInCanvasSupported,
+    getHtmlInCanvasUnsupportedMessage: upstream.getHtmlInCanvasUnsupportedMessage,
+    HTML_IN_CANVAS_UNSUPPORTED_MESSAGE: upstream.HTML_IN_CANVAS_UNSUPPORTED_MESSAGE,
+    createEffect: upstream.createEffect,
+    createEffectImplementation: upstream.createEffectImplementation,
     Artifact,
     Marker,
     Solid,
@@ -886,6 +905,16 @@ function handleTransitionSeries(props, runtime, out) {
   collect(props.children);
 
   const {sequences,overlays} = transitionTimeline(items,fps,state.clockEnd,props.plain);
+  // The presentation's effect chain sees the composited picture once.
+  // Outside the overlap it sees just the available sequence.
+  const postProcess = (nodes,tr)=>{
+    const options = tr?.presentation?.props;
+    if (!tr?.presentation?.shader || !options?.effects?.length) return nodes;
+    const layer = wrapAbsoluteFill(nodes,null,null,runtime);
+    layer.props.effects = options.effects;
+    layer.props.effectsOutputSize = options.effectsOutputSize;
+    return [layer];
+  };
   let previous;
   for (const seq of sequences) {
     if (current < seq.start || current >= seq.start+seq.length || seq.props.hidden) continue;
@@ -900,13 +929,14 @@ function handleTransitionSeries(props, runtime, out) {
       const pair = makeHost('rattle-shader',{style:ABSOLUTE_FILL_STYLE,
         transition:{presentation:tr.presentation,progress:enterProgress,length:tr.length}},runtime);
       pair.children = [previous.nodes,nodes].map(side=>wrapAbsoluteFill(side,null,null,runtime));
-      nodes = [pair];
-    } else if (previous) {
-      out.push(...previous.nodes);
+      nodes = postProcess([pair],tr);
+    } else {
+      if (previous) out.push(...postProcess(previous.nodes,previous.exit));
+      nodes = postProcess(nodes,tr);
     }
     previous = {nodes,exit:seq.exit};
   }
-  if (previous) out.push(...previous.nodes);
+  if (previous) out.push(...postProcess(previous.nodes,previous.exit));
   // Overlays paint above both neighboring clips and leave the cut in place.
   for (const {props:overlay,start} of overlays) {
     handleRemotion('Sequence',{...overlay,from:start},runtime,out);
