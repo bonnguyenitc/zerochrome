@@ -516,9 +516,9 @@ check_file_contains "render-distributed surfaces binary error code" "$WORK/log-m
 check_file_contains "render-distributed reports worker exit code" "$WORK/log-mockfail.err" "exited with code 3"
 
 run_script "$WORK/log-false" bash "$DIST" "$FW/scene.rscene" "$FW/out-false" \
-  --chunks 1 --bin /bin/false
-check_rc_nonzero "render-distributed propagates /bin/false failure" "$WORK/log-false"
-check_file_contains "render-distributed reports /bin/false exit code 1" "$WORK/log-false.err" "exited with code 1"
+  --chunks 1 --bin "$(type -P false)"
+check_rc_nonzero "render-distributed propagates false failure" "$WORK/log-false"
+check_file_contains "render-distributed reports exit code 1" "$WORK/log-false.err" "exited with code 1"
 
 run_script "$WORK/log-cat" bash "$DIST" "$FW/scene.rscene" "$FW/out-cat" \
   --chunks 1 --bin /bin/cat

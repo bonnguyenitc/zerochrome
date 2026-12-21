@@ -11,7 +11,7 @@ ZeroChrome compiles to a **`337 KB`** self-hosted `-O3` native Linux ELF (`9.25 
 
 ## Verified Benchmarks (Linux x86-64, 4 Cores)
 
-Reproduce locally with `python3 scripts/run_benchmarks.py` ([`docs/benchmarks/results.json`](docs/benchmarks/results.json)) or watch the 19s 1080p@60fps split-screen race in [`examples/flagship/race_video/zerochrome_race_19s.mp4`](examples/flagship/race_video/zerochrome_race_19s.mp4).
+See the [recorded results](docs/benchmarks/results.json) or watch the [19-second split-screen race](examples/flagship/race_video/zerochrome_race_19s.mp4). The [benchmark script](scripts/run_benchmarks.py) combines live measurements with recorded baselines. A full run requires Stage 0, the O3 engine and P1 harness, the WASM player, and the original flagship asset tree, including sprites and a WAV score that are absent from this checkout.
 
 | Metric | Official Remotion `4.0.550` | ZeroChrome `-O3` | Delta |
 | :--- | ---: | ---: | ---: |
@@ -60,12 +60,18 @@ packages/cli/bin/remotion-rattle render examples/flagship/ChromiumKillerShowcase
 # Render with Vulkan WGSL GPU compositor or launch Studio v6
 packages/cli/bin/remotion-rattle render examples/flagship/ChromiumKillerShowcase.tsx out_gpu.mp4 --comp ChromiumKillerShowcase --gpu
 ./studio/server.py --port 8765
+```
 
-# Run live benchmarks & regenerate charts
-python3 scripts/run_benchmarks.py
+## Checks without a native build
 
-# Run benchmark frame-parity regression tests (safe under -O / PYTHONOPTIMIZE=1)
-python3 scripts/test_run_benchmarks.py
+Run `./scripts/check-portable.sh` with Bash, Python 3, FFmpeg (libx264 and AAC) and FFprobe. The CLI tests use a mock engine and real media tools. The script also checks the composition registry and runs synthetic frame-parity tests with and without Python optimization. Install `jsonschema` to enable the optional schema validation.
+
+```bash
+# Validate the TSX fixture compositions after npm ci --prefix tools/tsx_compiler
+npm run validate --prefix tools/tsx_compiler
+
+# Exercise distributed rendering, resume and fault handling on GNU/Linux
+bash tests/p0/scripts/run-tests.sh
 ```
 
 ---
