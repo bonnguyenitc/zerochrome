@@ -858,7 +858,7 @@ export function layoutHostTree(hostNodes, opts) {
         const corners = [[x,y],[x+w,y],[x+w,y+h],[x,y+h]].map(([px,py]) => matApply(M, px, py));
         const canvas = { x: 0, y: 0, w: width, h: height };
         const parent = clipStack.at(-1);
-        clipConvexLayers(ops, first, corners, parent ? intersectRect(parent, canvas) : canvas, parent, assets);
+        clipConvexLayers(ops, first, corners, parent ? intersectRect(parent, canvas) : canvas, parent, assets, fonts);
       }
     }
     else if (node.kind === 'native') emitNative(node, geom, alphaMul);
@@ -887,8 +887,8 @@ export function layoutHostTree(hostNodes, opts) {
       const bounds = parent ? intersectRect(canvas,parent) : canvas;
       if (radial) {
         const center = matApply(M,node.x+radial.width/2,node.y+radial.height/2);
-        clipRadialLayers(ops,firstLayer,radial,M,center,bounds,parent,assets);
-      } else clipConvexLayers(ops,firstLayer,polygon,bounds,parent,assets);
+        clipRadialLayers(ops,firstLayer,radial,M,center,bounds,parent,assets,fonts);
+      } else clipConvexLayers(ops,firstLayer,polygon,bounds,parent,assets,fonts);
     } else if (wipe) {
       clipStack.pop();
       ops.push(clipStack.length ? {type:'clip',...clipStack.at(-1)} : {type:'unclip'});

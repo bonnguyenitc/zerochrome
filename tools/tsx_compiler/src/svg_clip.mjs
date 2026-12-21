@@ -1,7 +1,7 @@
 // Rattle clips to one rectangle at a time. Intersect scanlines of a convex
 // viewport with nested native clips, preserving layer order and restoring the
 // parent clip. Used by transformed SVG viewports and non-rectangular wipes.
-export function clipConvexLayers(ops, first, corners, bounds, parentClip, assets) {
+export function clipConvexLayers(ops, first, corners, bounds, parentClip, assets, fonts) {
   const layers = ops.splice(first);
   if (!layers.length || bounds.w <= 0 || bounds.h <= 0) return;
   const ys = corners.map(([, y]) => y);
@@ -21,13 +21,32 @@ export function clipConvexLayers(ops, first, corners, bounds, parentClip, assets
     const right = Math.min(bounds.x + bounds.w, Math.ceil(Math.max(...hits) - 0.5));
     rows.push(right > left ? [{left, right}] : []);
   }
-  emitRows(ops,layers,rows,top,bounds,parentClip,assets,true);
+  emitRows(ops,layers,rows,top,bounds,parentClip,assets,fonts,true);
 }
 
-function emitRows(ops,layers,rows,top,bounds,parentClip,assets,convex) {
+// Skip scanlines that cannot intersect a glyph. Leave extra space for
+// vector strokes, the built-in shadow and Skia's text baseline. The TTF
+// renderer rejects clips outside the face's ascent and descent envelope.
+function textRows(op,fonts) {
+  if (!Number.isInteger(op.y) || !Number.isInteger(op.sizePx) || op.sizePx<1) return null;
+  const pad = Math.ceil(op.sizePx/4)+4;
+  if (op.type==='text') return [op.y-pad,op.y+op.sizePx+pad];
+  if (op.type!=='ttftext' || !fonts?.enabled) return null;
+  const face = [fonts.sans,fonts.sansBold,fonts.mono,fonts.monoBold].find(f=>f?.id===op.fontId);
+  if (!face) return null;
+  const height = face.ascentPx(op.sizePx)+face.descentPx(op.sizePx);
+  return [op.y-pad,op.y+Math.max(height,op.sizePx)+pad+8];
+}
+
+function emitRows(ops,layers,rows,top,bounds,parentClip,assets,fonts,convex) {
   const bottom = top+rows.length;
   let active = bounds;
   const contains = (row, x, right) => row?.length===1 && row[0].left<=x && row[0].right>=right;
+  if (convex && contains(rows[bounds.y-top],bounds.x,bounds.x+bounds.w) &&
+      contains(rows[bounds.y+bounds.h-1-top],bounds.x,bounds.x+bounds.w)) {
+    for (const op of layers) ops.push(op);
+    return;
+  }
   for (const op of layers) {
     // Nested CLIP commands already represent the intersection of their
     // ancestor boxes. Reapply that constraint when slicing each primitive.
@@ -40,13 +59,15 @@ function emitRows(ops,layers,rows,top,bounds,parentClip,assets,convex) {
       continue;
     }
     const rect = op.type === 'rect' && !op.radius;
-    const dot = op.type === 'circle';
+    const dot = op.type==='circle';
+    const radius = op.r;
+    const text = op.type==='text' || op.type==='ttftext' ? textRows(op,fonts) : null;
     const image = op.type==='img' || op.type==='imgmask';
     const box = op.type==='rect' || image;
-    const x0 = box ? op.x : dot ? op.cx - op.r : bounds.x;
-    const x1 = box ? op.x + op.w : dot ? op.cx + op.r + 1 : bounds.x + bounds.w;
-    const y0 = box ? op.y : dot ? op.cy - op.r : bounds.y;
-    const y1 = box ? op.y + op.h : dot ? op.cy + op.r + 1 : bounds.y + bounds.h;
+    const x0 = box ? op.x : dot ? op.cx-radius : bounds.x;
+    const x1 = box ? op.x+op.w : dot ? op.cx+radius+1 : bounds.x+bounds.w;
+    const y0 = box ? op.y : dot ? op.cy-radius : text ? text[0] : bounds.y;
+    const y1 = box ? op.y+op.h : dot ? op.cy+radius+1 : text ? text[1] : bounds.y+bounds.h;
     if (convex && (box || dot) && active.x<=x0 && active.y<=y0 && active.x+active.w>=x1 && active.y+active.h>=y1 &&
         contains(rows[y0 - top], x0, x1) && contains(rows[y1 - 1 - top], x0, x1)) {
       ops.push(op);
@@ -81,7 +102,7 @@ function emitRows(ops,layers,rows,top,bounds,parentClip,assets,convex) {
 // Intersect a horizontal pixel row with the transformed circle. A clock wipe
 // wider than half a turn can have two visible intervals on one scanline.
 // Splitting at the hands keeps work proportional to height, even at 4K.
-export function clipRadialLayers(ops,first,radial,m,[cx,cy],bounds,parentClip,assets) {
+export function clipRadialLayers(ops,first,radial,m,[cx,cy],bounds,parentClip,assets,fonts) {
   const layers = ops.splice(first);
   const p = Math.min(1,Math.max(0,radial.progress));
   const {a,b,c,d} = m;
@@ -131,5 +152,5 @@ export function clipRadialLayers(ops,first,radial,m,[cx,cy],bounds,parentClip,as
       else spans.push({left:x0,right:x1});
     }
   }
-  emitRows(ops,layers,rows,top,bounds,parentClip,assets,!clock || p<=0.5 || p===1);
+  emitRows(ops,layers,rows,top,bounds,parentClip,assets,fonts,!clock || p<=0.5 || p===1);
 }

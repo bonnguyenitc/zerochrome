@@ -354,6 +354,21 @@ for (const kind of ['clockWipe','iris']) {
   });
 }
 
+test('a 4K reveal only repeats a label across the rows that could contain ink',()=>{
+  const bounds={x:0,y:0,w:3840,h:2160};
+  const text={type:'text',text:'Label',y:690,cx:1920,sizePx:24};
+  const ops=[text];
+  const radial={kind:'iris',progress:0.52,width:3840,height:2160};
+  const matrix={a:1,b:0,c:0,d:1};
+  clipRadialLayers(ops,0,radial,matrix,[1920,1080],bounds);
+  const copies = ops.filter(op=>op.type==='text').length;
+  assert.ok(copies>0 && copies<=50,'unexpected directive count '+copies);
+  assert.equal(ops.at(-1).type,'unclip');
+  const full = [text];
+  clipRadialLayers(full,0,{...radial,progress:1},matrix,[1920,1080],bounds);
+  assert.deepEqual(full,[text]);
+});
+
 test('rotated and skewed clock sectors retain disconnected spans and the parent clip',()=>{
   const m={a:0.7,b:0.85,c:-0.8,d:0.4};
   const det = m.a*m.d-m.b*m.c;

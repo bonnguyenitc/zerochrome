@@ -114,6 +114,7 @@ npm ci --prefix preview
 node cli.mjs preview fixtures/Signal.tsx --comp Signal --out out/trace.png --frame 30
 node cli.mjs preview fixtures/Signal.tsx --comp Signal --out out/signal.mp4
 node cli.mjs preview fixtures/Signal.tsx --comp Signal --out out/reply.webm --frames 30-60 --muted
+node cli.mjs preview fixtures/Aperture.tsx --comp Aperture --out out/aperture.mp4
 npm test --prefix preview
 ```
 
@@ -136,10 +137,13 @@ select matching TTF files across machines.
 The preview rejects native `noise` and `mesh3d` operations and decoded images
 larger than 256 MiB. Native `still` and `render` commands remain unchanged.
 
+[Aperture.tsx](fixtures/Aperture.tsx) animates three dials. At frame 54 a
+clock wipe starts. At frame 108 an iris opens. Each reveal takes 18 frames.
+
 The preview tests compare Remotion's canvas presentations with compiled frames
-for fades, all four slide directions and all eight wipe directions. They check
+for fades, clock wipes, irises, four slide directions and eight wipe directions. They check
 nine points per transition, allowing two levels per color channel and excluding
-partially covered wipe edges. Each frame must include at least 97% of its pixels.
+partially covered clip edges. Each frame must include at least 97% of its pixels.
 These two-color scenes isolate coverage and timing. They do not establish
 pixel equality for arbitrary overlapping layers, text or native rendering.
 
