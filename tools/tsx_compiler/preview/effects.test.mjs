@@ -48,6 +48,21 @@ test('captures flow in flex rows and size their contents independently of displa
   assert.deepEqual(at(frame,50,6),[25,133,105,255]);
 });
 
+test('Interactive crop follows a forwarded style, keeps the surrounding layer visible and observes timing',t=>{
+  const {pixels}=fixture(t,`
+    const Box=R.Interactive.create({Component:({style})=>
+      <R.Interactive.Div style={{...style,width:64,height:48,backgroundColor:'#46bb71'}}>A</R.Interactive.Div>});
+    const Scene=()=> <AbsoluteFill style={{backgroundColor:'#05315e'}}>
+      <Box from={2} durationInFrames={3} cropLeft={0.5} cropBottom={0.25}/>
+    </AbsoluteFill>;`);
+  assert.deepEqual(at(pixels(1),48,21),[5,49,94,255]);
+  const frame=pixels(2);
+  assert.deepEqual(at(frame,31,21),[5,49,94,255]);
+  assert.deepEqual(at(frame,32,21),[70,187,113,255]);
+  assert.deepEqual(at(frame,50,36),[5,49,94,255]);
+  assert.deepEqual(at(pixels(5),48,21),[5,49,94,255]);
+});
+
 test('drawing a source rectangle at a destination point keeps its size',t=>{
   const {pixels}=fixture(t,`
     const Scene=()=> <HtmlInCanvas width={96} height={64}

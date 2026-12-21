@@ -306,7 +306,7 @@ function framePath(video, index) {
 function buildLayoutNode(hostEl, inheritedText, ctx) {
   const { assets, fonts, warn, canvasWidth, canvasHeight } = ctx;
   const tag = hostEl.tag;
-  const props = hostEl.props || {};
+  let props = hostEl.props || {};
 
   if (tag === '#text') {
     const t = String(hostEl.text ?? '');
@@ -321,6 +321,7 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
   }
   const style = resolveStyle(props, warn);
   if (style.display === 'none') return null;
+  if (style.insetCrop) props={...props,...style.insetCrop};
   if (props.effects!=null) enabledEffects(props.effects);
   const textStyle = getInheritedText(inheritedText, style);
 
@@ -331,8 +332,8 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
   if (tag === 'img') {
     const src = props.src ?? props.path ?? '';
     const image = assets.resolveImage(src);
-    let w = style.width;
-    let h = style.height;
+    let w = style.width ?? parseLength(props.width);
+    let h = style.height ?? parseLength(props.height);
     if (image) {
       if (w === undefined && h === undefined) {
         w = image.width;
@@ -421,7 +422,7 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
       // Keep the clipping layer when the presentation contains a raw string.
       return {kind:'element',tag,props,style,children:[makeTextLeaf(rawText,textStyle,{},fonts)],yoga:null};
     }
-    return makeTextLeaf(rawText, textStyle, style, fonts);
+    return {...makeTextLeaf(rawText,textStyle,style,fonts),tag,props};
   }
 
   const node = { kind: 'element', tag, props, style, children: [], yoga: null };

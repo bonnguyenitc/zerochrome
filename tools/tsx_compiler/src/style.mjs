@@ -200,6 +200,29 @@ function parseTransform(val) {
   return matched && ops.length > 0 ? ops : null;
 }
 
+// Individual CSS transforms have a fixed composition order, independent
+// of the order in which a component builds its style object.
+function individualTransform(name,value) {
+  const parts=String(value).trim().toLowerCase().split(/\s+/);
+  if (name==='rotate' && parts[0]==='z') parts.shift();
+  if (!parts.length || parts.length>(name==='rotate' ? 1 : 2)) return null;
+  const tokens=parts.map(p=>p.match(/^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)([a-z]*|%)$/));
+  if (!tokens.every(t=>t && Number.isFinite(Number(t[1])))) return null;
+  if (name==='translate') {
+    if (!tokens.every(t=>['','px','%','em','rem'].includes(t[2]))) return null;
+    const axis=([,n,u])=>({value:Number(n)*(u.endsWith('em')?16:1),unit:u==='%'?'%':'px'});
+    return {fn:name,x:axis(tokens[0]),y:tokens[1]?axis(tokens[1]):{value:0,unit:'px'}};
+  }
+  if (name==='rotate') {
+    const [,n,u]=tokens[0];
+    const scale={'':1,deg:1,turn:360,rad:180/Math.PI,grad:0.9}[u];
+    return typeof scale==='number'?{fn:name,deg:Number(n)*scale}:null;
+  }
+  if (!tokens.every(t=>t[2]===''||t[2]==='%')) return null;
+  const [x,y=x]=tokens.map(([,n,u])=>Number(n)/(u==='%'?100:1));
+  return {fn:name,x,y};
+}
+
 function parseBorderShorthand(val) {
   const s = String(val).trim();
   const widthMatch = s.match(/([\d.]+)(px)?/);
@@ -432,6 +455,22 @@ function normalizeRaw(raw, warn) {
         else warn?.(`style: unsupported transformOrigin '${val}', using center`);
         break;
       }
+      case 'translate': case 'rotate': case 'scale': {
+        const op=individualTransform(key,val);
+        if (op || val==='none') o[key]=op;
+        else warn?.(`style: unsupported ${key} '${val}'`);
+        break;
+      }
+      case 'clipPath': {
+        // Interactive.create forwards cropping as a four-sided CSS inset.
+        const inset=String(val).match(/^inset\(([^()]+)\)$/);
+        const parts=inset?.[1].trim().split(/\s+/);
+        if (parts?.length===4 && parts.every(p=>/^(?:\d+(?:\.\d*)?|\.\d+)(?:e-\d+)?%$/i.test(p) && Number.isFinite(parseFloat(p)))) {
+          const [cropTop,cropRight,cropBottom,cropLeft]=parts.map(p=>parseFloat(p)/100);
+          o.insetCrop={cropTop,cropRight,cropBottom,cropLeft};
+        }
+        break;
+      }
       case 'transform': {
         const t = parseTransform(val);
         if (t) o.transform = t;
@@ -557,6 +596,8 @@ export function resolveStyle(props, warn) {
     const normInline = normalizeRaw(inline, warn);
     Object.assign(out, normInline);
   }
+  const individual=[out.translate,out.rotate,out.scale].filter(Boolean);
+  if (individual.length) out.transform=[...individual,...(out.transform ?? [])];
   return out;
 }
 

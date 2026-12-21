@@ -22,6 +22,7 @@ import path from 'node:path';
 import {createRequire} from 'node:module';
 import { audioClock } from './media.mjs';
 import { transitionChildren, transitionTimeline } from './transitions.mjs';
+import {createInteractive,croppedStyle,timedLayer} from './interactive.mjs';
 import { describeArtifact, thumbnail } from './artifacts.mjs';
 import {
   remotionVersion,
@@ -111,6 +112,7 @@ export function createRuntime(opts = {}) {
     warnings: [],
     warningsSet: new Set(),
     delays: new Map(),
+    playbackBlocks: new Set(),
     delaySeq: 1,
     contextStacks: new Map(),
     publicDir: opts.publicDir || null,
@@ -118,7 +120,6 @@ export function createRuntime(opts = {}) {
     idCounter: 0,
     registryMode: false,
     registry: [],
-    folderStack: [],
   };
 
   const warn = (msg) => {
@@ -366,6 +367,28 @@ export function createRuntime(opts = {}) {
       isReadOnlyStudio: false, isClientSideRendering: false,
     };
   }
+  // Remotion deliberately skips network prefetches during rendering.
+  function prefetch(src) {
+    const fragment=src.indexOf('#');
+    const url=fragment<0 ? src : src.slice(0,fragment);
+    return {free:()=>{},waitUntilDone:()=>Promise.resolve(url)};
+  }
+  function watchStaticFile() {
+    warn('The watchStaticFile() API is only available while using the Remotion Studio.');
+    return {cancel:()=>{}};
+  }
+  function useBufferState() {
+    ensureHook('useBufferState');
+    // Buffer handles pause a Player. They never hold an offline render
+    // open and cannot cancel an unrelated delayRender() handle.
+    const blocks=state.videoConfig ? state.playbackBlocks : null;
+    return {delayPlayback:()=>{
+      if (!blocks) throw new Error('delayPlayback() requires a Remotion composition or player');
+      const id=Symbol();
+      blocks.add(id);
+      return {unblock:()=>{blocks.delete(id)}};
+    }};
+  }
   function canvasMedia({src, width, height, fit = 'fill', style, className, hidden, effects, effectsOutputSize, onCanvasUpdated, onError,
     cropLeft, cropRight, cropTop, cropBottom, from, durationInFrames, trimBefore, loop,
     loopBehavior = 'loop', playbackRate, freeze}, animated) {
@@ -470,7 +493,7 @@ export function createRuntime(opts = {}) {
     state.registeredRoot = comp;
   }
 
-  function AbsoluteFill(props) {
+  function FillElement(props) {
     const { style, className, children, ...rest } = props || {};
     return createElement(
       'div',
@@ -482,6 +505,7 @@ export function createRuntime(opts = {}) {
       children,
     );
   }
+  const AbsoluteFill=timedLayer(createElement,SequenceMarker,FillElement);
   AbsoluteFill.displayName = 'AbsoluteFill';
 
   // Markers are plain objects consumed by the tree expander.
@@ -495,7 +519,9 @@ export function createRuntime(opts = {}) {
   const Freeze = FreezeMarker;
   const Composition = CompositionMarker;
   const Folder = FolderMarker;
-  const Img = ImgMarker;
+  const FolderContext = createContext({folderName:null,parentName:null});
+  const Interactive = createInteractive(createElement,Sequence,upstream.Interactive);
+  const Img = timedLayer(createElement,Sequence,ImgMarker);
   const Video = VideoMarker;
   const OffthreadVideo = OffthreadVideoMarker;
   const Audio = AudioMarker;
@@ -512,6 +538,16 @@ export function createRuntime(opts = {}) {
 
   const Remotion = {
     VERSION: remotionVersion,
+    Interactive,
+    FolderContext,
+    MediaPlaybackError:upstream.MediaPlaybackError,
+    absoluteFillSchema:upstream.absoluteFillSchema,
+    assertValidInterpolateEasingOption:upstream.assertValidInterpolateEasingOption,
+    assertValidInterpolatePosterizeOption:upstream.assertValidInterpolatePosterizeOption,
+    Experimental:{...upstream.Experimental,useIsPlayer:()=>getRemotionEnvironment().isPlayer},
+    prefetch,
+    watchStaticFile,
+    useBufferState,
     HtmlInCanvas,
     isHtmlInCanvasSupported: upstream.isHtmlInCanvasSupported,
     getHtmlInCanvasUnsupportedMessage: upstream.getHtmlInCanvasUnsupportedMessage,
@@ -674,8 +710,8 @@ function flattenInto(node, runtime, out) {
     out.push(host);
     return;
   }
-  if (type && type.$$contextProvider) {
-    const ctxObj = type.$$contextObj;
+  if (type && (type.$$contextProvider || type.$$context)) {
+    const ctxObj = type.$$contextObj ?? type;
     let stack = state.contextStacks.get(ctxObj);
     if (!stack) {
       stack = [];
@@ -709,15 +745,32 @@ function wrapAbsoluteFill(kids, style, className, runtime) {
   return host;
 }
 
+// Remotion freezes the timeline before deriving the current sequence's
+// local time. A trim, a negative start or a final loop can put a requested
+// freeze outside the root video. Only clamp at the composition boundaries.
+function frozenFrame(frame,state) {
+  const {rate,offset}=state.freezeClock;
+  const start=offset();
+  const position=frame/rate+start;
+  const end=state.videoConfig.durationInFrames-1;
+  if (position<0) return -start*rate || 0;
+  if (position>end) return (end-start)*rate;
+  return frame;
+}
+
 function handleRemotion(kind, props, runtime, out) {
   const { state } = runtime;
   switch (kind) {
     case 'Sequence': {
+      const {cropTop,cropRight,cropBottom,cropLeft}=props;
+      if (props.layout==='none' && [cropTop,cropRight,cropBottom,cropLeft].some(v=>v!==undefined)) {
+        throw new Error('Sequence crop props require layout="absolute-fill"');
+      }
       const parentFrame = state.frameStack[state.frameStack.length - 1];
       const from = props.from ?? 0;
       const duration = props.durationInFrames ?? Infinity;
-      const elapsed = parentFrame - from;
-      if (props.hidden || elapsed < 0) return;
+      const distance = parentFrame - from;
+      if (props.hidden) return;
       const rate = props.playbackRate ?? 1;
       const trim = props.trimBefore ?? 0;
       const frozen = props.freeze != null;
@@ -727,14 +780,24 @@ function handleRemotion(kind, props, runtime, out) {
       }
       if (props.loop && !Number.isFinite(duration)) throw new Error('A looping Sequence needs a finite durationInFrames');
       const period = props.loop ? duration : null;
+      // A fractional parent clock can land a few ulps either side of an
+      // exact cut. Include the start and exclude the end in parent time.
+      const precision = 4*Number.EPSILON*Math.max(Math.abs(from),Math.abs(parentFrame),
+        Math.abs(state.frameStack[0]*state.freezeClock.rate));
+      if (distance < -precision) return;
+      const elapsed = Math.max(0,distance);
       const timing = playbackState(elapsed, rate, period, props.loopBehavior);
-      if (!props.loop && timing.position >= duration) return;
+      if (!props.loop && Number.isFinite(duration)) {
+        const end=playbackDuration(rate,duration,elapsed);
+        const epsilon=Math.min(end/2,precision);
+        if (distance < -epsilon || distance-end >= -epsilon) return;
+      }
       const times = props.__times ?? Infinity;
       const cycle = timing.position - timing.sourceFrame;
       const iteration = period ? Math.round(cycle/period) : 0;
       if (iteration>=times) return;
-      const local = frozen ? props.freeze : trim + timing.sourceFrame;
       const parentTime = state.toCompositionTime;
+      const parentFreezeClock = state.freezeClock;
       const parentEnd = state.clockEnd;
       const parentAudio = state.audioClock;
       const outerConfig = state.localConfig;
@@ -751,21 +814,32 @@ function handleRemotion(kind, props, runtime, out) {
       const inverse = d => playbackDuration(rate, d, window);
       state.clockEnd = () => trim + Math.min(duration, playbackState(window(), rate).position);
       state.audioClock = audioClock(parentAudio, {from, rate, duration, period, trim, times, behavior:props.loopBehavior});
-      state.toCompositionTime = (point) => {
-        const distance = point - trim;
+      const toParent = (point) => {
+        const local = point - trim;
         const offset = period && props.loopBehavior !== 'extend' && cycle > 0
-          ? Math.round(cycle / period) * inverse(period) + inverse(distance)
-          : inverse(cycle + distance);
-        return parentTime(from + offset);
+          ? Math.round(cycle / period) * inverse(period) + inverse(local)
+          : inverse(cycle + local);
+        return from + offset;
+      };
+      state.toCompositionTime = point=>parentTime(toParent(point));
+      // Frozen children inherit a constant clock. The parent's rate curve
+      // still locates markers, but must not be applied to a second freeze.
+      const clockRate=parentFreezeClock.rate*(typeof rate==='number'?rate:1);
+      const toRoot=point=>parentFreezeClock.toRoot(toParent(point));
+      state.freezeClock={
+        rate:clockRate,
+        offset:()=>toRoot(0)-parentFreezeClock.toRoot(0),
+        toRoot:frozen ? point=>point/clockRate : toRoot,
       };
       const kids = [];
-      state.frameStack.push(local);
+      state.frameStack.push(frozen ? frozenFrame(props.freeze,state) : trim+timing.sourceFrame);
       if (frozen) state.freezeDepth++;
       try {
         flattenInto(props.children, runtime, kids);
       } finally {
         if (frozen) state.freezeDepth--;
         state.toCompositionTime = parentTime;
+        state.freezeClock = parentFreezeClock;
         state.clockEnd = parentEnd;
         state.audioClock = parentAudio;
         state.localConfig = outerConfig;
@@ -775,7 +849,12 @@ function handleRemotion(kind, props, runtime, out) {
       if (props.layout === 'none') {
         for (const k of kids) out.push(k);
       } else {
-        out.push(wrapAbsoluteFill(kids, props.style, props.className, runtime));
+        // A Sequence clears AbsoluteFill's column default and uses the CSS
+        // flex row unless a custom style supplies another direction.
+        const style = {flexDirection:'row',...(props.width==null ? {} : {width:props.width}),
+          ...(props.height==null ? {} : {height:props.height}),...props.style};
+        const display=croppedStyle(style,cropTop,cropRight,cropBottom,cropLeft);
+        out.push(wrapAbsoluteFill(kids,display,props.className,runtime));
       }
       return;
     }
@@ -788,11 +867,16 @@ function handleRemotion(kind, props, runtime, out) {
       let active = props.active ?? true;
       if (typeof active === 'function') active = active(current);
       const kids = [];
-      state.frameStack.push(active ? frameToFreeze : current);
-      if (active) state.freezeDepth++;
+      const clock=state.freezeClock;
+      state.frameStack.push(active ? frozenFrame(frameToFreeze,state) : current);
+      if (active) {
+        state.freezeDepth++;
+        state.freezeClock={...clock,toRoot:point=>point/clock.rate};
+      }
       try {
         flattenInto(props.children, runtime, kids);
       } finally {
+        state.freezeClock=clock;
         if (active) state.freezeDepth--;
         state.frameStack.pop();
       }
@@ -847,8 +931,10 @@ function handleRemotion(kind, props, runtime, out) {
     case 'TransitionSeriesOverlay':
       runtime.warn(`<TransitionSeries.${kind.slice('TransitionSeries'.length)}> must be a direct child of <TransitionSeries>`);
       return;
-    case 'Composition':
     case 'Folder':
+      flattenInto(folderProvider(runtime,props),runtime,out);
+      return;
+    case 'Composition':
     case 'Still':
       // Registry-only markers; nothing rendered in frame mode.
       return;
@@ -950,14 +1036,29 @@ function handleTransitionSeries(props, runtime, out) {
 // ---------------------------------------------------------------------------
 // Composition discovery (registry mode)
 // ---------------------------------------------------------------------------
+function folderProvider(runtime,{name,children}) {
+  if (typeof name!=='string' || !name) throw new Error('<Folder> requires a non-empty string `name` prop');
+  const context=runtime.Remotion.FolderContext;
+  const parent=runtime.state.contextStacks.get(context)?.at(-1) ?? context._defaultValue;
+  const parentName=[parent.parentName,parent.folderName].filter(Boolean).join('/') || null;
+  return runtime.React.createElement(context.Provider,{value:{folderName:name,parentName}},children);
+}
+
 export function discoverCompositions(runtime, CandidateRoot) {
   const { state } = runtime;
   state.registry = [];
-  state.folderStack = [];
   state.registryMode = true;
   state.videoConfig = null;
   state.frameStack = [0];
   state.contextStacks.clear();
+
+  // Read the actual provider, including a user-supplied FolderContext.
+  const folderMetadata = ()=>{
+    const current=state.contextStacks.get(runtime.Remotion.FolderContext)?.at(-1);
+    const folders=current?.parentName ? current.parentName.split('/') : [];
+    if (current?.folderName) folders.push(current.folderName);
+    return {folder:folders.join('/'),folders};
+  };
 
   const addComposition = (props) => {
     const id = props.id;
@@ -984,8 +1085,7 @@ export function discoverCompositions(runtime, CandidateRoot) {
       durationInFrames,
       defaultProps: props.defaultProps || {},
       component: props.component,
-      folder: state.folderStack.join('/'),
-      folders: state.folderStack.slice(),
+      ...folderMetadata(),
       schema: props.schema || null,
       calculateMetadata: typeof props.calculateMetadata === 'function' ? props.calculateMetadata : null,
       isStill: false,
@@ -1016,8 +1116,7 @@ export function discoverCompositions(runtime, CandidateRoot) {
       durationInFrames: 1,
       defaultProps: props.defaultProps || {},
       component: props.component,
-      folder: state.folderStack.join('/'),
-      folders: state.folderStack.slice(),
+      ...folderMetadata(),
       schema: props.schema || null,
       calculateMetadata: typeof props.calculateMetadata === 'function' ? props.calculateMetadata : null,
       isStill: true,
@@ -1047,18 +1146,17 @@ export function discoverCompositions(runtime, CandidateRoot) {
         return;
       }
       if (type && type.$$remotion === 'Folder') {
-        const name = props.name;
-        if (typeof name !== 'string' || !name) throw new Error('<Folder> requires a non-empty string `name` prop');
-        state.folderStack.push(name);
-        try {
-          walk(props.children);
-        } finally {
-          state.folderStack.pop();
-        }
+        walk(folderProvider(runtime,props));
         return;
       }
-      if (type && type.$$contextProvider) {
-        const ctxObj = type.$$contextObj;
+      if (type && type.$$contextConsumer) {
+        const ctx=type.$$contextObj;
+        const stack=state.contextStacks.get(ctx);
+        if (typeof props.children==='function') walk(props.children(stack?.length ? stack.at(-1) : ctx._defaultValue));
+        return;
+      }
+      if (type && (type.$$contextProvider || type.$$context)) {
+        const ctxObj = type.$$contextObj ?? type;
         let stack = state.contextStacks.get(ctxObj);
         if (!stack) {
           stack = [];
@@ -1105,13 +1203,16 @@ export function discoverCompositions(runtime, CandidateRoot) {
     }
   };
 
-  if (CandidateRoot) {
-    const rootEl = typeof CandidateRoot === 'function' || CandidateRoot.$$forwardRef
-      ? runtime.React.createElement(CandidateRoot, {})
-      : CandidateRoot;
-    walk(rootEl);
+  try {
+    if (CandidateRoot) {
+      const rootEl = typeof CandidateRoot === 'function' || CandidateRoot.$$forwardRef
+        ? runtime.React.createElement(CandidateRoot, {})
+        : CandidateRoot;
+      walk(rootEl);
+    }
+  } finally {
+    state.registryMode = false;
   }
-  state.registryMode = false;
 
   // Duplicate id check
   const seen = new Set();
@@ -1140,6 +1241,7 @@ function expandForFrame(runtime, comp, frame, inputProps) {
     props: mergedProps,
   };
   state.frameStack = [frame];
+  state.freezeClock={rate:1,offset:()=>0,toRoot:point=>point};
   state.clockEnd = () => comp.durationInFrames;
   state.audioClock = () => [{from:0, end:1, source:frame, rate:1}];
   state.localConfig = null;
@@ -1149,7 +1251,13 @@ function expandForFrame(runtime, comp, frame, inputProps) {
   state.artifacts = [];
   state.inputProps = mergedProps;
   state.delays.clear();
+  state.playbackBlocks=new Set();
   state.contextStacks.clear();
+  if (comp.folders?.length) {
+    state.contextStacks.set(runtime.Remotion.FolderContext,[{
+      folderName:comp.folders.at(-1),parentName:comp.folders.slice(0,-1).join('/') || null,
+    }]);
+  }
   state.idCounter = 0;
   state.warnings = [];
   state.warningsSet.clear();
