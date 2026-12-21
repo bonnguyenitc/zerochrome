@@ -84,9 +84,36 @@ def cpu_model() -> str:
 # 1. LIVE BENCHMARKS
 # =============================================================================
 
+def require_parity(
+    reference: bytes,
+    candidate: bytes,
+    label: str,
+    expected_size: int | None = None,
+) -> None:
+    """Require non-empty, bit-exact frame parity regardless of python -O.
+
+    Raises ValueError instead of using ``assert`` so ``-O`` / ``PYTHONOPTIMIZE=1``
+    cannot strip verification while ``bit_exact`` rows are still recorded.
+    """
+    if not reference or not candidate:
+        raise ValueError(f"{label} produced an empty frame")
+    if reference != candidate:
+        raise ValueError(f"{label} produced different frames")
+    if expected_size is not None and len(reference) != expected_size:
+        raise ValueError(
+            f"{label} produced {len(reference)} bytes, expected {expected_size}"
+        )
+
+
 def bench_per_scene() -> list[dict]:
     print("[1/5] Benchmarking 8 signature Eleven v3 scenes (Stage 0 vs -O3, bit-exact parity)...")
     scene = ELEVEN_RSCENE.read_text()
+    expected_size = None
+    for line in scene.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] == "CONFIG":
+            expected_size = int(parts[1]) * int(parts[2]) * 3
+            break
     labels = [
         (15, "Hook Typography (f15)"),
         (120, "V3 Crimson-Cyan Mesh (f120)"),
@@ -108,7 +135,7 @@ def bench_per_scene() -> list[dict]:
         p1 = subprocess.run([str(BIN_O3), "--asset-root", str(FLAGSHIP_DIR)], input=payload, capture_output=True, check=True)
         ms1 = (time.perf_counter() - t1) * 1000.0
 
-        assert p0.stdout == p1.stdout, f"Bit-exact parity mismatch on frame {f}!"
+        require_parity(p0.stdout, p1.stdout, f"{name} (frame {f})", expected_size)
         sha = hashlib.sha256(p1.stdout).hexdigest()[:16]
         row = {
             "frame": f,
@@ -141,14 +168,14 @@ def bench_resolutions() -> list[dict]:
         ).encode()
         s0_runs, o3_runs = [], []
         sha = ""
-        for _ in range(5):
+        for run_idx in range(5):
             t0 = time.perf_counter()
             p0 = subprocess.run([str(BIN_S0), "--asset-root", "/tmp"], input=rscene, capture_output=True, check=True)
             s0_runs.append((time.perf_counter() - t0) * 1000.0)
             t1 = time.perf_counter()
             p1 = subprocess.run([str(BIN_O3), "--asset-root", "/tmp"], input=rscene, capture_output=True, check=True)
             o3_runs.append((time.perf_counter() - t1) * 1000.0)
-            assert p0.stdout == p1.stdout, f"Resolution parity mismatch on {title}"
+            require_parity(p0.stdout, p1.stdout, f"{title} (run {run_idx + 1})", w * h * 3)
             sha = hashlib.sha256(p1.stdout).hexdigest()[:16]
         m0 = statistics.median(s0_runs)
         m1 = statistics.median(o3_runs)
