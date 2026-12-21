@@ -13,6 +13,9 @@ const upstream = require('remotion');
 const runtime = createRuntime().Remotion;
 const names = Object.keys(upstream).sort();
 const missing = names.filter(name => runtime[name] === undefined);
+const tags = Object.keys(upstream.Interactive).filter(name=>/^[A-Z]/.test(name)).sort();
+const interactive = {upstream:tags.length,
+  missing:tags.filter(name=>typeof runtime.Interactive?.[name]!=='function')};
 const pinned = require('../package.json').dependencies;
 const packages = Object.keys(pinned).filter(name => name === 'remotion' || name.startsWith('@remotion/'));
 const mismatched = packages.filter(name => pinned[name] !== upstream.VERSION
@@ -52,6 +55,9 @@ const report = {
   coreExports: names.length,
   namesPresent: names.length - missing.length,
   missing,
+  interactive,
+  renderModeOnly:['Interactive','prefetch','useBufferState','watchStaticFile','Experimental.useIsPlayer'],
+  removedUpstream:['Experimental.Clipper','Experimental.Null'],
   presentations,
   effects,
   mismatched,

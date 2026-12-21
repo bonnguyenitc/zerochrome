@@ -87,6 +87,8 @@ node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
   Run the report in the environment you render in.
   Add `-- --latest` to check the npm registry for a newer release without installing it.
   A matching export name alone says nothing about visual accuracy or supported props.
+  `interactive` counts HTML and SVG elements. See `renderModeOnly` for APIs
+  whose Studio or Player behavior is unavailable in an offline render.
 * After installing `preview`, run `npm run check:remotion` for the compiler,
   preview and offline compatibility checks together. Append `-- --latest` to
   also check the registry. The preview suite uses Python 3 for a unified CLI test
@@ -114,6 +116,7 @@ node cli.mjs ir fixtures/Signal.tsx --comp Signal --frame 30 --rscene
 | [Marker](https://www.remotion.dev/docs/marker) | Metadata only. The `markers` command expands every frame to find conditional markers, combines identical records and sorts by composition frame. This does not create a Studio UI. |
 | [Artifact](https://www.remotion.dev/docs/artifact) | Emit text, bytes or a thumbnail from a specific frame. See [how to export files](#export-files-with-a-render). |
 | [TransitionSeries](https://www.remotion.dev/docs/transitions/transitionseries) | Overlaps, edge transitions, overlays and [progress hooks](https://www.remotion.dev/docs/transitions/use-transition-progress). Timing and local frame values are compared against Remotion in `test:parity`. |
+| [Interactive](https://www.remotion.dev/docs/interactive) | Render the 35 HTML and SVG elements and [custom timed components](#timed-components). Studio controls and source editing are unavailable. |
 | Rendering context | `getStaticFiles()` snapshots local files once per session. `getRemotionEnvironment()` and `useRemotionEnvironment()` report rendering. `useDelayRender()` uses the compiler barrier. `useCurrentScale()` and `usePixelDensity()` return 1 at logical resolution. |
 
 Tier A does not emulate the browser, the Studio editor or the full effects API.
@@ -330,8 +333,10 @@ Supported entry idioms:
 
 1. **Standard Remotion Root** — `registerRoot(Root)` or `export const Root`, where `Root`
    returns `<Composition id component width height fps durationInFrames defaultProps/>`,
-   optionally nested in `<Folder name="...">` (nested folders supported; every composition
-   is listed with its `folder` path).
+   optionally nested in [Folders](https://www.remotion.dev/docs/folder).
+   Each composition lists its `folder` path. Read `FolderContext` during
+   discovery and rendering for the current `folderName` and its slash-separated
+   `parentName`. Both are `null` at the root.
 2. **Config object** — default/named export `{ id, component, width, height, fps,
    durationInFrames, defaultProps }` (or an array of them / `export const compositions = [...]`).
 
@@ -366,17 +371,20 @@ Remotion components (nested frame stack):
   the source clock, `durationInFrames` limits the source range, `trimBefore` offsets
   the local frame, `loop` repeats the selected range and `freeze` pins child time.
   Negative `from` works (`local = frame - from`), so a sequence can start pre-rolled.
-  The default wrapper is an `AbsoluteFill`. `useVideoConfig()` reflects the local
+  The default wrapper is a full-size flex row. `useVideoConfig()` reflects the local
   duration and any width and height overrides. `<Track>` defaults to no wrapper.
 * `<Series.Sequence durationInFrames offset>` starts after the preceding clip's
   playback duration plus the offset. A negative offset can overlap two clips.
 * `<Loop durationInFrames times>` repeats the source clock for the requested number
   of passes. `Loop.useLoop()` returns the innermost loop's zero-based iteration
   and duration, or `null` outside a loop.
-* `<Freeze frame active={true|fn}>` — pushes exactly `frame` as the current frame for its
-  children (independent of an enclosing Sequence, matching Remotion's context math).
-* `<AbsoluteFill>` — absolute-fill flex column div with style/className merge.
-* `<Img src style>` — asset resolved to lossless RGBA `.qoi` (converted via ffprobe/ffmpeg +
+* `<Freeze frame active={true|fn}>` pins the local clock when active. The
+  requested frame is clamped on the composition timeline before converting
+  back to sequence time. Negative starts and trims can change the result.
+* [AbsoluteFill](https://www.remotion.dev/docs/absolute-fill) is a timed,
+  full-size flex column. It merges `style` and `className`.
+* `<Img src style>` accepts timing, width and height props. The asset
+  resolves to lossless RGBA `.qoi` (converted via ffprobe/ffmpeg +
   JS QOI encoder) and drawn with `IMG` / `IMG_MASK` (rounded/circle mask) / `SPRITE`
   (rotation & scale from `transform`).
 * `<CanvasImage>` decodes one frame. `<AnimatedImage>` selects the nearest
@@ -410,15 +418,62 @@ Remotion components (nested frame stack):
 * Local files only. Streams, pitch preservation at changed speeds
   and custom pitch are unsupported. Large clips require
   enough free space in the cache for all decoded frames.
-* `staticFile(name)` resolves `<entryDir>/public/<name>`; `getInputProps()` returns
+* `staticFile(name)` resolves `<entryDir>/public/<name>`. `getInputProps()` returns
   `defaultProps` merged with `--props` overrides.
+* [prefetch](https://www.remotion.dev/docs/prefetch) returns the source without
+  its fragment from `waitUntilDone()` and performs no network I/O in render mode.
+  [watchStaticFile](https://www.remotion.dev/docs/watchstaticfile) reports a
+  Studio-only warning and returns a cancellable handle. [useBufferState](https://www.remotion.dev/docs/use-buffer-state)
+  issues independent playback handles. Only `delayRender()` can stall an export.
+* `MediaPlaybackError`, `absoluteFillSchema` and the two interpolation option
+  validators come from the installed release. `Experimental.useIsPlayer()` returns
+  false. Remotion's retired `Experimental.Clipper` and `Experimental.Null`
+  throw their upstream removal errors.
 * `delayRender()` / `continueRender()` / `cancelRender()` — synchronous barrier: pending
   handles after tree expansion throw a clear error; `cancelRender` throws immediately.
 * Extension tags (Rattle-native, exported from `"remotion"` shim): `<Star>`, `<Glow>`,
   `<Noise>`, `<Mesh3D>` map directly to `STAR`, `GLOW`, `NOISE`, `MESH3D` directives.
   (`<Star>` rotation speed is not animated in the static per-frame model.)
 
-Extended Remotion ecosystem surface (resolved by the loader, zero browser):
+### Timed components
+
+Use the same timing props on `AbsoluteFill`, `Img`, `Interactive` elements
+and components built with [Interactive.create](https://www.remotion.dev/docs/interactive-create).
+Timing applies to the whole subtree. This progress bar appears at frame 12
+and reaches its final width at frame 41.
+
+```tsx
+import {AbsoluteFill, Interactive, useCurrentFrame} from 'remotion';
+
+const Progress = Interactive.create({
+  Component: () => (
+    <Interactive.Div style={{
+      backgroundColor: '#4bd6aa', height: 14, width: 8 * (useCurrentFrame() + 1),
+    }} />
+  ),
+});
+
+export const Scene = () => (
+  <AbsoluteFill style={{backgroundColor: '#122022'}}>
+    <Progress from={12} durationInFrames={30} />
+  </AbsoluteFill>
+);
+```
+
+The default layout forwards dimensions and style to the child. With
+`layout: 'absolute-fill'` the sequence owns the box and its dimensions
+appear in `useVideoConfig()`. The legacy `Interactive.withSchema()`
+adds timing only with `wrapInSequence: true`. Crop props become a CSS
+inset on the forwarded style. For cropping, install the preview bindings,
+use an axis-aligned box and apply the style to a Tier A layout element.
+SVG descendants share the surrounding SVG viewport.
+
+The parity suite compares the hooks and visibility of 3,000 seeded nested
+timelines at 16 frames each against React server rendering with the installed
+Remotion package. It includes speed ramps, loops, trims, negative starts and
+freezes. The visual output still follows the Tier A layout and SVG limits.
+
+### Extended Remotion ecosystem
 
 * **`calculateMetadata`** on `<Composition>` (sync or async): after `defaultProps` +
   `--props` are merged (and schema-validated), `await calculateMetadata({ props, defaultProps })`
@@ -518,8 +573,11 @@ Pure-whitespace text nodes between elements are dropped.
 * **Shadows**: approximated with a translucent rounded rect behind the box.
 * **Borders**: uniform rounded borders are emulated as outer border-coloured shape + inner
   background/parent-bg shape; non-uniform widths use edge rects.
-* **Transforms**: `translate(X/Y/%)`, `scale(X/Y)`, `rotate(deg/rad/turn)` composed as 2D
-  affine matrices. Children inherit the accumulated matrix. Scale and rotation
+* **Transforms** use 2D affine matrices. The individual `translate`, `rotate`
+  and `scale` styles apply in that order, followed by the `transform` list.
+  Percentages work for translation and scale. Angles support degrees,
+  radians, gradians and turns in the individual rotate property.
+  Children inherit the accumulated matrix. Scale and rotation
   use the element center by default. Set `transformOrigin` with keywords,
   percentages or pixel offsets such as `'bottom left'`, `'25% 80%'` or `'40px 32px'`.
   A third length has no effect on 2D transforms. Unsupported origins warn and use the center.

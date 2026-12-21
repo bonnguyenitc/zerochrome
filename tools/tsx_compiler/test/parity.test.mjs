@@ -72,6 +72,8 @@ test('the offline compatibility report accounts for every transition exactly onc
   assert.equal(report.reference,upstream.VERSION);
   assert.deepEqual(report.mismatched,[]);
   assert.equal(report.namesPresent+report.missing.length,Object.keys(upstream).length);
+  assert.deepEqual(report.interactive,{upstream:35,missing:[]});
+  assert.ok(report.renderModeOnly.includes('Interactive'));
   const effects = effectPackage();
   const available = Boolean(effects && canvasAvailable() && shaderAvailable());
   assert.deepEqual(report.effects,{
