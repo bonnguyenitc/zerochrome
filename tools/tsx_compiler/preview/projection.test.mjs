@@ -201,7 +201,7 @@ test('face textures stay local when moved offscreen, clipped by a parent, or sca
     import {TransitionSeries as S,linearTiming} from '@remotion/transitions';
     import {flip} from '@remotion/transitions/flip';
     const Scene=()=>{
-      const {left=0,clip=false,scale=1,w=96,h=64,perspective=100,direction='from-left'}=getInputProps();
+      const {left=0,clip=false,scale=1,w=96,h=64,perspective=100,direction='from-left',innerExitStyle}=getInputProps();
       return <div style={{position:'absolute',width:clip?34:96,height:64,overflow:clip?'hidden':'visible'}}>
         <div style={{position:'absolute',left,top:0,width:w,height:h,transform:'scale('+scale+')',transformOrigin:'left top'}}>
           <S>
@@ -211,7 +211,7 @@ test('face textures stay local when moved offscreen, clipped by a parent, or sca
                 <div style={{position:'absolute',right:0,top:0,width:'25%',height:'100%',backgroundColor:'#00ff00'}}/>
               </AbsoluteFill>
             </S.Sequence>
-            <S.Transition timing={linearTiming({durationInFrames:8})} presentation={flip({direction,perspective})}/>
+            <S.Transition timing={linearTiming({durationInFrames:8})} presentation={flip({direction,perspective,innerExitStyle})}/>
             <S.Sequence durationInFrames={12}><AbsoluteFill style={{backgroundColor:'#ffffff'}}/></S.Sequence>
           </S>
         </div>
@@ -223,6 +223,9 @@ test('face textures stay local when moved offscreen, clipped by a parent, or sca
   const frame=props=>Buffer.from(paint(session.renderSceneIR(7,'Parent',props,{inlinePlanes:true})).data());
   const row=(image,y,x,len)=>image.subarray((y*width+x)*4,(y*width+x+len)*4);
   const full=frame({});
+  const relative=frame({innerExitStyle:{position:'relative',left:8,top:5}});
+  assert.deepEqual(relative,frame({left:8,innerExitStyle:{position:'relative',top:5}}));
+  assert.deepEqual(row(relative,37,8,88),row(full,32,0,88));
   const shifted=frame({left:-24});
   const clipped=frame({left:-24,clip:true});
   let green=0,hidden=0;

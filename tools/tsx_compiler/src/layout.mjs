@@ -814,7 +814,10 @@ export function layoutHostTree(hostNodes, opts) {
         if (source.width*source.height>16*1024*1024) throw new Error('3D source layer exceeds 16 megapixels');
         // Paint the entire unscaled face in its own coordinates. Ancestor clips
         // stay active on the destination, even when the face starts offscreen.
-        emitNode({...node,tag:'div'},{...IDENTITY,e:-node.x,f:-node.y},inheritedAlpha,bgCtx,source);
+        // Placement is already in geom.bbox. Keep decoration and clipping,
+        // but do not apply the same offset or transform in the local surface.
+        const local = {...node,tag:'div',style:{...style,transform:null,position:'static',left:0,top:0}};
+        emitNode(local,{...IDENTITY,e:-node.x,f:-node.y},inheritedAlpha,bgCtx,source);
         const vertical = face.direction==='from-top' || face.direction==='from-bottom';
         const perspective = face.perspective * (vertical ? M.d : M.a);
         const origin = style.transformOrigin;
