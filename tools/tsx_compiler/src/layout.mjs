@@ -14,7 +14,7 @@ import { wipePolygon } from './transitions.mjs';
 import { paintLayer, projectLayers } from './project.mjs';
 import { drawShader } from '../shaders/webgl.mjs';
 import { enabledEffects } from '../shaders/effects.mjs';
-import { effectLayer } from './effect_layers.mjs';
+import { effectLayer, needsEffectLayer } from './effect_layers.mjs';
 import { animatedImageIndex, mediaTime, videoIndex } from './media.mjs';
 import { audioFrame } from './audio_timeline.mjs';
 import {
@@ -660,7 +660,7 @@ export function layoutHostTree(hostNodes, opts) {
   for (const n of topNodes) {
     const s = n.style || {};
     const y = n.yoga;
-    if (n !== topNodes[0] || n.tag==='rattle-capture' || n.props?.effects?.length ||
+    if (n !== topNodes[0] || needsEffectLayer(n) ||
         s.borderRadius || s.transform?.length || (s.opacity ?? 1) !== 1 ||
         y.getComputedLeft() !== 0 || y.getComputedTop() !== 0 ||
         y.getComputedWidth() !== width || y.getComputedHeight() !== height) break;
@@ -808,9 +808,7 @@ export function layoutHostTree(hostNodes, opts) {
     const M = matMul(parentM, localM);
     const geom = computeGeometry(node, M);
 
-    const p = node.props;
-    if (!node.captured && p && (node.tag==='rattle-capture' || p.effects?.length || p.onCanvasUpdated ||
-        p.cropLeft || p.cropRight || p.cropTop || p.cropBottom)) {
+    if (!node.captured && needsEffectLayer(node)) {
       if (!(geom.bbox.w>0 && geom.bbox.h>0)) return;
       const capture = (source,pad,density)=>{
         if (!geom.axisAligned || M.a<0 || M.d<0) throw new Error('Canvas effects require an axis-aligned parent');

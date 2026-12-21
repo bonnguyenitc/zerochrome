@@ -26,6 +26,33 @@ function fixture(t,code) {
 }
 const at=(data,x,y)=>[...data.slice((y*96+x)*4,(y*96+x)*4+4)];
 
+test('a cropped first layer keeps its own background inside the crop',t=>{
+  const {ir,pixels}=fixture(t,`
+    const Scene=()=> <AbsoluteFill cropLeft={0.5} style={{backgroundColor:'#df515f'}}/>;`);
+  assert.deepEqual(ir().ops[0].top,[0,0,0]);
+  const frame=pixels();
+  assert.deepEqual(at(frame,18,21),[0,0,0,255]);
+  assert.deepEqual(at(frame,65,21),[223,81,95,255]);
+});
+
+test('a paint callback cannot move or clip the output crop',t=>{
+  const {pixels}=fixture(t,`
+    const Scene=()=> <HtmlInCanvas width={96} height={64} cropRight={0.25} cropTop={0.5}
+      onPaint={({canvas,element})=>{
+        const ctx=canvas.getContext('2d');
+        ctx.drawElementImage(element,0,0);
+        ctx.translate(240,180);
+        ctx.rect(0,0,1,1);
+        ctx.clip();
+      }}>
+      <Solid width={96} height={64} color="#ef510f"/>
+    </HtmlInCanvas>;`);
+  const frame=pixels();
+  assert.deepEqual(at(frame,35,31),[0,0,0,255]);
+  assert.deepEqual(at(frame,71,32),[239,81,15,255]);
+  assert.deepEqual(at(frame,72,47),[0,0,0,255]);
+});
+
 test('custom paint precedes custom 2D effects, obeys local clocks and cleans up after every frame',t=>{
   const {ir,pixels}=fixture(t,`
     let live=0,painted=false;

@@ -27,12 +27,19 @@ function customPaint(source,props,width,height) {
   return canvas;
 }
 
+// A captured layer must keep its own background. Promoting it to the
+// scene background would reveal the original color through cleared pixels.
+export function needsEffectLayer({tag,props:p}) {
+  return tag==='rattle-capture' || (p && (p.effects?.length || p.onCanvasUpdated ||
+    (p.cropLeft??0)!==0 || (p.cropRight??0)!==0 || (p.cropTop??0)!==0 || (p.cropBottom??0)!==0));
+}
+
 export function effectLayer(node,geom,{capture,frame,fonts,assets,inlinePlanes,alpha}) {
   const p = node.props;
   const effects = enabledEffects(p.effects);
   const crop = [p.cropLeft??0,p.cropRight??0,p.cropTop??0,p.cropBottom??0];
-  if (node.tag!=='rattle-capture' && !effects.length && !p.onCanvasUpdated && !crop.some(Boolean)) return null;
   if (!crop.every(n=>Number.isFinite(n) && n>=0 && n<=1)) throw new Error('Canvas crop values must be ratios between 0 and 1');
+  if (node.tag!=='rattle-capture' && !effects.length && !p.onCanvasUpdated && !crop.some(Boolean)) return null;
   const {w,h} = node;
   const pad = p.growBounds ?? 0;
   const density = p.pixelDensity ?? 1;
@@ -56,15 +63,21 @@ export function effectLayer(node,geom,{capture,frame,fonts,assets,inlinePlanes,a
   let output = customPaint(input,p,w,h);
   if (effects.length) output = applyEffects(output,effects,{width,height},contentRect);
   synchronous(p.onCanvasUpdated?.(output),'onCanvasUpdated');
-  const ctx = output.getContext('2d');
+  const pixels = output.getContext('2d').getImageData(0,0,sw,sh).data;
   if (crop.some(Boolean)) {
+    // Apply the crop in output pixels. A callback can leave a transform or
+    // clipping path on the canvas, which must not move the crop itself.
     const [left,right,top,bottom] = crop;
-    ctx.clearRect(0,0,sw*left,sh);
-    ctx.clearRect(sw*(1-right),0,sw*right,sh);
-    ctx.clearRect(0,0,sw,sh*top);
-    ctx.clearRect(0,sh*(1-bottom),sw,sh*bottom);
+    const stride = sw*4;
+    const first = Math.round(sh*top), end = Math.round(sh*(1-bottom));
+    pixels.fill(0,0,first*stride);
+    pixels.fill(0,end*stride);
+    for (let row=first; row<end; row++) {
+      const start = row*stride;
+      if (left) pixels.fill(0,start,start+Math.round(sw*left)*4);
+      if (right) pixels.fill(0,start+Math.round(sw*(1-right))*4,start+stride);
+    }
   }
-  const pixels = ctx.getImageData(0,0,sw,sh).data;
   const op = assets.projectedImage(sw,sh,pixels,inlinePlanes);
   return Object.assign(op,{x:Math.round(geom.bbox.x-pad*geom.sx),y:Math.round(geom.bbox.y-pad*geom.sy),
     w:Math.max(1,Math.round(geom.bbox.w+2*pad*geom.sx)),h:Math.max(1,Math.round(geom.bbox.h+2*pad*geom.sy)),alpha});
