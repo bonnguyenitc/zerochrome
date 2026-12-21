@@ -387,6 +387,8 @@ export class AssetManager {
     let file;
     Object.defineProperties(op,{
       pixels:{value:pixels},
+      pixelWidth:{value:width},
+      pixelHeight:{value:height},
       path:{enumerable:true,get:()=>file ??= this.savePlane(width,height,pixels)},
     });
     return op;

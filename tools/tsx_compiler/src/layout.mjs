@@ -11,7 +11,8 @@ import { parseGridTracks, parseGridPlacement, resolveTrackSizes, placeGridItems 
 import { parseSvgPath, parseSvgTransform, scanlineFillSubpaths } from './svg_path.mjs';
 import { clipConvexLayers, clipRadialLayers } from './svg_clip.mjs';
 import { wipePolygon } from './transitions.mjs';
-import { projectLayers } from './project.mjs';
+import { paintLayer, projectLayers } from './project.mjs';
+import { drawShader } from '../shaders/webgl.mjs';
 import { animatedImageIndex, mediaTime, videoIndex } from './media.mjs';
 import { audioFrame } from './audio_timeline.mjs';
 import {
@@ -803,6 +804,36 @@ export function layoutHostTree(hostNodes, opts) {
     }
     const M = matMul(parentM, localM);
     const geom = computeGeometry(node, M);
+
+    if (node.tag === 'rattle-shader') {
+      const {transition} = node.props;
+      const box = geom.bbox;
+      if (!geom.axisAligned || M.a<0 || M.d<0) throw new Error('Shader transitions require an axis-aligned parent');
+      if (!(box.w>0 && box.h>0)) return;
+      if (transition.progress===0 || transition.progress===1) {
+        emitNode(node.children[transition.progress],M,alphaMul,bgCtx,view);
+        return;
+      }
+      const sw = Math.max(1,Math.round(node.w));
+      const sh = Math.max(1,Math.round(node.h));
+      if (sw*sh>16*1024*1024) throw new Error('Shader source layer exceeds 16 megapixels');
+      const capture = child=>{
+        const first = ops.length;
+        const source = {width:sw,height:sh,clipStack:[]};
+        emitNode(child,{...IDENTITY,e:-node.x,f:-node.y},1,bgCtx,source);
+        return paintLayer(ops.splice(first),source,frame,fonts,assets).data();
+      };
+      // The painter reuses its surface. Retain the first side until both
+      // textures have been uploaded. Apply ancestor alpha and clips once.
+      const outgoing = Buffer.from(capture(node.children[0]));
+      const incoming = capture(node.children[1]);
+      const pixels = drawShader(transition,sw,sh,outgoing,incoming);
+      const op = assets.projectedImage(sw,sh,pixels,opts.inlinePlanes);
+      Object.assign(op,{x:Math.round(box.x),y:Math.round(box.y),
+        w:Math.max(1,Math.round(box.w)),h:Math.max(1,Math.round(box.h)),alpha:clampByte(alphaMul*255)});
+      ops.push(op);
+      return;
+    }
 
     if (node.tag === 'rattle-plane') {
       if (!geom.axisAligned || M.a<0 || M.d<0) throw new Error('3D transitions require an axis-aligned parent');

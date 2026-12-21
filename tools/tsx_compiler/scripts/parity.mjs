@@ -19,7 +19,7 @@ const mismatched = packages.filter(name => pinned[name] !== upstream.VERSION
 const subpaths = Object.keys(require('@remotion/transitions/package.json').exports)
   .filter(key=>key.startsWith('./') && key!=='./package.json').map(key=>key.slice(2)).sort();
 const {subpaths:modules} = createPresentationModules();
-const presentations = {upstream:subpaths.length,direct:[],requiresSkia:[],fallbacks:{},missing:[]};
+const presentations = {upstream:subpaths.length,direct:[],requiresSkia:[],requiresWebGL:[],fallbacks:{},missing:[]};
 for (const name of subpaths) {
   if (!Object.hasOwn(modules,name)) {
     presentations.missing.push(name);
@@ -27,6 +27,7 @@ for (const name of subpaths) {
   }
   const descriptor = modules[name].default({width:128,height:72});
   if (descriptor.requiresSkia) presentations.requiresSkia.push(name);
+  if (descriptor.requiresWebGL) presentations.requiresWebGL.push(name);
   if (descriptor.unavailable) presentations.missing.push(name);
   else if (descriptor.approximatedWith) presentations.fallbacks[name] = descriptor.kind;
   else presentations.direct.push(name);

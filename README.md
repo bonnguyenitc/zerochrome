@@ -71,6 +71,17 @@ packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Aperture.ts
 In JavaScript, pass `engine: 'skia-preview'` to the [renderer SDK](tools/tsx_compiler/README.md#javascript-sdk-previews)
 to export TSX stills, movies and PNG sequences without a native Linux build.
 
+For the 12 [shader transitions](tools/tsx_compiler/README.md#shader-transitions),
+add the optional CPU WebGL2 package on Node.js 22.13+ with supported native
+bindings. [Relief](tools/tsx_compiler/fixtures/Relief.tsx) shows each effect in
+an 18-second loop.
+
+```bash
+npm ci --prefix tools/tsx_compiler/shaders
+npm test --prefix tools/tsx_compiler/shaders
+packages/cli/bin/remotion-rattle preview tools/tsx_compiler/fixtures/Relief.tsx build/relief.mp4 --comp Relief
+```
+
 ### Render with native Rattle
 
 ```bash
@@ -95,7 +106,7 @@ packages/cli/bin/remotion-rattle render examples/flagship/ChromiumKillerShowcase
 
 ## Checks without a native build
 
-After installing both packages above, run the compiler, pixel and audio tests and
+After installing the compiler and preview, run the compiler, pixel and audio tests and
 compare the pinned release with npm. Omit `-- --latest` to work offline.
 
 ```bash
@@ -103,6 +114,7 @@ npm run check:remotion --prefix tools/tsx_compiler -- --latest
 ```
 
 The report separates direct transition support, fallbacks and missing imports.
+The shader tests run automatically when the optional bindings load.
 The release check fails on version drift. Known feature gaps remain visible in
 the report even when the tests pass.
 

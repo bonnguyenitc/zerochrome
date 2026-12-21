@@ -10,6 +10,7 @@ import {createSession} from '../src/compiler.mjs';
 import {createPresentationModules} from '../src/loader.mjs';
 import {createLayoutUtilsShim} from '../src/layout_utils.mjs';
 import {canvasAvailable} from '../preview/binding.mjs';
+import {shaderAvailable} from '../shaders/webgl.mjs';
 import {createRuntime, renderCompositionTree} from '../src/runtime.mjs';
 import {clipConvexLayers} from '../src/svg_clip.mjs';
 
@@ -74,7 +75,7 @@ test('the offline compatibility report accounts for every transition exactly onc
   assert.ok(direct.includes('iris') && direct.includes('clock-wipe') && direct.includes('push-cut'));
   if (canvasAvailable()) {
     assert.ok(direct.includes('flip') && direct.includes('cube'));
-    assert.deepEqual(report.presentations.requiresSkia,['cube','flip']);
+    assert.deepEqual(report.presentations.requiresSkia.filter(id=>!report.presentations.requiresWebGL.includes(id)),['cube','flip']);
   } else {
     assert.equal(fallbacks.flip,'fade');
     assert.ok(missing.includes('cube'));
@@ -83,6 +84,14 @@ test('the offline compatibility report accounts for every transition exactly onc
   assert.equal(bare.flip().kind,'fade');
   assert.match(bare.flip().approximatedWith,/preview/);
   assert.ok(bare.cube().unavailable);
+  const skiaOnly = createPresentationModules(()=>true,()=>false).subpaths;
+  const shaders = report.presentations.requiresWebGL;
+  assert.equal(shaders.length,12);
+  for (const id of shaders) {
+    assert.ok(report.presentations.requiresSkia.includes(id));
+    assert.ok(skiaOnly[id].default().unavailable,id);
+    assert.ok((canvasAvailable() && shaderAvailable() ? direct : missing).includes(id),id);
+  }
   const actual = [...direct,...missing,...Object.keys(fallbacks)].sort();
   const expected = Object.keys(require('@remotion/transitions/package.json').exports)
     .filter(key=>key.startsWith('./') && key!=='./package.json').map(key=>key.slice(2)).sort();

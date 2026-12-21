@@ -11,6 +11,7 @@ import {wipe} from '@remotion/transitions/wipe';
 import {pushCut} from '@remotion/transitions/push-cut';
 import {createSession} from '../src/compiler.mjs';
 import {createPainter} from './paint.mjs';
+import {shaderAvailable} from '../shaders/webgl.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -156,3 +157,7 @@ for (const [name,factory,props,incoming] of cases) {
     }
   });
 }
+
+// The core and Skia test suites stay usable without the optional native
+// WebGL package. Its own npm test always requires a working installation.
+if (shaderAvailable()) await import('../shaders/transitions.test.mjs');
