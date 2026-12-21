@@ -255,12 +255,13 @@ async function resolveSceneSource(inputSpec, opts = {}) {
     };
   }
   if (ext === '.tsx' || ext === '.jsx' || ext === '.ts') {
-    if (wantsPreview(opts.engine) || opts.selectedId !== undefined || opts.cancelSignal) {
+    if (wantsPreview(opts.engine) || tsxBridge.bridgeExists()) {
       // Bundling would first resolve every composition using default props
       // and would put that work outside the caller's cancellation boundary.
       const { compositions } = await tsxBridge.compositionsBridge({ ...opts, entry: abs });
       return { kind: 'tsx', entryPoint: abs, compositions };
     }
+    // Minimal native installations can still convert through tsx2rscene.py.
     const bundler = require(path.join(ROOT, 'packages', 'bundler', 'index.js'));
     const bundleDir = await bundler.bundle({ entryPoint: abs });
     return resolveSceneSource(bundleDir, opts);
