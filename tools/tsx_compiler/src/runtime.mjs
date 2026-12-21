@@ -505,7 +505,11 @@ export function createRuntime(opts = {}) {
       children,
     );
   }
-  const AbsoluteFill=timedLayer(createElement,SequenceMarker,FillElement);
+  const TimedFill=timedLayer(createElement,SequenceMarker,FillElement);
+  function AbsoluteFill(props) {
+    // Discovery traverses the host tree before there is a timeline.
+    return createElement(state.registryMode ? FillElement : TimedFill,props);
+  }
   AbsoluteFill.displayName = 'AbsoluteFill';
 
   // Markers are plain objects consumed by the tree expander.

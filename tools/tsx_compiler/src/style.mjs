@@ -462,12 +462,19 @@ function normalizeRaw(raw, warn) {
         break;
       }
       case 'clipPath': {
-        // Interactive.create forwards cropping as a four-sided CSS inset.
-        const inset=String(val).match(/^inset\(([^()]+)\)$/);
+        const value=String(val).trim();
+        if (value.toLowerCase()==='none') {
+          o.insetCrop=null;
+          break;
+        }
+        const inset=value.match(/^inset\(([^()]+)\)$/i);
         const parts=inset?.[1].trim().split(/\s+/);
-        if (parts?.length===4 && parts.every(p=>/^(?:\d+(?:\.\d*)?|\.\d+)(?:e-\d+)?%$/i.test(p) && Number.isFinite(parseFloat(p)))) {
-          const [cropTop,cropRight,cropBottom,cropLeft]=parts.map(p=>parseFloat(p)/100);
-          o.insetCrop={cropTop,cropRight,cropBottom,cropLeft};
+        if (parts?.length<=4 && parts.every(p=>p==='0' ||
+            (/^(?:\d+(?:\.\d*)?|\.\d+)(?:e-\d+)?%$/i.test(p) && Number.isFinite(parseFloat(p))))) {
+          const [top,right=top,bottom=top,left=right]=parts.map(p=>parseFloat(p)/100);
+          // CSS scales opposing insets proportionally when their sum exceeds 100%.
+          const h=Math.max(1,left+right), v=Math.max(1,top+bottom);
+          o.insetCrop={top:top/v,right:right/h,bottom:bottom/v,left:left/h};
         }
         break;
       }

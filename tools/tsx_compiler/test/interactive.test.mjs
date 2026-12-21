@@ -185,6 +185,25 @@ test('Sequence defaults to a row, AbsoluteFill to a column, and explicit styles 
   assert.throws(()=>invalid.renderSceneIR(0,'Scene'),/absolute-fill/);
 });
 
+test('AbsoluteFill keeps compositions discoverable outside a running timeline',()=>{
+  const rt=createRuntime(), h=rt.React.createElement;
+  const {AbsoluteFill,Folder,Composition,Still}=rt.Remotion;
+  const root=()=>h(AbsoluteFill,null,h(Folder,{name:'Films'},
+    h(AbsoluteFill,null,h(Composition,{...video,component:()=>null})),
+    h(Still,{id:'Photo',width:100,height:50,component:()=>null})));
+  assert.deepEqual(discoverCompositions(rt,root).map(c=>[c.id,c.folder]),[['Scene','Films'],['Photo','Films']]);
+});
+
+test('CSS insets obey the cascade, shorthand and proportional limits',()=>{
+  const className='[clip-path:inset(0%_50%_0%_25%)]';
+  assert.deepEqual(resolveStyle({className}).insetCrop,{top:0,right:0.5,bottom:0,left:0.25});
+  assert.equal(resolveStyle({className,style:{clipPath:'none'}}).insetCrop,null);
+  const crop=clipPath=>resolveStyle({style:{clipPath}}).insetCrop;
+  assert.deepEqual(crop('inset(110% 0% 0% 0%)'),{top:1,right:0,bottom:0,left:0});
+  assert.deepEqual(crop('inset(60% 80% 140% 20%)'),{top:0.3,right:0.8,bottom:0.7,left:0.2});
+  assert.deepEqual(crop('inset(10% 0 25%)'),{top:0.1,right:0,bottom:0.25,left:0});
+});
+
 test('nested folders expose the same names as Remotion during discovery and rendering',()=>{
   const rt=createRuntime();
   const expected=[],actual=[],frames=[];

@@ -306,7 +306,7 @@ function framePath(video, index) {
 function buildLayoutNode(hostEl, inheritedText, ctx) {
   const { assets, fonts, warn, canvasWidth, canvasHeight } = ctx;
   const tag = hostEl.tag;
-  let props = hostEl.props || {};
+  const props = hostEl.props || {};
 
   if (tag === '#text') {
     const t = String(hostEl.text ?? '');
@@ -321,7 +321,6 @@ function buildLayoutNode(hostEl, inheritedText, ctx) {
   }
   const style = resolveStyle(props, warn);
   if (style.display === 'none') return null;
-  if (style.insetCrop) props={...props,...style.insetCrop};
   if (props.effects!=null) enabledEffects(props.effects);
   const textStyle = getInheritedText(inheritedText, style);
 
@@ -661,7 +660,7 @@ export function layoutHostTree(hostNodes, opts) {
   for (const n of topNodes) {
     const s = n.style || {};
     const y = n.yoga;
-    if (n !== topNodes[0] || needsEffectLayer(n) ||
+    if (n !== topNodes[0] || needsEffectLayer(n) || s.insetCrop ||
         s.borderRadius || s.transform?.length || (s.opacity ?? 1) !== 1 ||
         y.getComputedLeft() !== 0 || y.getComputedTop() !== 0 ||
         y.getComputedWidth() !== width || y.getComputedHeight() !== height) break;
@@ -809,6 +808,16 @@ export function layoutHostTree(hostNodes, opts) {
     const M = matMul(parentM, localM);
     const geom = computeGeometry(node, M);
 
+    // Clip in the transformed box, including its background, effects and
+    // descendants. Plain CSS clipping needs no offscreen canvas or shaders.
+    if (style.insetCrop) {
+      const {top,right,bottom,left}=style.insetCrop;
+      if (top+bottom>=1 || left+right>=1 || node.w<=0 || node.h<=0) return;
+      const corners=[[left,top],[1-right,top],[1-right,1-bottom],[left,1-bottom]];
+      const source={...node,style:{...style,insetCrop:null}};
+      return clipped(corners,()=>emitNode(source,parentM,inheritedAlpha,bgCtx,view));
+    }
+
     if (!node.captured && needsEffectLayer(node)) {
       if (!(geom.bbox.w>0 && geom.bbox.h>0)) return;
       const capture = (source,pad,density,w,h)=>{
@@ -880,25 +889,37 @@ export function layoutHostTree(hostNodes, opts) {
       }
     }
 
-    const wipe = node.tag === 'rattle-wipe';
-    const radial = wipe && node.props.radial;
-    const firstLayer = ops.length;
-    let polygon;
-    if (wipe && !radial) {
-      polygon = wipePolygon(node.props).map(([u,v])=>matApply(M,node.x+node.w*u,node.y+node.h*v));
-      if (!polygon.length) return;
+    function clipped(corners,draw) {
+      if (!corners.length) return;
+      const polygon=corners.map(([u,v])=>matApply(M,node.x+node.w*u,node.y+node.h*v));
+      const parent=clipStack.at(-1);
       if (geom.axisAligned && polygon.length===4) {
         const xs = polygon.map(p=>p[0]), ys = polygon.map(p=>p[1]);
         const pixel = n=>Math.ceil(n-0.5);
         const x = pixel(Math.min(...xs)), y = pixel(Math.min(...ys));
         const box = {x,y,w:pixel(Math.max(...xs))-x,h:pixel(Math.max(...ys))-y};
-        const active = clipStack.length ? intersectRect(clipStack.at(-1),box) : box;
+        const active = parent ? intersectRect(parent,box) : box;
         if (active.w<=0 || active.h<=0) return;
         clipStack.push(active);
         ops.push({type:'clip',...active});
-        polygon = null;
+        draw();
+        clipStack.pop();
+        ops.push(parent ? {type:'clip',...parent} : {type:'unclip'});
+        return;
       }
+      const first=ops.length;
+      draw();
+      const canvas={x:0,y:0,w:width,h:height};
+      const bounds=parent ? intersectRect(canvas,parent) : canvas;
+      clipConvexLayers(ops,first,polygon,bounds,parent,assets,fonts);
     }
+
+    const wipe = node.tag === 'rattle-wipe';
+    const radial = wipe && node.props.radial;
+    if (wipe && !radial) {
+      return clipped(wipePolygon(node.props),()=>emitNode({...node,tag:'div'},parentM,inheritedAlpha,bgCtx,view));
+    }
+    const firstLayer = ops.length;
 
     emitBoxDecor(node, geom, alphaMul, bgCtx, view);
 
@@ -960,17 +981,12 @@ export function layoutHostTree(hostNodes, opts) {
         ops.push({ type: 'unclip' });
       }
     }
-    if (wipe && (polygon || radial)) {
+    if (radial) {
       const parent = clipStack.at(-1);
       const canvas = {x:0,y:0,w:width,h:height};
       const bounds = parent ? intersectRect(canvas,parent) : canvas;
-      if (radial) {
-        const center = matApply(M,node.x+radial.width/2,node.y+radial.height/2);
-        clipRadialLayers(ops,firstLayer,radial,M,center,bounds,parent,assets,fonts);
-      } else clipConvexLayers(ops,firstLayer,polygon,bounds,parent,assets,fonts);
-    } else if (wipe) {
-      clipStack.pop();
-      ops.push(clipStack.length ? {type:'clip',...clipStack.at(-1)} : {type:'unclip'});
+      const center = matApply(M,node.x+radial.width/2,node.y+radial.height/2);
+      clipRadialLayers(ops,firstLayer,radial,M,center,bounds,parent,assets,fonts);
     }
   };
 

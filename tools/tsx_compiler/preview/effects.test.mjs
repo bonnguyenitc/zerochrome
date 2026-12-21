@@ -63,6 +63,26 @@ test('Interactive crop follows a forwarded style, keeps the surrounding layer vi
   assert.deepEqual(at(pixels(5),48,21),[5,49,94,255]);
 });
 
+test('CSS insets use native clips under rotation and reflection and restore the parent',t=>{
+  const {ir,pixels}=fixture(t,`
+    const Scene=({outer,inner,clipPath})=><AbsoluteFill style={{backgroundColor:'#05315e'}}>
+      <AbsoluteFill style={{transform:outer}}>
+        <R.Interactive.Div style={{width:96,height:64,rotate:inner,clipPath,backgroundColor:'#46bb71'}}/>
+      </AbsoluteFill>
+      <div style={{position:'absolute',width:8,height:8,backgroundColor:'#eeeeee'}}/>
+    </AbsoluteFill>;`);
+  const base=[5,49,94,255], green=[70,187,113,255];
+  for (const opts of [{inner:'45deg'},{outer:'rotate(45deg)'},{outer:'scaleX(-1)'}]) {
+    const input={...opts,clipPath:'inset(0 0 0 50%)'};
+    const frame=pixels(0,input), mirrored=opts.outer==='scaleX(-1)';
+    assert.deepEqual(at(frame,60,32),mirrored?base:green);
+    assert.deepEqual(at(frame,36,32),mirrored?green:base);
+    assert.deepEqual(at(frame,4,4),[238,238,238,255]);
+    assert.ok(!ir(0,input).ops.some(op=>op.type==='img'));
+  }
+  assert.deepEqual(at(pixels(0,{clipPath:'inset(110% 0% 0% 0%)'}),60,32),base);
+});
+
 test('drawing a source rectangle at a destination point keeps its size',t=>{
   const {pixels}=fixture(t,`
     const Scene=()=> <HtmlInCanvas width={96} height={64}
