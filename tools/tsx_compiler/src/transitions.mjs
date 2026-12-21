@@ -149,6 +149,9 @@ function present(runtime, tr, side, frame, children, both) {
         ? incomingEndScale+(incomingStartScale-incomingEndScale)*remaining**2
         : 1+(outgoingScale-1)*clamp(progress/cut)**2;
       const sinceCut = (progress-cut)*tr.length;
+      // Remotion 4.0.551 keeps the outgoing artwork under transparent pixels
+      // for the overlap. flashFrames is the incoming tail only. Set
+      // flashOpacity to zero to also suppress the one-frame lead-in.
       const flash = flashOpacity*(entering
         ? (flashFrames===0 ? 0 : clamp(1-sinceCut/flashFrames))
         : clamp(1+sinceCut));

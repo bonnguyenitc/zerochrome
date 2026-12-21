@@ -25,6 +25,9 @@ const cases = [
   ['pushCut',pushCut,{}],
   ['pushCut',pushCut,{cutProgress:0.625,flashFrames:3,flashColor:'#2266ff',flashOpacity:0.6}],
   ['pushCut',pushCut,{cutProgress:0.5,flashFrames:0,flashOpacity:0.8}],
+  // At 3/8 the outgoing flash has already started. Zero flashFrames
+  // suppresses only its incoming tail. Translucency tests both layers.
+  ['pushCut',pushCut,{flashFrames:0},'#1ce8bb80'],
   ...cardinal.map(direction=>['slide',slide,{direction}]),
   ...allDirections.map(direction=>['wipe',wipe,{direction}]),
 ];
@@ -81,7 +84,7 @@ test('pushCut scales positioned artwork on both sides of the edit',async t=>{
     }
   }
 });
-for (const [name,factory,props] of cases) {
+for (const [name,factory,props,incoming] of cases) {
   test('Remotion canvas comparison for '+name+' '+(props.direction ?? JSON.stringify(props)),async t=>{
     const dir = fs.mkdtempSync(path.join(os.tmpdir(),'zc-canvas-'));
     t.after(()=>fs.rmSync(dir,{force:true,recursive:true}));
@@ -102,7 +105,7 @@ for (const [name,factory,props] of cases) {
       const Scene=()=> <S>
         <S.Sequence durationInFrames={12}><AbsoluteFill style={{backgroundColor:'#db142d'}}/></S.Sequence>
         <S.Transition timing={linearTiming({durationInFrames:8})} presentation={${name}(${JSON.stringify(props)})}/>
-        <S.Sequence durationInFrames={12}><AbsoluteFill style={{backgroundColor:'#1ce8bb'}}/></S.Sequence>
+        <S.Sequence durationInFrames={12}><AbsoluteFill style={{backgroundColor:'${incoming ?? '#1ce8bb'}'}}/></S.Sequence>
       </S>;
       export const Root=()=> <Composition id="Test" component={Scene} width={${width}} height={${height}} fps={30} durationInFrames={16}/>;`);
     const session = createSession(file,{cacheDir:path.join(dir,'cache'),ttf:false});
@@ -110,9 +113,11 @@ for (const [name,factory,props] of cases) {
     const canvas = createCanvas(width,height);
     const upstream = factory(props);
     const presenter = upstream.canvas(canvas);
+    const enterImage = incoming ? background(incoming) : prevImage;
     for (let step=0;step<=8;step++) {
+      // The outgoing sequence has unmounted on the first post-transition frame.
       const params = {width,height,time:step/8,pixelRatio:1,presentationDurationInFrames:8,
-        passedProps:upstream.props,prevImage,nextImage};
+        passedProps:upstream.props,prevImage:enterImage,nextImage:incoming && step===8 ? null : nextImage};
       // Radial presentations leave the exiting scene underneath. Sample
       // coverage without it so the opaque background cannot hide edge alpha.
       let coverage;
@@ -121,6 +126,16 @@ for (const [name,factory,props] of cases) {
         coverage = Buffer.from(canvas.data());
       }
       presenter.draw(params);
+      if (incoming) {
+        // The IR has an opaque black composition background, including after
+        // the outgoing layer disappears. Composite the reference on it too.
+        const ctx = canvas.getContext('2d');
+        ctx.save();
+        ctx.globalCompositeOperation = 'destination-over';
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0,0,width,height);
+        ctx.restore();
+      }
       const expected = canvas.data();
       const actual = paint(await session.renderSceneIRAsync(4+step,'Test')).data();
       let checked = 0;

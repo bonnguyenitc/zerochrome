@@ -373,6 +373,9 @@ Extended Remotion ecosystem surface (resolved by the loader, zero browser):
   - [`pushCut()`](https://www.remotion.dev/docs/transitions/presentations/push-cut)
     supports the cut point, outgoing and incoming zooms, transform origin,
     flash color, opacity and duration, and separate inner and outer styles.
+    During the overlap, transparent parts of the incoming scene reveal the
+    outgoing scene. As in Remotion 4.0.551, `flashFrames: 0` removes the
+    incoming tail. Use `flashOpacity: 0` to disable the entire flash.
   - `none()` draws both layers.
   - [`flip()`](https://www.remotion.dev/docs/transitions/presentations/flip)
     and [`cube()`](https://www.remotion.dev/docs/transitions/presentations/cube)
