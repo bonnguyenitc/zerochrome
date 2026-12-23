@@ -15,13 +15,13 @@ ZeroChrome compiles to a **`337 KB`** self-hosted `-O3` native Linux ELF (`9.25 
 
 See the [recorded results](docs/benchmarks/results.json) or watch the [19-second split-screen race](examples/flagship/race_video/zerochrome_race_19s.mp4). The [benchmark script](scripts/run_benchmarks.py) combines live measurements with recorded baselines. A full run requires Stage 0, the O3 engine and P1 harness, the WASM player, and the original flagship asset tree, including sprites and a WAV score that are absent from this checkout.
 
-| Metric | Official Remotion `4.0.550` | ZeroChrome `-O3` | Delta |
-| :--- | ---: | ---: | ---: |
-| **Runtime / Binary Size** | `1.02 GB` (Chromium + Node) | **`337 KB`** native ELF | **3,030× smaller** |
-| **Cold-Start 1080p Still** | `9,886 ms` (live cold run) | **`47.83 ms`** (`19.47 ms` 720p · `191.12 ms` 4K) | **~200× faster** |
-| **540-Frame 720p Cinema** | `4.92 fps` (`~110 s`) | **`150.65 fps`** pure (`3.58 s`) · **`22.35 fps`** MP4 (`24.16 s`) | **30.6× pure · 4.5× MP4** |
-| **Peak Memory** | Multi-process Chromium | **`9.25 MiB`** Peak RSS (`PageArena`, zero GC) | **Zero browser** |
-| **Formal Verification** | None | **`502 / 502`** AnTT proofs (`9/9` projects, `0` holes) | **Bit-exact SHA-256** |
+| Metric                     | Official Remotion `4.0.550` |                                                   ZeroChrome `-O3` |                     Delta |
+| :------------------------- | --------------------------: | -----------------------------------------------------------------: | ------------------------: |
+| **Runtime / Binary Size**  | `1.02 GB` (Chromium + Node) |                                            **`337 KB`** native ELF |        **3,030× smaller** |
+| **Cold-Start 1080p Still** |  `9,886 ms` (live cold run) |                  **`47.83 ms`** (`19.47 ms` 720p · `191.12 ms` 4K) |          **~200× faster** |
+| **540-Frame 720p Cinema**  |       `4.92 fps` (`~110 s`) | **`150.65 fps`** pure (`3.58 s`) · **`22.35 fps`** MP4 (`24.16 s`) | **30.6× pure · 4.5× MP4** |
+| **Peak Memory**            |      Multi-process Chromium |                     **`9.25 MiB`** Peak RSS (`PageArena`, zero GC) |          **Zero browser** |
+| **Formal Verification**    |                        None |            **`502 / 502`** AnTT proofs (`9/9` projects, `0` holes) |     **Bit-exact SHA-256** |
 
 ![720p Cinema Render Throughput](docs/benchmarks/bench_throughput.png)
 ![Cold-Start Still Latency Across Resolutions](docs/benchmarks/bench_resolutions.png)
@@ -156,7 +156,3 @@ bash tests/p0/scripts/run-tests.sh
 ```
 
 ---
-
-## License
-
-Licensed under the **MIT License with No-Anthropic / No-Claude Restriction** — see [`LICENSE`](LICENSE).
